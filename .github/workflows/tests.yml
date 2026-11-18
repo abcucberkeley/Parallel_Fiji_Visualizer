@@ -86,3 +86,23 @@ jobs:
       # need them fail, rather than skip, if they cannot be loaded.
       - name: Build the natives and run the tests
         run: mvn -B -ntp package -Pnative
+
+      # The natives must name no folder of the machine that built them (in
+      # __FILE__ strings, debug information or run paths): neither the checkout
+      # nor the home folder. On Linux they must also need no OpenMP runtime
+      # newer than the bundled libgomp of a release provides; glibc is checked
+      # on the release build, since these runners' glibc is newer.
+      - name: Check the natives for build paths and symbol versions
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then py=python; else py=python3; fi
+          # A folder as a pattern that matches it with either separator, in any case
+          as_regex() { "$py" -c 'import re, sys; print("(?i)" + r"[\\/]+".join(re.escape(p) for p in re.split(r"[\\/]+", sys.argv[1]) if p))' "$1"; }
+          forbid=(--forbid "$(as_regex "$GITHUB_WORKSPACE")" --forbid "$(as_regex "$HOME")")
+          if [ -n "${USERPROFILE:-}" ]; then forbid+=(--forbid "$(as_regex "$USERPROFILE")"); fi
+          # The checkers read archives, so the staged natives are zipped first
+          "$py" -m zipfile -c "$RUNNER_TEMP/natives.zip" target/classes/natives
+          "$py" .github/scripts/check_release_paths.py "${forbid[@]}" "$RUNNER_TEMP/natives.zip"
+          if [ "$RUNNER_OS" = Linux ]; then
+            "$py" .github/scripts/check_release_abi.py --max GOMP_5.0 --max OMP_5.0 "$RUNNER_TEMP/natives.zip"
+          fi

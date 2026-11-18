@@ -46,6 +46,30 @@ set(NATIVES_DEV_DIR "${REPO_ROOT}/target/natives" CACHE PATH
      target/classes on full builds; NativeLibraries falls back to this tree.")
 set(EXTRA_RUNTIME_LIBS "" CACHE STRING
     "Optional ;-list of extra runtime library files to bundle (e.g. MinGW DLLs)")
+# A release can bundle a libgomp other than the compiler's: one built in a
+# neutral place, old enough for every system the release supports, and the
+# same one cpp-tiff and cpp-zarr ship. Its hash is required so a stray or
+# changed file never goes into a release unnoticed.
+set(PFV_LIBGOMP "" CACHE FILEPATH
+    "Linux: a libgomp.so.1 to bundle instead of the compiler's (empty: the compiler's)")
+set(PFV_LIBGOMP_SHA256 "" CACHE STRING "SHA-256 of PFV_LIBGOMP (required with it)")
+if(PFV_LIBGOMP)
+  if(WIN32 OR APPLE)
+    message(FATAL_ERROR "PFV_LIBGOMP replaces the Linux libgomp.so.1 only")
+  endif()
+  if(NOT EXISTS "${PFV_LIBGOMP}")
+    message(FATAL_ERROR "PFV_LIBGOMP does not exist: ${PFV_LIBGOMP}")
+  endif()
+  if(NOT PFV_LIBGOMP_SHA256)
+    message(FATAL_ERROR "PFV_LIBGOMP needs PFV_LIBGOMP_SHA256")
+  endif()
+  file(SHA256 "${PFV_LIBGOMP}" _gomp_sha256)
+  string(TOLOWER "${PFV_LIBGOMP_SHA256}" _gomp_sha256_want)
+  if(NOT _gomp_sha256 STREQUAL _gomp_sha256_want)
+    message(FATAL_ERROR "PFV_LIBGOMP ${PFV_LIBGOMP} has SHA-256 ${_gomp_sha256}, "
+      "not PFV_LIBGOMP_SHA256 ${_gomp_sha256_want}")
+  endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # Platform id -- must match org.scijava.nativelib.NativeLibraryUtil.Architecture
@@ -98,6 +122,54 @@ foreach(v CMAKE_C_COMPILER CMAKE_OSX_ARCHITECTURES CMAKE_OSX_DEPLOYMENT_TARGET C
     list(APPEND EP_TOOLCHAIN_ARGS "-D${v}=${${v}}")
   endif()
 endforeach()
+
+# What ships names no folder of the build machine. __FILE__ (asserts, libtiff's
+# and c-blosc2's messages) and debug information name the build tree, so it
+# and the repository are mapped to neutral relative names. GCC uses the last
+# map that matches, so the build tree, which can lie inside the repository
+# (target/native-build), comes last.
+set(PFV_PREFIX_MAP_FLAGS "")
+foreach(_map "${REPO_ROOT}=pfv" "${CMAKE_CURRENT_BINARY_DIR}=native-build")
+  string(REGEX REPLACE "=[^=]*$" "" _map_dir "${_map}")
+  # The flags reach the sub-builds as one space-separated string, and GCC
+  # splits the map at its first '='
+  if(_map_dir MATCHES "[ \t;=]")
+    message(STATUS "Not mapping ${_map_dir} out of __FILE__ strings: "
+      "its path holds a space, ';' or '='")
+  else()
+    list(APPEND PFV_PREFIX_MAP_FLAGS "-ffile-prefix-map=${_map}")
+  endif()
+endforeach()
+# Release builds ship no debug information either: the statically linked
+# libstdc++ and libgcc bring their own, naming the folders the compiler was
+# built in. -S is --strip-debug for GNU ld (ELF and PE) and Apple's ld alike.
+string(TOUPPER "${CMAKE_BUILD_TYPE}" _build_type)
+if(_build_type MATCHES "^(RELEASE|MINSIZEREL)$")
+  set(PFV_STRIP_DEBUG ON)
+else()
+  set(PFV_STRIP_DEBUG OFF)
+endif()
+# Added to the flags this build was given, which the sub-builds then get too
+# (C is not enabled here, so its flags come from the cache or CFLAGS). cpp-zarr
+# and the dependencies append to these; cpp-tiff sets its own CMAKE_CXX_FLAGS,
+# but the libtiff it builds is C.
+list(JOIN PFV_PREFIX_MAP_FLAGS " " _map_flags)
+if(_map_flags)
+  if(DEFINED CMAKE_C_FLAGS)
+    set(_ep_c_flags "${CMAKE_C_FLAGS}")
+  else()
+    set(_ep_c_flags "$ENV{CFLAGS}")
+  endif()
+  string(STRIP "${_ep_c_flags} ${_map_flags}" _ep_c_flags)
+  string(STRIP "${CMAKE_CXX_FLAGS} ${_map_flags}" _ep_cxx_flags)
+  list(APPEND EP_TOOLCHAIN_ARGS "-DCMAKE_C_FLAGS=${_ep_c_flags}"
+                                "-DCMAKE_CXX_FLAGS=${_ep_cxx_flags}")
+endif()
+if(PFV_STRIP_DEBUG)
+  # cpp-tiff and cpp-zarr build shared libraries only, no modules
+  string(STRIP "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-S" _ep_shared_flags)
+  list(APPEND EP_TOOLCHAIN_ARGS "-DCMAKE_SHARED_LINKER_FLAGS=${_ep_shared_flags}")
+endif()
 
 # Upstream artifact locations within each install prefix. On MinGW the DLL is
 # a RUNTIME artifact (installed to bin/) and linking uses the import library.
@@ -173,6 +245,10 @@ foreach(t ParallelReadC ParallelWriteC)
       ${ZARR_PREFIX}/${CPPZARR_LINK}
       OpenMP::OpenMP_CXX
       -static-libstdc++)
+  target_compile_options(${t} PRIVATE ${PFV_PREFIX_MAP_FLAGS})
+  if(PFV_STRIP_DEBUG)
+    target_link_options(${t} PRIVATE -Wl,-S)
+  endif()
   # On Linux, cpp-tiff and cpp-zarr unwind exceptions with the system's
   # libgcc_s (since v1.7.3), so ours do too: a cpp-zarr exception passing
   # through our frames must stay in one unwinder, not continue in a private
@@ -215,6 +291,28 @@ foreach(_dest IN LISTS STAGE_DIRS)
           DESTINATION ${_dest})
 endforeach()
 
+# On Linux the four libraries look for each other and the bundled libgomp
+# next to themselves and nowhere else. Some compilers add their own lib folder
+# to every link (a Spack GCC's specs file has "*link_libgcc_rpath: -rpath
+# <prefix>/lib64"), which CMake's install-time rewrite keeps and which would
+# load that compiler's libgomp first wherever the folder exists; so the run
+# path is set outright once installed.
+if(UNIX AND NOT APPLE)
+  if(CMAKE_VERSION VERSION_LESS 3.21)
+    message(STATUS "CMake ${CMAKE_VERSION} < 3.21: the libraries keep the run "
+      "path the linker gave them (\$ORIGIN, plus any the compiler adds)")
+  else()
+    get_filename_component(_tiff_name "${CPPTIFF_SHARED}" NAME)
+    get_filename_component(_zarr_name "${CPPZARR_SHARED}" NAME)
+    foreach(_dest IN LISTS STAGE_DIRS)
+      foreach(_lib "$<TARGET_FILE_NAME:ParallelReadC>" "$<TARGET_FILE_NAME:ParallelWriteC>"
+                   ${_tiff_name} ${_zarr_name})
+        install(CODE "file(RPATH_SET FILE \"\$ENV{DESTDIR}${_dest}/${_lib}\" NEW_RPATH \"\\\$ORIGIN\")")
+      endforeach()
+    endforeach()
+  endif()
+endif()
+
 # Bundle the OpenMP runtime when the compiler can point us at it, so systems
 # without a GCC runtime still work (the upstream libs link it dynamically and
 # find the bundled copy through their $ORIGIN run path / Windows preload).
@@ -228,9 +326,13 @@ else()
   set(_runtime_names libgomp.so.1)
 endif()
 foreach(_rt ${_runtime_names})
-  execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=${_rt}
-                  OUTPUT_VARIABLE _rt_path OUTPUT_STRIP_TRAILING_WHITESPACE
-                  ERROR_QUIET)
+  if(_rt STREQUAL "libgomp.so.1" AND PFV_LIBGOMP)
+    get_filename_component(_rt_path "${PFV_LIBGOMP}" ABSOLUTE)
+  else()
+    execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=${_rt}
+                    OUTPUT_VARIABLE _rt_path OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET)
+  endif()
   if(NOT (_rt_path AND IS_ABSOLUTE "${_rt_path}" AND EXISTS "${_rt_path}"))
     # MinGW keeps its runtime DLLs next to the compiler itself, where
     # -print-file-name does not look.
