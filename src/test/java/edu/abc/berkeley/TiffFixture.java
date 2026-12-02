@@ -85,21 +85,36 @@ final class TiffFixture {
 	 * A 16-bit gray stack of the given slices compressed with zstd (Compression
 	 * 50000, as libtiff writes it): a directory per slice, no ImageJ description,
 	 * each slice in strips of rowsPerStrip rows (at least two strips), each strip
-	 * one zstd frame ({@link ZstdFixture}). The pixels are those of {@link #plane}.
+	 * one zstd frame that, as libtiff's, names no content size
+	 * ({@link ZstdFixture#frame(byte[], boolean)}). The pixels are those of
+	 * {@link #plane}.
 	 */
 	static File writeZstd(File f, int w, int h, int slices, int rowsPerStrip) throws IOException {
 		final int strips = (h + rowsPerStrip - 1) / rowsPerStrip;
-		if (strips < 2) throw new IllegalArgumentException("the strip lists are stored outside the entries: use several strips");
 		final byte[][][] frames = new byte[slices][strips][];
-		int data = 0;
 		for (int z = 0; z < slices; z++)
 			for (int s = 0; s < strips; s++) {
 				final int first = s * rowsPerStrip, rows = Math.min(rowsPerStrip, h - first);
 				ByteBuffer strip = ByteBuffer.allocate(w * rows * 2).order(ByteOrder.LITTLE_ENDIAN);
 				for (int p = first * w; p < (first + rows) * w; p++) strip.putShort(value(z, 0, p));
-				frames[z][s] = ZstdFixture.frame(strip.array());
-				data += frames[z][s].length;
+				frames[z][s] = ZstdFixture.frame(strip.array(), false);
 			}
+		return writeZstd(f, w, h, rowsPerStrip, frames);
+	}
+
+	/**
+	 * {@link #writeZstd(File, int, int, int, int)} with the given strips:
+	 * frames[z][s] is slice z's strip s, a zstd frame of its rows (at least two
+	 * strips a slice).
+	 */
+	static File writeZstd(File f, int w, int h, int rowsPerStrip, byte[][][] frames) throws IOException {
+		final int slices = frames.length, strips = (h + rowsPerStrip - 1) / rowsPerStrip;
+		if (strips < 2) throw new IllegalArgumentException("the strip lists are stored outside the entries: use several strips");
+		int data = 0;
+		for (byte[][] slice : frames) {
+			if (slice.length != strips) throw new IllegalArgumentException(slice.length + " strips, not " + strips);
+			for (byte[] frame : slice) data += frame.length;
+		}
 		final int entries = 11;
 		final int ifdBytes = 2 + entries * 12 + 4 + strips * 8; // then the strips' offsets and byte counts
 		final int dataStart = 8 + slices * ifdBytes;

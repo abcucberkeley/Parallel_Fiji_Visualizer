@@ -87,12 +87,18 @@ final class ZarrFixture {
 	 * ({@link ZstdFixture}); attributes may be null.
 	 */
 	static File writeV2Zstd(File dir, long[] shape, long[] chunks, String attributes) throws IOException {
+		writeV2ZstdMetadata(dir, shape, chunks, attributes);
+		writeChunks(dir, "", shape, chunks, stored(shape.length, 'C'), true);
+		return dir;
+	}
+
+	/** The metadata of {@link #writeV2Zstd}, without chunks. */
+	static File writeV2ZstdMetadata(File dir, long[] shape, long[] chunks, String attributes) throws IOException {
 		dir.mkdirs();
 		write(new File(dir, ".zarray"), "{\"zarr_format\": 2, \"shape\": " + list(shape) + ", \"chunks\": " + list(chunks)
 			+ ", \"dtype\": \"<u2\", \"compressor\": {\"id\": \"zstd\", \"level\": 1}, \"fill_value\": 0, \"order\": \"C\""
 			+ ", \"filters\": null, \"dimension_separator\": \"/\"}");
 		if (attributes != null) write(new File(dir, ".zattrs"), attributes);
-		writeChunks(dir, "", shape, chunks, stored(shape.length, 'C'), true);
 		return dir;
 	}
 
