@@ -11,7 +11,6 @@ bundled inside the plugin jar and loaded automatically.
 ## Limitations
 1. RGB images are saved with ImageJ's own tiff writer rather than the parallel one, and cannot be saved as zarr
 2. Complex-valued zarr arrays cannot be opened. Data types ImageJ lacks are converted: float16, bfloat16, 32- and 64-bit integers and doubles open as 32-bit float images, and bool arrays as images of 0 and 1
-3. On Windows, file and folder names with characters outside the system's code page (Chinese or Japanese on a Western Windows, for example, or emoji) work only for files and folders that exist on drives keeping short 8.3 names, as most system drives do, and a file being saved needs a name in the code page. The plugin says when a path cannot be used. Names in the code page, such as é or µ, work everywhere, and on Linux and macOS any name works
 
 ## Quick Start Guide
 

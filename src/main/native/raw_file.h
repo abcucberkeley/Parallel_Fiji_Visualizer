@@ -6,17 +6,28 @@
 // RawFile, so each is a sequential stream with its own read-ahead state in
 // the kernel (one handle shared by all threads defeats the read-ahead).
 // POSIX reads with pread; Windows with a FILE* per handle, positioned with
-// _fseeki64 before each fread. The path goes to open or fopen as the caller
-// has it: the one pfv::nativePath (jni_marshal.h) gives cpp-tiff for fopen
-// and TIFFOpen, so both open the same file (on Windows that path is in the
-// ANSI code page, or an 8.3 short path).
+// _fseeki64 before each fread. The path is the UTF-8 one pfv::nativePath
+// (jni_marshal.h) gives cpp-tiff, and it is opened as cpp-tiff opens it, so
+// both open the same file: as it is with open, and on Windows decoded as
+// UTF-8 and opened with _wfopen.
 //
 // Header-only and free of upstream headers, like jni_marshal.h.
 
 #include <cstdint>
 #include <cstdio>
 
-#ifndef _WIN32
+#ifdef _WIN32
+// For MultiByteToWideChar, without windows.h's min and max macros or its
+// rarely used headers (as in jni_marshal.h)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <string>
+#else
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -37,7 +48,14 @@ class RawFile {
 public:
 	explicit RawFile(const char* path) {
 #ifdef _WIN32
-		fp = fopen(path, "rb");
+		// Text that is not valid UTF-8 leaves the file not open: decoding it
+		// some other way could name another file than cpp-tiff opens
+		fp = nullptr;
+		const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, nullptr, 0);
+		if (n <= 0) return;
+		std::wstring w((size_t)n, L'\0');
+		if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, &w[0], n) != n) return;
+		fp = _wfopen(w.c_str(), L"rb");
 		// Unbuffered: every read lands straight in its destination
 		if (fp != nullptr) setvbuf(fp, nullptr, _IONBF, 0);
 #else

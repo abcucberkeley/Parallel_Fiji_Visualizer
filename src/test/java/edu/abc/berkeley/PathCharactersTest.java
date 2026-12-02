@@ -39,12 +39,11 @@ import ij.process.ShortProcessor;
  * read through PRT and PRZ and compared pixel by pixel; saves into the folder
  * are read back.
  *
- * On Linux and macOS the natives pass the paths in UTF-8 and everything
- * reads and saves. On Windows cpp-tiff and cpp-zarr 1.7.3 take paths in the
- * ANSI code page: a path that is all in it must work; one that is not reads
- * through its 8.3 short name (the test is skipped where the volume keeps
- * none), and a save to a file whose own name is not in it gives an error
- * that names the file and says what to do.
+ * The natives pass the paths in UTF-8 on every platform, and everything
+ * reads and saves. On Windows cpp-tiff and cpp-zarr (since 1.8.0) and the
+ * natives' own reader open them with wide-character calls, so every name
+ * works there too, whether or not it is in the ANSI code page and whether or
+ * not the volume keeps 8.3 short names.
  */
 @RunWith(Parameterized.class)
 public class PathCharactersTest {
@@ -68,7 +67,7 @@ public class PathCharactersTest {
 
 	private static final boolean WINDOWS = System.getProperty("os.name").startsWith("Windows");
 
-	/** The encoding Java names files in: on Windows the ANSI code page, which is what the natives' narrow calls read there. */
+	/** The encoding Java names files in where it names them in bytes (not on Windows, where it uses wide-character calls). */
 	private static final Charset NAMES = Charset.forName(System.getProperty("sun.jnu.encoding", System.getProperty("file.encoding")));
 
 	private static final int W = 21, H = 11, PLANES = 5;
@@ -83,22 +82,6 @@ public class PathCharactersTest {
 		File dir = new File(tmp.getRoot(), name);
 		assertTrue("cannot make " + dir, dir.mkdir());
 		return dir;
-	}
-
-	/** Whether Windows' narrow calls take path as it is (each of its characters in the ANSI code page). */
-	private static boolean inAnsi(String path) {
-		return NAMES.newEncoder().canEncode(path);
-	}
-
-	/**
-	 * On Windows, skips the test unless the natives can pass f's path on: in
-	 * the ANSI code page, or else as its 8.3 short form, if the volume keeps
-	 * short names (some have them off).
-	 */
-	private static void assumeReachable(File f) {
-		if (!WINDOWS || inAnsi(f.getPath())) return;
-		String s = ParallelReadNative.shortPathName(f.getPath());
-		assumeTrue("the volume keeps no 8.3 short name for " + f + " (" + s + ")", s != null && inAnsi(s));
 	}
 
 	private static void assertPlanes(String what, Object[] expected, ImagePlus imp) {
@@ -139,7 +122,6 @@ public class PathCharactersTest {
 	public void cppTiffStackReads() throws Exception {
 		Layout l = new Layout(16, 1, 1).size(W, H, PLANES).oneBlock(false);
 		File f = TiffFixture.write(new File(folder(), name + " stack.tif"), l);
-		assumeReachable(f);
 		assertEquals("read by cpp-tiff", 0, new ParallelReadNative().getTiffInfo(f.getPath())[ParallelReadNative.TIFF_IMAGEJ]);
 		assertPlanes(f.getPath(), expected(l), new PRT(f.getPath(), false).getImp());
 	}
@@ -149,7 +131,6 @@ public class PathCharactersTest {
 	public void imageJStackReads() throws Exception {
 		Layout l = new Layout(16, 1, 1).size(W, H, PLANES).order(ByteOrder.BIG_ENDIAN);
 		File f = TiffFixture.write(new File(folder(), name + " imagej.tif"), l);
-		assumeReachable(f);
 		assertEquals("read as an ImageJ stack", 1, new ParallelReadNative().getTiffInfo(f.getPath())[ParallelReadNative.TIFF_IMAGEJ]);
 		assertPlanes(f.getPath(), expected(l), new PRT(f.getPath(), false).getImp());
 	}
@@ -160,7 +141,6 @@ public class PathCharactersTest {
 		long[] shape = { H, W, PLANES };
 		File dir = ZarrFixture.writeV2(new File(folder(), name + " v2.zarr"), shape, new long[] { 4, 8, 2 }, 'F',
 			"{\"_ARRAY_DIMENSIONS\": [\"y\", \"x\", \"z\"]}");
-		assumeReachable(dir);
 		Object[] expected = ZarrFixture.planes(shape, ZarrAxisOrder.roles("yxz"), new long[3], shape);
 		assertPlanes(dir.getPath(), expected, new PRZ(dir.getPath(), false).getImp());
 	}
@@ -171,16 +151,14 @@ public class PathCharactersTest {
 		long[] shape = { PLANES, H, W };
 		File dir = ZarrFixture.writeV3(new File(folder(), name + " v3.zarr"), shape, new long[] { 2, 4, 8 }, 'C',
 			new String[] { "z", "y", "x" });
-		assumeReachable(dir);
 		Object[] expected = ZarrFixture.planes(shape, ZarrAxisOrder.roles("zyx"), new long[3], shape);
 		assertPlanes(dir.getPath(), expected, new PRZ(dir.getPath(), false).getImp());
 	}
 
-	/** Saves of files with ASCII names into the folder (on Windows through its short name, when not in the ANSI code page). */
+	/** Saves of files with ASCII names into the folder. */
 	@Test
 	public void savesIntoTheFolder() throws Exception {
 		File dir = folder();
-		assumeReachable(dir);
 		ImagePlus imp = stack();
 		File tif = new File(dir, "saved.tif"), zarr = new File(dir, "saved.zarr");
 		PWT.write(imp, tif.getPath());
@@ -191,52 +169,25 @@ public class PathCharactersTest {
 	}
 
 	/**
-	 * Saves of files named like the folder: they work wherever the name
-	 * reaches the writers, and on Windows, where it is not in the ANSI code
-	 * page (no file that does not exist yet has a short name), fail with an
-	 * error that names the file the user chose and says what to do, leaving
-	 * nothing behind.
+	 * Saves of files named like the folder. A file that does not exist yet
+	 * has no 8.3 short name, so on Windows these work only because the names
+	 * reach the writers as they are.
 	 */
 	@Test
 	public void savesNamedLikeTheFolder() throws Exception {
 		File dir = folder();
 		ImagePlus imp = stack();
 		File tif = new File(dir, name + ".tif"), zarr = new File(dir, name + ".zarr");
-		if (!WINDOWS || inAnsi(tif.getPath())) {
-			assumeReachable(dir);
-			PWT.write(imp, tif.getPath());
-			assertPlanes(tif.getPath(), planesOf(imp), new PRT(tif.getPath(), false).getImp());
-			PWZ.write(imp, zarr);
-			assertPlanes(zarr.getPath(), planesOf(imp), new PRZ(zarr.getPath(), false).getImp());
-			return;
-		}
-		try {
-			PWT.write(imp, tif.getPath());
-			fail("saved " + tif + ", whose name Windows cannot pass to cpp-tiff");
-		}
-		catch (RuntimeException e) {
-			assertNamesAndAdvises(tif, e);
-		}
-		try {
-			PWZ.write(imp, zarr);
-			fail("saved " + zarr + ", whose name Windows cannot pass to cpp-zarr");
-		}
-		catch (RuntimeException e) {
-			assertNamesAndAdvises(zarr, e);
-		}
-		assertEquals("files left behind", Arrays.asList(), sorted(dir.list()));
-	}
-
-	private static void assertNamesAndAdvises(File f, RuntimeException e) {
-		String msg = String.valueOf(e.getMessage());
-		assertTrue("the message names " + f + ": " + msg, msg.contains(f.getPath()));
-		assertTrue("the message says what to do: " + msg, msg.contains("Rename the folder or file, or move the file"));
+		PWT.write(imp, tif.getPath());
+		assertPlanes(tif.getPath(), planesOf(imp), new PRT(tif.getPath(), false).getImp());
+		PWZ.write(imp, zarr);
+		assertPlanes(zarr.getPath(), planesOf(imp), new PRZ(zarr.getPath(), false).getImp());
 	}
 
 	/**
 	 * The natives' messages name the path as it was given: cpp-zarr's hold the
-	 * path it was handed (on Windows in the ANSI code page or short), and the
-	 * exception's text is built from UTF-8, not read as modified UTF-8.
+	 * path it was handed, and the exception's text is built from UTF-8, not
+	 * read as modified UTF-8.
 	 */
 	@Test
 	public void messagesNameThePathAsGiven() throws Exception {

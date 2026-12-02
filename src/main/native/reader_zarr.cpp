@@ -180,15 +180,17 @@ std::string plan(zarr& Zarr, const std::vector<uint64_t>& start, const std::vect
 
 	// Planes compact in neither order are interleaved, in the order that puts
 	// x fastest (C when x comes after y, F when before), by the axes that come
-	// after y there, such as the channels of a (t, z, y, x, c) array. cpp-zarr
-	// then copies every chunk element by element into cache lines that the
-	// threads copying the other indices write too (17 GB at 7.7 GB/s on 48
-	// cores and 1.6 GB/s on 24, against 26 and 11 GB/s for one channel), and
-	// the planes are gathered again. When x is stored faster than y, these
-	// axes are read one index at a time instead, each read's planes compact
-	// blocks with x fastest, if that decodes no chunk twice: no chunk spans two
-	// indices of the axis, or the chunks store it slowest of their axes of
-	// more than one index (channel-planar chunks, stored (t, c, z, y, x) by a
+	// after y there, such as the channels of a (t, z, y, x, c) array.
+	// cpp-zarr 1.7.3 copied every such chunk element by element, each chunk's
+	// pass writing all of the output's cache lines again (17 GB at 7.7 GB/s on
+	// 48 cores and 1.6 GB/s on 24, against 26 and 11 GB/s for one channel), and
+	// the planes are gathered again. cpp-zarr 1.8 copies these chunks a row at
+	// a time, a block's chunks together; the rule below is from the 1.7.3
+	// measurements and has not been measured again. When x is stored faster than
+	// y, these axes are read one index at a time instead, each read's planes
+	// compact blocks with x fastest, if that decodes no chunk twice: no chunk
+	// spans two indices of the axis, or the chunks store it slowest of their axes
+	// of more than one index (channel-planar chunks, stored (t, c, z, y, x) by a
 	// transpose codec), compressed by blosc or not at all, which a read of one
 	// index decodes only the part of. Each read must hold at least a 64th of a
 	// slab (16 MiB): a read costs about a millisecond beyond its data.

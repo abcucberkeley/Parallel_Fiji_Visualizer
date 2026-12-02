@@ -16,12 +16,13 @@
 
 namespace {
 
-// Rows per strip as cpp-tiff 1.7.3 chooses them for a write of nSlices slices
-// (autoStripRows in parallelwritetiff.cpp, which it does not export): 512,
-// fewer when the write would have fewer than 256 strips, but never under 64
-// KB. A save in runs passes the rows of the whole image to every run, so that
-// its file is the one a write of the image in one piece gives (SlabSaveTest
-// compares the two byte for byte, which catches a change upstream).
+// Rows per strip as cpp-tiff chooses them (unchanged in 1.8.1) for a write of
+// nSlices slices (autoStripRows in parallelwritetiff.cpp, which it does not
+// export): 512, fewer when the write would have fewer than 256 strips, but
+// never under 64 KB. A save in runs passes the rows of the whole image to
+// every run, so that its file is the one a write of the image in one piece
+// gives (SlabSaveTest compares the two byte for byte, which catches a change
+// upstream).
 uint64_t stripRows(uint64_t x, uint64_t y, uint64_t nSlices, uint64_t pixelBytes) {
 	const uint64_t kRows = 512, kStrips = 256, kMinBytes = (uint64_t)64 << 10;
 	const uint64_t slices = std::max<uint64_t>(nSlices, 1);
@@ -72,7 +73,8 @@ JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_parallelWriteTi
 	// "zstd" and "none" should we ever expose a compression choice in the UI.
 	// Since cpp-tiff 1.7.0 a failed write (full disk, quota, unwritable path)
 	// is reported with a nonzero return instead of leaving a partial file.
-	const uint8_t failed = writeTiffParallelHelper(fName, buf, (uint64_t)bits, "w", ux, uy, uz, 0, false, "lzw");
+	// Mode "wc" is the layout of "w" up to cpp-tiff 1.7.3 (see writeTiffPlanes).
+	const uint8_t failed = writeTiffParallelHelper(fName, buf, (uint64_t)bits, "wc", ux, uy, uz, 0, false, "lzw");
 	free(buf);
 	if (failed) pfv::throwRuntime(env, writeFailed);
 }
@@ -132,14 +134,19 @@ JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_writeTiffPlanes
 	const void* buf = (const void*)(intptr_t)address;
 	uint8_t failed;
 	const double began = now();
+	// Mode "wc" is the layout cpp-tiff wrote as "w" up to 1.7.3 (each slice's
+	// directory after its data). Since 1.8.0 "w" puts every directory first on
+	// Linux and Windows while "a" still appends in the old layout, so only "wc"
+	// keeps the file of a save in runs the file of a save in one piece, and the
+	// files of earlier versions.
 	if (!append && slices == totalSlices) {
-		failed = writeTiffParallelHelper(fName, buf, (uint64_t)bits, "w", ux, uy, uz, 0, false, "lzw");
+		failed = writeTiffParallelHelper(fName, buf, (uint64_t)bits, "wc", ux, uy, uz, 0, false, "lzw");
 	}
 	else {
 		// libtiff's append mode links each new directory to the last one,
 		// which it finds by walking the file's directories: once a run.
 		const uint64_t rows = stripRows(ux, uy, (uint64_t)totalSlices, (uint64_t)bits / 8);
-		failed = writeTiffParallelWrapper(ux, uy, uz, fName, buf, (uint64_t)bits, 0, rows, append ? "a" : "w", false, "lzw");
+		failed = writeTiffParallelWrapper(ux, uy, uz, fName, buf, (uint64_t)bits, 0, rows, append ? "a" : "wc", false, "lzw");
 	}
 	if (timingWanted())
 		fprintf(stderr, "    [native tiff write] %d slices%s in %.3f s\n", (int)slices, append ? " appended" : "", now() - began);

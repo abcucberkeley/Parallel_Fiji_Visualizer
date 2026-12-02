@@ -106,10 +106,10 @@ message(STATUS "Native libraries will be staged into: ${STAGE_DIRS}")
 # (BUILD_SHARED_LIBS, SKIP_INSTALL_ALL, ...) which would leak into this build
 # under add_subdirectory/FetchContent.
 # ---------------------------------------------------------------------------
-set(CPP_TIFF_VERSION v1.7.3)
-set(CPP_TIFF_SHA256 b9692fe7fe9b213b3361bf0fee8a4496814452c3cc59513ed69cba28c8b901c9)
-set(CPP_ZARR_VERSION v1.7.3)
-set(CPP_ZARR_SHA256 1593e236296ef8cfcfd536932c16d258947f6ea565a4bc2b3fabf58a64c6e292)
+set(CPP_TIFF_VERSION v1.8.1)
+set(CPP_TIFF_SHA256 97181eaeef6a998d031e8c3e3ed05a388d925667ef5a4544854891191f1b2999)
+set(CPP_ZARR_VERSION v1.8.1)
+set(CPP_ZARR_SHA256 4f86ace76d03be3c63a037195e9555a7caaf40389a81f05c313e9087b975931d)
 
 set(DEPS_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/deps")
 set(TIFF_PREFIX "${DEPS_PREFIX}/cpp-tiff")

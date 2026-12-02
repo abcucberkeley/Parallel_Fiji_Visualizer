@@ -291,10 +291,9 @@ public class ImageJStackReadTest {
 
 	/**
 	 * Paths with a space read; a path with a character outside ASCII as well
-	 * where the JVM names files in UTF-8, and on Windows where the character
-	 * is in the ANSI code page (which the natives pass paths in there), and
-	 * anywhere just as cpp-tiff reads such a path. PathCharactersTest has
-	 * the characters outside any code page.
+	 * where the JVM names files in UTF-8 and on Windows, and anywhere just as
+	 * cpp-tiff reads such a path. PathCharactersTest has characters outside
+	 * Windows' code pages.
 	 */
 	@Test
 	public void pathsWithSpacesAndOtherCharacters() throws Exception {
@@ -321,8 +320,9 @@ public class ImageJStackReadTest {
 
 	/**
 	 * Whether the natives open every file Java names in encoding: the natives
-	 * pass paths in UTF-8, and on Windows in the ANSI code page, which is the
-	 * encoding Java names files in there (see nativePath in jni_marshal.h).
+	 * pass paths in UTF-8, and on Windows, where Java names files with
+	 * wide-character calls, open them with wide-character calls too (see
+	 * nativePath in jni_marshal.h).
 	 */
 	private static boolean namesReachNatives(String encoding) {
 		return System.getProperty("os.name").startsWith("Windows") || Charset.forName(encoding).equals(StandardCharsets.UTF_8);

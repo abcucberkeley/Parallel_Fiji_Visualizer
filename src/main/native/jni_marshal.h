@@ -11,7 +11,7 @@
 #include <omp.h>
 
 #ifdef _WIN32
-// For the conversion of paths (see nativePath), without windows.h's min and
+// For the short forms of paths (see nativePath), without windows.h's min and
 // max macros or its rarely used headers
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -20,13 +20,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-// (MinGW's headers define them only for some _WIN32_WINNT targets)
-#ifndef WC_ERR_INVALID_CHARS
-#define WC_ERR_INVALID_CHARS 0x00000080
-#endif
-#ifndef WC_NO_BEST_FIT_CHARS
-#define WC_NO_BEST_FIT_CHARS 0x00000400
-#endif
 #endif
 
 // Shared helpers for moving image data between JNI arrays and native buffers.
@@ -95,6 +88,20 @@ inline std::string utf8Of(const jchar* s, size_t n) {
 		}
 	}
 	return out;
+}
+
+// Whether the n UTF-16 units of s hold a lone surrogate: a D800-DBFF unit not
+// followed by a DC00-DFFF unit, or a DC00-DFFF unit on its own. Such text
+// has no UTF-8 (utf8Of writes '?' for it).
+template <typename Unit> inline bool hasLoneSurrogate(const Unit* s, size_t n) {
+	for (size_t i = 0; i < n; i++) {
+		const uint32_t c = (uint32_t)s[i];
+		if (c >= 0xD800 && c <= 0xDBFF && i + 1 < n && (uint32_t)s[i + 1] >= 0xDC00 && (uint32_t)s[i + 1] <= 0xDFFF)
+			i++;
+		else if (c >= 0xD800 && c <= 0xDFFF)
+			return true;
+	}
+	return false;
 }
 
 // The UTF-16 of the UTF-8 text s; a byte that does not start a valid UTF-8
@@ -181,33 +188,6 @@ struct NativePath {
 #ifdef _WIN32
 namespace win {
 
-// w in the ANSI code page, in which narrow Win32 calls (CreateFileA, fopen,
-// mkdir) read their paths, if each of its characters is there as itself:
-// WC_NO_BEST_FIT_CHARS keeps stand-ins that look alike (a plain a for an a
-// with a ring) from naming another file, and the bytes are read back to be sure.
-inline bool toAnsi(const std::wstring& w, std::string& out) {
-	if (w.empty()) {
-		out.clear();
-		return true;
-	}
-	// With "Beta: Use Unicode UTF-8 for worldwide language support" the ANSI
-	// code page is UTF-8, which takes neither that flag nor usedDefault
-	const bool utf8 = GetACP() == CP_UTF8;
-	const DWORD flags = utf8 ? WC_ERR_INVALID_CHARS : WC_NO_BEST_FIT_CHARS;
-	BOOL usedDefault = FALSE;
-	const int n = WideCharToMultiByte(CP_ACP, flags, w.data(), (int)w.size(), nullptr, 0, nullptr, utf8 ? nullptr : &usedDefault);
-	if (n <= 0 || usedDefault) return false;
-	std::string a((size_t)n, '\0');
-	if (WideCharToMultiByte(CP_ACP, flags, w.data(), (int)w.size(), &a[0], n, nullptr, utf8 ? nullptr : &usedDefault) != n || usedDefault)
-		return false;
-	const int m = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, a.data(), n, nullptr, 0);
-	if (m != (int)w.size()) return false;
-	std::wstring back((size_t)m, L'\0');
-	if (MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, a.data(), n, &back[0], m) != m || back != w) return false;
-	out.swap(a);
-	return true;
-}
-
 // The 8.3 short form of the path w of a file or folder that exists. Where
 // the volume keeps no short name for a component, Windows gives that
 // component as it is.
@@ -245,17 +225,15 @@ inline bool shortPathOf(const std::wstring& w, std::wstring& out) {
 // pending, if it cannot be passed to them. Every JNI function that takes a
 // path converts it here, RawFile's reads included, so all open the same file.
 //
-// It is UTF-8 (standard, not JNI's modified UTF-8) everywhere but on Windows.
-// There cpp-tiff and cpp-zarr 1.7.3 open files with narrow calls (TIFFOpen's
-// CreateFileA, fopen, std::ifstream of a std::string), which read the path in
-// the ANSI code page, as MATLAB passes it: an ASCII path goes as it is; else
-// the path in the ANSI code page, where it has all of its characters; else
-// its 8.3 short form (ASCII where the volume keeps short names), for a file
-// not made yet that of its deepest existing folder followed by the rest, if
-// that is in the ANSI code page. A path none of these can name is refused,
-// with a message saying what to do.
-// TODO: remove the Windows conversion when PFV moves to cpp-tiff and cpp-zarr
-// releases that accept UTF-8 paths on Windows, and pass UTF-8 there too.
+// It is standard UTF-8 (not JNI's modified UTF-8) on every platform. Since
+// 1.8.0, cpp-tiff and cpp-zarr open paths on Windows with wide-character
+// calls after decoding them as UTF-8, and RawFile does the same. A path must
+// be valid UTF-8 there: the libraries read anything else in the ANSI code
+// page, where its bytes can name another file. A Java path with a lone
+// surrogate has no UTF-8; on Windows, where file names can hold one, it goes
+// as its 8.3 short form (for a file not made yet, that of its deepest
+// existing folder followed by the rest) if that has none, and is refused
+// otherwise, with a message saying what to do.
 inline bool nativePath(JNIEnv* env, jstring path, NativePath& out) {
 	if (path == nullptr) {
 		throwRuntime(env, "No file name was given");
@@ -266,31 +244,31 @@ inline bool nativePath(JNIEnv* env, jstring path, NativePath& out) {
 	if (n > 0) env->GetStringRegion(path, 0, n, u.data());
 	if (env->ExceptionCheck()) return false;
 	out.utf8 = utf8Of(u.data(), (size_t)n);
-	bool ascii = true;
 	for (jsize i = 0; i < n; i++) {
 		if (u[(size_t)i] == 0) {
 			// C would take the path to end there, at another file
 			throwRuntime(env, "The path \"" + out.utf8 + "\" holds a NUL character, which no file name can hold");
 			return false;
 		}
-		if (u[(size_t)i] >= 0x80) ascii = false;
 	}
 #ifdef _WIN32
-	if (ascii) {
+	if (!hasLoneSurrogate(u.data(), (size_t)n)) {
 		out.native = out.utf8;
 		return true;
 	}
 	const std::wstring w(u.begin(), u.begin() + n);
 	std::wstring s;
-	if (win::toAnsi(w, out.native)) return true;
-	if (win::shortPathOf(w, s) && win::toAnsi(s, out.native)) return true;
+	if (win::shortPathOf(w, s) && !hasLoneSurrogate(s.data(), s.size())) {
+		const std::vector<jchar> su(s.begin(), s.end());
+		out.native = utf8Of(su.data(), su.size());
+		return true;
+	}
 	out.native.clear();
 	throwRuntime(env, out.utf8 + ": the name of a folder or file in this path has characters that Windows cannot pass to "
 		"the TIFF and Zarr readers and writers in this version of the plugin. Rename the folder or file, or move the file "
 		"to a folder whose path has none of them.");
 	return false;
 #else
-	(void)ascii;
 	out.native = out.utf8;
 	return true;
 #endif
@@ -298,8 +276,9 @@ inline bool nativePath(JNIEnv* env, jstring path, NativePath& out) {
 
 // Called from JNI_OnLoad of each JNI library. cpp-tiff and cpp-zarr each link
 // a private copy of the C++ runtime (-static-libstdc++), and on macOS and
-// Windows of GCC's unwinder too (-static-libgcc); our libraries take their C++
-// runtime from libcppTiff's exported copy. A cpp-zarr exception could
+// Windows of GCC's unwinder too (-static-libgcc); our libraries took theirs
+// from libcppTiff's exported copy up to 1.7.3, and since 1.8.0, which exports
+// none of it on Linux and macOS, link their own. A cpp-zarr exception could
 // therefore be unwound by cpp-zarr's unwinder but handled in our frames by
 // cpp-tiff's personality routine, whose unwinder helpers (GCC < 14) fill their
 // register-size table only the first time their own unwinder runs; until then

@@ -252,10 +252,10 @@ public class ParallelReadNative {
 
 	/**
 	 * For tests: the 8.3 short form Windows gives the path of a file or folder
-	 * that exists, which the natives pass to the readers for a path that is
-	 * not all in the ANSI code page; null if there is none, or elsewhere than
-	 * on Windows. Where the volume keeps no short name for a component, it is
-	 * in the result as it is.
+	 * that exists, which the natives pass to the readers for a path that has
+	 * no UTF-8 (one with a lone surrogate); null if there is none, or
+	 * elsewhere than on Windows. Where the volume keeps no short name for a
+	 * component, it is in the result as it is.
 	 */
 	static native String shortPathName(String path);
 
