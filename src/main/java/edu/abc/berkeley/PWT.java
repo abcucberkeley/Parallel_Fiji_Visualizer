@@ -107,6 +107,10 @@ public class PWT {
 		final long planeElems = (long)x*y, planeBytes = planeElems*(bits/8);
 		final long totalBytes = planeBytes*z;
 		final File outFile = new File(fileName).getAbsoluteFile();
+		// (a folder there could not be replaced by the file: refused before
+		// anything is written, rather than after)
+		if(outFile.isDirectory()) throw new RuntimeException("Could not save " + outFile.getName()
+			+ ": a folder of that name is in the way; choose another name");
 		// Written under a name of its own beside the file, which becomes the
 		// file only once complete: a save that fails leaves the folder as it
 		// was, a file of that name included
@@ -178,8 +182,9 @@ public class PWT {
 	}
 
 	/**
-	 * The name a save writes file under until it is complete: hidden, beside
-	 * it (so the rename stays on one file system), and of this save alone.
+	 * The name a save writes file under until it is complete: temporary
+	 * (and hidden, where a leading dot hides files), beside it (so the
+	 * rename stays on one file system), and of this save alone.
 	 */
 	static File partOf(File file) {
 		File f = file.getAbsoluteFile();
@@ -191,13 +196,12 @@ public class PWT {
 	/**
 	 * e, or for a message that names the part a save writes (as the natives'
 	 * do when they cannot pass its path on), the same message naming the file
-	 * the user chose instead: the part is hidden, and its name means nothing
-	 * to them.
+	 * the user chose instead: the part is temporary, and its name means
+	 * nothing to them.
 	 */
 	static RuntimeException naming(RuntimeException e, File part, File file) {
 		String msg = e.getMessage();
-		// (a complete part whose rename failed is named as it is, for the user to rename)
-		if(msg == null || part.equals(file) || !msg.contains(part.getPath()) || e.getCause() instanceof PartKept) return e;
+		if(msg == null || part.equals(file) || !msg.contains(part.getPath())) return e;
 		return new RuntimeException(msg.replace(part.getPath(), file.getPath()), e);
 	}
 
@@ -211,7 +215,7 @@ public class PWT {
 	private static final boolean WINDOWS = System.getProperty("os.name", "").startsWith("Windows");
 
 	/** How long, in ms, moveIntoPlace retries a rename that Windows refuses (settable for tests). */
-	static volatile long renameRetryMillis = 10000;
+	static volatile long renameRetryMillis = 30000;
 
 	/**
 	 * Renames the complete part to file, replacing a file of that name (in one
@@ -220,9 +224,11 @@ public class PWT {
 	 * On Windows a file or folder cannot be renamed while another program (a
 	 * virus scanner, the search indexer, a cloud-sync helper) has it, or a file
 	 * in it, open without sharing its deletion; such programs open new files
-	 * for a moment, so a refused rename is retried, with growing pauses, for
-	 * renameRetryMillis. If it still fails, the part (complete) is kept and
-	 * PartKept names it: a long save is not lost to a rename.
+	 * for a moment (a virus scanner may take a while over the many chunk
+	 * files of a large Zarr save), so a refused rename is retried, with
+	 * growing pauses, for renameRetryMillis. If it still fails, the part
+	 * (complete) is kept and PartKept names it: a long save is not lost to a
+	 * rename.
 	 */
 	static void moveIntoPlace(File part, File file) throws IOException {
 		long deadline = System.nanoTime() + renameRetryMillis * 1000000L;
@@ -234,8 +240,10 @@ public class PWT {
 			}
 			catch(IOException e) {
 				long left = (deadline - System.nanoTime()) / 1000000L;
-				// (no program lets go of a folder in the way: an empty one was removed before)
-				if(!WINDOWS || !inUse(e) || file.isDirectory() || left <= 0) throw kept(part, file, e);
+				// (no program lets go of a folder in the way, an empty one was removed
+				// before, and a read-only file stays so)
+				if(!WINDOWS || !inUse(e) || file.isDirectory() || (file.isFile() && !file.canWrite()) || left <= 0)
+					throw kept(part, file, e);
 				try {
 					Thread.sleep(Math.min(pause, left));
 				}
@@ -266,19 +274,37 @@ public class PWT {
 	 * not read). The kinds Java names otherwise are no such thing.
 	 */
 	private static boolean inUse(IOException e) {
-		return e instanceof AccessDeniedException || e instanceof FileSystemException
+		return e instanceof AccessDeniedException || (e instanceof FileSystemException
 			&& !(e instanceof NoSuchFileException || e instanceof FileAlreadyExistsException
 				|| e instanceof DirectoryNotEmptyException || e instanceof NotDirectoryException
-				|| e instanceof AtomicMoveNotSupportedException);
+				|| e instanceof AtomicMoveNotSupportedException));
 	}
 
-	/** e, or if the part is still there (complete: its rename was the save's last step), PartKept naming it, also in ImageJ's log. */
-	private static IOException kept(File part, File file, IOException e) {
+	/**
+	 * e, or if the part is still there (complete: its rename, and what makes
+	 * way for it, are the save's last step), PartKept naming it, also in
+	 * ImageJ's log. Its sentences are on lines of their own, as ImageJ's
+	 * dialog shows them.
+	 */
+	static IOException kept(File part, File file, IOException e) {
 		if(!part.exists()) return e;
-		PartKept k = new PartKept("The save is complete, but it could not be renamed to " + file + " (" + e
-			+ "). It is kept under its hidden name, " + part + ", and can be renamed to " + file.getName() + ".", e);
+		PartKept k = new PartKept("The save is complete, but could not be renamed to " + file + " (" + reason(e) + ").\n"
+			+ "It is kept under its temporary name, " + part + ",\n"
+			+ "which can be renamed to " + file.getName() + ".", e);
 		IJ.log(k.getMessage());
 		return k;
+	}
+
+	/**
+	 * Why e failed, without the paths it names (the message names them): the
+	 * system's reason, or for an exception that gives none (Java's
+	 * AccessDeniedException) its kind, "access denied".
+	 */
+	private static String reason(IOException e) {
+		String r = e instanceof FileSystemException ? ((FileSystemException) e).getReason() : e.getMessage();
+		if(r != null) return r;
+		String kind = e.getClass().getSimpleName().replaceFirst("Exception$", "");
+		return kind.replaceAll("(?<=[a-z])(?=[A-Z])", " ").toLowerCase(Locale.ROOT);
 	}
 
 	/** A complete save whose rename failed: its part is kept, not removed, and the message names it. */

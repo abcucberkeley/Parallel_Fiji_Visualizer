@@ -101,6 +101,10 @@ public class PWZ {
 			t = 1;
 		}
 		if(bits != 8 && bits != 16 && bits != 32) throw new RuntimeException("Unsupported bit depth for Zarr writing (expected 8, 16 or 32)");
+		// (a file there could not be replaced by the array, or would be by its
+		// folder, as Windows renames: refused before anything is written)
+		if(dir.exists() && !dir.isDirectory()) throw new RuntimeException("Could not save " + dir.getName()
+			+ ": a file of that name is in the way; choose another name");
 		boolean hyperstack = c > 1 || t > 1;
 		long plane = (long)w*h, planeBytes = plane*(bits/8);
 		long[] shape, chunks;
@@ -167,8 +171,17 @@ public class PWZ {
 			Files.write(new File(out, ZarrMetadata.V2_ATTRIBUTES).toPath(), json.append("]}\n").toString().getBytes(StandardCharsets.UTF_8));
 			sampler.stop();
 			if(!inPlace) {
-				// An empty folder of that name (made in the file chooser) gives way
-				if(dir.isDirectory()) Files.delete(dir.toPath());
+				// An empty folder of that name (made in the file chooser) gives way;
+				// if it cannot (something was put in it meanwhile, or another
+				// program works in it), the complete array is kept all the same
+				if(dir.isDirectory()) {
+					try {
+						Files.delete(dir.toPath());
+					}
+					catch(IOException e) {
+						throw PWT.kept(out, dir, e);
+					}
+				}
 				PWT.moveIntoPlace(out, dir);
 			}
 			done = true;
@@ -248,6 +261,7 @@ public class PWZ {
 		private final File[] samples;
 		private volatile double fraction = 0;
 		private volatile boolean running = true;
+		private final Thread thread;
 
 		ChunkSampler(File dir, long[] shape, long[] chunkShape) {
 			int nd = shape.length;
@@ -272,7 +286,7 @@ public class PWZ {
 				for(int d = 0; d < nd; d++) key.append(d > 0 ? "/" : "").append(g[d]);
 				samples[s] = new File(dir, key.toString());
 			}
-			Thread t = new Thread(() -> {
+			thread = new Thread(() -> {
 				while(running) {
 					int done = 0;
 					for(File f : samples) if(f.isFile()) done++;
@@ -285,8 +299,8 @@ public class PWZ {
 					}
 				}
 			}, "PFV Zarr write progress");
-			t.setDaemon(true);
-			t.start();
+			thread.setDaemon(true);
+			thread.start();
 		}
 
 		@Override
@@ -294,8 +308,20 @@ public class PWZ {
 			return fraction;
 		}
 
+		/**
+		 * Stops sampling, and waits (up to a second) for the thread to end, so
+		 * that it is not looking in the folder when the folder is renamed:
+		 * on Windows that could refuse the rename.
+		 */
 		void stop() {
 			running = false;
+			thread.interrupt();
+			try {
+				thread.join(1000);
+			}
+			catch(InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
 		}
 	}
 }

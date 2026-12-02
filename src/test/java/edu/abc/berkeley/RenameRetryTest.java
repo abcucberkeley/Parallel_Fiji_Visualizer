@@ -13,6 +13,8 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -31,11 +33,11 @@ import ij.process.ImageProcessor;
 import ij.process.ShortProcessor;
 
 /**
- * A save writes under a hidden name and renames it when complete. On
+ * A save writes under a temporary name and renames it when complete. On
  * Windows another program (a virus scanner, the indexer, a sync helper) can
  * hold the file, or a file in the folder, open for a moment, and the rename
  * is refused meanwhile: it is retried. A rename that still fails keeps the
- * complete save under its hidden name and says where it is, rather than
+ * complete save under its temporary name and says where it is, rather than
  * deleting it; a save that fails before the rename removes its part, as it
  * always did.
  *
@@ -217,12 +219,22 @@ public class RenameRetryTest {
 		}
 	}
 
-	/** The message names the kept part as it is, not as the file chosen (as naming does for other errors). */
+	/**
+	 * A kept part's message names the part and the file chosen once each, on
+	 * lines of their own, with the system's reason (or for Java's
+	 * AccessDeniedException, which gives none, its kind).
+	 */
 	@Test
-	public void namingLeavesAKeptPartsMessage() {
-		File target = new File(tmp.getRoot(), "out.tif"), part = PWT.partOf(target);
-		RuntimeException kept = new RuntimeException("kept as " + part, new PWT.PartKept("kept as " + part, new IOException()));
-		assertTrue(PWT.naming(kept, part, target) == kept);
+	public void aKeptPartsMessage() throws Exception {
+		File target = new File(tmp.getRoot(), "out.tif");
+		File part = partFile(target);
+		String msg = PWT.kept(part, target, new FileSystemException(part.getPath(), target.getPath(), "the reason")).getMessage();
+		assertTrue(msg, msg.contains("(the reason)") && msg.contains(part.getPath()) && msg.contains("\n"));
+		assertEquals(msg, msg.indexOf(part.getPath()), msg.lastIndexOf(part.getPath()));
+		assertFalse(msg, msg.contains("Exception"));
+		msg = PWT.kept(part, target, new AccessDeniedException(part.getPath(), target.getPath(), null)).getMessage();
+		assertTrue(msg, msg.contains("(access denied)"));
+		// (other errors that name the part name the file chosen instead)
 		RuntimeException other = new RuntimeException("cannot write " + part);
 		assertEquals("cannot write " + target, PWT.naming(other, part, target).getMessage());
 	}
@@ -275,7 +287,7 @@ public class RenameRetryTest {
 		return new ImagePlus("virtual", stack);
 	}
 
-	/** The hidden parts in folder. */
+	/** The parts (temporary files and folders of saves) in folder. */
 	private static List<File> parts(File folder) {
 		List<File> parts = new ArrayList<>();
 		File[] all = folder.listFiles();
@@ -296,16 +308,30 @@ public class RenameRetryTest {
 			assertArrayEquals("plane " + n, (short[]) expected.getStack().getPixels(n), (short[]) read.getStack().getPixels(n));
 	}
 
-	/** The save of a TIFF over a folder fails at the rename; the TIFF is kept under its hidden name, complete. */
+	/** Makes a folder with a file in it at target, as another program might while a save runs. */
+	private static void folderInTheWay(File target) throws IOException {
+		if (target.exists()) return;
+		assertTrue(target.mkdir());
+		Files.write(new File(target, "b.txt").toPath(), bytes("in the way"));
+	}
+
+	private static void assertInTheWay(File target) throws IOException {
+		assertArrayEquals(bytes("in the way"), Files.readAllBytes(new File(target, "b.txt").toPath()));
+	}
+
+	/**
+	 * A folder that turns up at the TIFF's name while it is saved (as its last
+	 * plane is read) stops the rename, everywhere; the TIFF is kept under its
+	 * temporary name, complete.
+	 */
 	@Test
 	public void aTiffWhoseRenameFailsIsKept() throws Exception {
 		Natives.required();
 		PWT.renameRetryMillis = 1000;
-		ImagePlus imp = stack(3);
-		File file = new File(tmp.getRoot(), "saved.tif");
-		assertTrue(file.mkdir());
-		Files.write(new File(file, "b.txt").toPath(), bytes("in the way"));
-		File folder = file.getParentFile();
+		final File folder = tmp.getRoot(), file = new File(folder, "saved.tif");
+		ImagePlus imp = virtual(3, n -> {
+			if (n == 3) folderInTheWay(file);
+		});
 		try {
 			PWT.write(imp, file.getPath());
 			fail("saved over a folder");
@@ -315,32 +341,99 @@ public class RenameRetryTest {
 			assertTrue(e.getMessage(), e.getMessage().contains(part.getPath()));
 			File copy = new File(folder, "copy.tif");
 			Files.copy(part.toPath(), copy.toPath());
-			assertSamePlanes(imp, new PRT(copy.getPath(), false).getImp());
+			assertSamePlanes(stack(3), new PRT(copy.getPath(), false).getImp());
 		}
+		assertInTheWay(file);
 	}
 
-	/** The save of a Zarr array over a file fails at the rename; the array is kept under its hidden name, complete. */
+	/**
+	 * A folder that turns up at the array's name while it is saved, with a
+	 * file in it, does not give way to the array, everywhere; the array is
+	 * kept under its temporary name, complete.
+	 */
 	@Test
 	public void aZarrWhoseRenameFailsIsKept() throws Exception {
 		Natives.required();
 		PWT.renameRetryMillis = 1000;
-		ImagePlus imp = stack(3);
+		final File folder = tmp.getRoot(), dir = new File(folder, "saved.zarr");
+		ImagePlus imp = virtual(3, n -> {
+			if (n == 3) folderInTheWay(dir);
+		});
+		try {
+			PWZ.write(imp, dir);
+			fail("saved over a folder with a file in it");
+		}
+		catch (RuntimeException e) {
+			File part = onlyPart(folder);
+			assertTrue(e.getMessage(), e.getMessage().contains(part.getPath()));
+			File copy = new File(folder, "copy.zarr");
+			Files.move(part.toPath(), copy.toPath());
+			assertSamePlanes(stack(3), new PRZ(copy.getPath(), false).getImp());
+		}
+		assertInTheWay(dir);
+	}
+
+	/** A TIFF to be saved where a folder is: refused before anything is written, the folder untouched. */
+	@Test
+	public void aTiffOverAFolderIsRefused() throws Exception {
+		Natives.required();
+		File file = new File(tmp.getRoot(), "saved.tif");
+		folderInTheWay(file);
+		try {
+			PWT.write(stack(3), file.getPath());
+			fail("saved over a folder");
+		}
+		catch (RuntimeException e) {
+			assertTrue(e.getMessage(), e.getMessage().contains("in the way"));
+		}
+		assertInTheWay(file);
+		assertEquals(1, file.list().length);
+		assertEquals(new ArrayList<File>(), parts(tmp.getRoot()));
+	}
+
+	/** A Zarr array to be saved where a file is: refused before anything is written, the file untouched. */
+	@Test
+	public void aZarrOverAFileIsRefused() throws Exception {
+		Natives.required();
 		File dir = new File(tmp.getRoot(), "saved.zarr");
 		Files.write(dir.toPath(), bytes("in the way"));
 		try {
-			PWZ.write(imp, dir);
+			PWZ.write(stack(3), dir);
 			fail("saved over a file");
 		}
 		catch (RuntimeException e) {
-			File part = onlyPart(tmp.getRoot());
-			assertTrue(e.getMessage(), e.getMessage().contains(part.getPath()));
-			File copy = new File(tmp.getRoot(), "copy.zarr");
-			Files.move(part.toPath(), copy.toPath());
-			assertSamePlanes(imp, new PRZ(copy.getPath(), false).getImp());
+			assertTrue(e.getMessage(), e.getMessage().contains("in the way"));
 		}
+		assertArrayEquals(bytes("in the way"), Files.readAllBytes(dir.toPath()));
+		assertEquals(new ArrayList<File>(), parts(tmp.getRoot()));
 	}
 
-	/** Windows: a TIFF saved over a file another program holds open is kept under its hidden name; the old file stays. */
+	/** Windows: a read-only file is never let go of, so its rename is not retried; the part is kept. */
+	@Test
+	public void aReadOnlyTargetIsNotWaitedFor() throws Exception {
+		windowsOnly();
+		File target = new File(tmp.getRoot(), "out.tif");
+		Files.write(target.toPath(), bytes("saved before"));
+		File part = partFile(target);
+		assertTrue(target.setWritable(false));
+		long start = System.nanoTime();
+		try {
+			PWT.moveIntoPlace(part, target);
+			fail("replaced a read-only file");
+		}
+		catch (PWT.PartKept e) {
+			assertTrue(e.getMessage(), e.getMessage().contains(part.getPath()));
+		}
+		finally {
+			target.setWritable(true);
+		}
+		long ms = (System.nanoTime() - start) / 1000000;
+		assertTrue("waited " + ms + " ms", ms < 5000);
+		assertArrayEquals(bytes("file content"), Files.readAllBytes(part.toPath()));
+		assertArrayEquals(bytes("saved before"), Files.readAllBytes(target.toPath()));
+	}
+
+	/** Windows: a TIFF saved over a file another program holds open is kept under its temporary name; the old file stays. */
 	@Test
 	public void aTiffSavedOverAHeldFileIsKept() throws Exception {
 		windowsOnly();
@@ -366,7 +459,7 @@ public class RenameRetryTest {
 	/**
 	 * Windows: a Zarr save whose array has a file held open (opened while the
 	 * second channel is fetched, after the first one's chunks are written) is
-	 * kept under its hidden name.
+	 * kept under its temporary name.
 	 */
 	@Test
 	public void aZarrWithAHeldFileIsKept() throws Exception {
