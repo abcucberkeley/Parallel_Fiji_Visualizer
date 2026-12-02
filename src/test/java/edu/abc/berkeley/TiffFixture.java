@@ -15,7 +15,8 @@ import java.util.List;
  * writer and ImageJ's do not produce: several samples per pixel at 16 bits,
  * and ImageJ stacks stored as one directory followed by every plane in one
  * block (how ImageJ saves stacks over 4 GB), in either byte order, classic or
- * BigTIFF, of every pixel type the plugin reads ({@link Layout}).
+ * BigTIFF, of every pixel type the plugin reads ({@link Layout}); and stacks
+ * compressed with zstd ({@link #writeZstd}).
  */
 final class TiffFixture {
 
@@ -78,6 +79,59 @@ final class TiffFixture {
 		short[] p = new short[w * h];
 		for (int i = 0; i < p.length; i++) p[i] = value(z, s, i);
 		return p;
+	}
+
+	/**
+	 * A 16-bit gray stack of the given slices compressed with zstd (Compression
+	 * 50000, as libtiff writes it): a directory per slice, no ImageJ description,
+	 * each slice in strips of rowsPerStrip rows (at least two strips), each strip
+	 * one zstd frame ({@link ZstdFixture}). The pixels are those of {@link #plane}.
+	 */
+	static File writeZstd(File f, int w, int h, int slices, int rowsPerStrip) throws IOException {
+		final int strips = (h + rowsPerStrip - 1) / rowsPerStrip;
+		if (strips < 2) throw new IllegalArgumentException("the strip lists are stored outside the entries: use several strips");
+		final byte[][][] frames = new byte[slices][strips][];
+		int data = 0;
+		for (int z = 0; z < slices; z++)
+			for (int s = 0; s < strips; s++) {
+				final int first = s * rowsPerStrip, rows = Math.min(rowsPerStrip, h - first);
+				ByteBuffer strip = ByteBuffer.allocate(w * rows * 2).order(ByteOrder.LITTLE_ENDIAN);
+				for (int p = first * w; p < (first + rows) * w; p++) strip.putShort(value(z, 0, p));
+				frames[z][s] = ZstdFixture.frame(strip.array());
+				data += frames[z][s].length;
+			}
+		final int entries = 11;
+		final int ifdBytes = 2 + entries * 12 + 4 + strips * 8; // then the strips' offsets and byte counts
+		final int dataStart = 8 + slices * ifdBytes;
+		ByteBuffer b = ByteBuffer.allocate(dataStart + data).order(ByteOrder.LITTLE_ENDIAN);
+		b.put((byte) 'I').put((byte) 'I').putShort((short) 42).putInt(8);
+		int at = dataStart;
+		for (int z = 0; z < slices; z++) {
+			final int ifd = 8 + z * ifdBytes, offsetsAt = ifd + 2 + entries * 12 + 4, countsAt = offsetsAt + strips * 4;
+			b.position(ifd);
+			b.putShort((short) entries);
+			entry(b, 256, 4, 1, w);
+			entry(b, 257, 4, 1, h);
+			entry(b, 258, 3, 1, 16);
+			entry(b, 259, 3, 1, 50000);                           // zstd
+			entry(b, 262, 3, 1, 1);                               // gray
+			entry(b, 273, 4, strips, offsetsAt);
+			entry(b, 277, 3, 1, 1);
+			entry(b, 278, 4, 1, rowsPerStrip);
+			entry(b, 279, 4, strips, countsAt);
+			entry(b, 284, 3, 1, 1);
+			entry(b, 339, 3, 1, 1);                               // unsigned integers
+			b.putInt(z + 1 < slices ? ifd + ifdBytes : 0);
+			for (int s = 0; s < strips; s++) {
+				b.putInt(offsetsAt + s * 4, at);
+				b.putInt(countsAt + s * 4, frames[z][s].length);
+				b.position(at);
+				b.put(frames[z][s]);
+				at += frames[z][s].length;
+			}
+		}
+		Files.write(f.toPath(), b.array());
+		return f;
 	}
 
 	private static void entry(ByteBuffer b, int tag, int type, int count, int value) {
