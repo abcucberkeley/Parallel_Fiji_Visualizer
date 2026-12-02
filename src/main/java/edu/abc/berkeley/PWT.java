@@ -2,8 +2,14 @@ package edu.abc.berkeley;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryNotEmptyException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.NotDirectoryException;
 import java.nio.file.StandardCopyOption;
 import java.util.Locale;
 import java.util.Random;
@@ -108,6 +114,7 @@ public class PWT {
 		// The heuristic estimate is raised by the real growth of the output file.
 		ProgressEstimator progress = ProgressEstimator.begin("writeTiff", totalBytes,
 			z, "Writing "+outFile.getName(), () -> part.length() / (double)totalBytes);
+		boolean kept = false;
 		try {
 			makeFolders(outFile);
 			// Runs of slices, each copied to native memory and written (the
@@ -125,6 +132,10 @@ public class PWT {
 			moveIntoPlace(part, outFile);
 			progress.finish();
 		}
+		catch(PartKept e) {
+			kept = true;
+			throw new RuntimeException(e.getMessage(), e);
+		}
 		catch(IOException e) {
 			throw new RuntimeException("Could not save " + outFile.getName() + ": " + e, e);
 		}
@@ -133,8 +144,9 @@ public class PWT {
 		}
 		finally {
 			progress.abort();
-			// After a failure (the writers have closed it by now: Windows deletes no open file)
-			if(part.exists() && !part.delete()) IJ.log("Could not remove the incomplete " + part);
+			// After a failure (the writers have closed it by now: Windows deletes
+			// no open file), unless the part is complete and only its rename failed
+			if(!kept && part.exists() && !part.delete()) IJ.log("Could not remove the incomplete " + part);
 		}
 	}
 
@@ -184,7 +196,8 @@ public class PWT {
 	 */
 	static RuntimeException naming(RuntimeException e, File part, File file) {
 		String msg = e.getMessage();
-		if(msg == null || part.equals(file) || !msg.contains(part.getPath())) return e;
+		// (a complete part whose rename failed is named as it is, for the user to rename)
+		if(msg == null || part.equals(file) || !msg.contains(part.getPath()) || e.getCause() instanceof PartKept) return e;
 		return new RuntimeException(msg.replace(part.getPath(), file.getPath()), e);
 	}
 
@@ -194,16 +207,86 @@ public class PWT {
 		if(parent != null) Files.createDirectories(parent.toPath());
 	}
 
+	/** Whether this is Windows, where a rename can fail for a moment because another program has the file open. */
+	private static final boolean WINDOWS = System.getProperty("os.name", "").startsWith("Windows");
+
+	/** How long, in ms, moveIntoPlace retries a rename that Windows refuses (settable for tests). */
+	static volatile long renameRetryMillis = 10000;
+
 	/**
 	 * Renames the complete part to file, replacing a file of that name (in one
 	 * step where the file system allows: no reader ever sees half a file).
+	 *
+	 * On Windows a file or folder cannot be renamed while another program (a
+	 * virus scanner, the search indexer, a cloud-sync helper) has it, or a file
+	 * in it, open without sharing its deletion; such programs open new files
+	 * for a moment, so a refused rename is retried, with growing pauses, for
+	 * renameRetryMillis. If it still fails, the part (complete) is kept and
+	 * PartKept names it: a long save is not lost to a rename.
 	 */
 	static void moveIntoPlace(File part, File file) throws IOException {
+		long deadline = System.nanoTime() + renameRetryMillis * 1000000L;
+		long pause = 50;
+		while(true) {
+			try {
+				moveOnce(part, file);
+				return;
+			}
+			catch(IOException e) {
+				long left = (deadline - System.nanoTime()) / 1000000L;
+				// (no program lets go of a folder in the way: an empty one was removed before)
+				if(!WINDOWS || !inUse(e) || file.isDirectory() || left <= 0) throw kept(part, file, e);
+				try {
+					Thread.sleep(Math.min(pause, left));
+				}
+				catch(InterruptedException i) {
+					Thread.currentThread().interrupt();
+					throw kept(part, file, e);
+				}
+				pause = Math.min(2*pause, 1000);
+			}
+		}
+	}
+
+	private static void moveOnce(File part, File file) throws IOException {
 		try {
 			Files.move(part.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE);
 		}
 		catch(AtomicMoveNotSupportedException e) {
 			Files.move(part.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+		}
+	}
+
+	/**
+	 * Whether a failed rename may be another program holding the file for a
+	 * moment: Java reports Windows' ERROR_ACCESS_DENIED (a folder with a file
+	 * open in it, a file open without delete sharing) as AccessDeniedException,
+	 * and ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION as a plain
+	 * FileSystemException (whose reason is in the user's language, so it is
+	 * not read). The kinds Java names otherwise are no such thing.
+	 */
+	private static boolean inUse(IOException e) {
+		return e instanceof AccessDeniedException || e instanceof FileSystemException
+			&& !(e instanceof NoSuchFileException || e instanceof FileAlreadyExistsException
+				|| e instanceof DirectoryNotEmptyException || e instanceof NotDirectoryException
+				|| e instanceof AtomicMoveNotSupportedException);
+	}
+
+	/** e, or if the part is still there (complete: its rename was the save's last step), PartKept naming it, also in ImageJ's log. */
+	private static IOException kept(File part, File file, IOException e) {
+		if(!part.exists()) return e;
+		PartKept k = new PartKept("The save is complete, but it could not be renamed to " + file + " (" + e
+			+ "). It is kept under its hidden name, " + part + ", and can be renamed to " + file.getName() + ".", e);
+		IJ.log(k.getMessage());
+		return k;
+	}
+
+	/** A complete save whose rename failed: its part is kept, not removed, and the message names it. */
+	static final class PartKept extends IOException {
+		private static final long serialVersionUID = 1L;
+
+		PartKept(String message, IOException cause) {
+			super(message, cause);
 		}
 	}
 }

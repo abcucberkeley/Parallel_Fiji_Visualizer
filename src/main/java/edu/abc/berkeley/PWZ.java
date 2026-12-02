@@ -128,7 +128,7 @@ public class PWZ {
 		final ChunkSampler sampler = new ChunkSampler(out, shape, chunks);
 		ProgressEstimator progress = ProgressEstimator.begin("writeZarr", planeBytes*n,
 			sampler.chunks, "Writing "+dir.getName(), sampler);
-		boolean done = false;
+		boolean done = false, kept = false;
 		try {
 			try (ParallelWriteNative.PlaneBuffer buffer = ParallelWriteNative.PlaneBuffer.allocate(plane, bits,
 				run[0]*run[1]*run[2], depth)) {
@@ -174,6 +174,10 @@ public class PWZ {
 			done = true;
 			progress.finish();
 		}
+		catch(PWT.PartKept e) {
+			kept = true;
+			throw new RuntimeException(e.getMessage(), e);
+		}
 		catch(IOException e) {
 			throw new RuntimeException("Could not save " + dir.getName() + ": " + e, e);
 		}
@@ -183,8 +187,9 @@ public class PWZ {
 		finally {
 			progress.abort();
 			sampler.stop();
-			// After a failure (the writer has closed every file by now: Windows deletes no open file)
-			if(!done && !inPlace && out.exists() && !deleteTree(out)) IJ.log("Could not remove the incomplete " + out);
+			// After a failure (the writer has closed every file by now: Windows deletes
+			// no open file), unless the array is complete and only its rename failed
+			if(!done && !kept && !inPlace && out.exists() && !deleteTree(out)) IJ.log("Could not remove the incomplete " + out);
 		}
 	}
 
