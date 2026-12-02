@@ -103,6 +103,7 @@ jobs:
           # The checkers read archives, so the staged natives are zipped first
           "$py" -m zipfile -c "$RUNNER_TEMP/natives.zip" target/classes/natives
           "$py" .github/scripts/check_release_paths.py "${forbid[@]}" "$RUNNER_TEMP/natives.zip"
+          "$py" .github/scripts/check_natives_zstd.py "$RUNNER_TEMP/natives.zip"
           if [ "$RUNNER_OS" = Linux ]; then
             "$py" .github/scripts/check_release_abi.py --max GOMP_5.0 --max OMP_5.0 "$RUNNER_TEMP/natives.zip"
           fi
