@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "helperfunctions.h" // cpp-zarr's
 #include "parallelwritezarr.h"
 #include "zarr.h"
 
@@ -248,6 +249,29 @@ JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_writeZarrPlanes
 	if (timingWanted())
 		fprintf(stderr, "    [native zarr write] %llu chunks in %.3f s (threads %d)\n",
 			(unsigned long long)chunkCount(chunks, start, end), now() - began, omp_get_max_threads());
+}
+
+// Frees the buffers cpp-zarr's reads and writes keep between calls (for
+// chunks over 1 MB, up to 1 GiB or an eighth of the process's memory), which
+// a long-lived process such as Fiji would otherwise hold until it exits.
+// cpp-zarr frees only those in its pools, never those a call in another
+// thread is using, so reads (a virtual stack's) may run meanwhile.
+JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_releaseZarrBuffers
+	(JNIEnv*, jclass)
+{
+	// (it asks for a little memory; nothing may be thrown through Java)
+	try {
+		releaseBuffers();
+	}
+	catch (...) {
+	}
+}
+
+// For tests: the bytes of the buffers cpp-zarr keeps between calls now.
+JNIEXPORT jlong JNICALL Java_edu_abc_berkeley_ParallelWriteNative_keptZarrBufferBytes
+	(JNIEnv*, jclass)
+{
+	return (jlong)keptBufferBytes();
 }
 
 // Runs when Java loads this library; see primeUnwinder in jni_marshal.h.

@@ -103,4 +103,38 @@ public class ZarrWriteTest {
 			assertSamePixels(imp, new PRZ(dir.getPath(), false).getImp());
 		}
 	}
+
+	/**
+	 * cpp-zarr keeps the buffers of chunks over 1 MB between calls; a save
+	 * frees them when it is over, and saves and reads after that work as
+	 * before. A write of the natives' own keeps them, which shows that there
+	 * was something to free.
+	 */
+	@Test
+	public void keptBuffersAreFreedAfterASave() throws Exception {
+		// (chunks of 256 x 256 x 12 16-bit pixels: 1.5 MB)
+		final int w = 256, h = 256, z = 12;
+		ImagePlus[] imps = new ImagePlus[2];
+		for (int k = 0; k < 2; k++) {
+			ImageStack stack = new ImageStack(w, h);
+			for (int n = 0; n < z; n++) {
+				short[] p = new short[w * h];
+				for (int i = 0; i < p.length; i++) p[i] = (short) (k * 20011 + n * 1009 + i * 3);
+				stack.addSlice(new ShortProcessor(w, h, p, null));
+			}
+			imps[k] = new ImagePlus("image " + k, stack);
+		}
+		File first = new File(tmp.getRoot(), "first.zarr"), second = new File(tmp.getRoot(), "second.zarr");
+		Object[] planes = new Object[z];
+		for (int n = 0; n < z; n++) planes[n] = imps[0].getStack().getPixels(n + 1);
+		new ParallelWriteNative().parallelWriteZarrArray(first.getPath(), planes, new long[] { h, w, z },
+			new long[] { h, w, z }, new long[] { w, 1, (long) w * h }, "zstd", 16);
+		assertTrue("cpp-zarr kept no buffers after a write of 1.5 MB chunks", ParallelWriteNative.keptZarrBufferBytes() > 0);
+		ParallelWriteNative.releaseZarrBuffers();
+		assertEquals("bytes kept after the release", 0, ParallelWriteNative.keptZarrBufferBytes());
+		PWZ.write(imps[1], second);
+		assertEquals("bytes kept after a save", 0, ParallelWriteNative.keptZarrBufferBytes());
+		assertSamePixels(imps[0], new PRZ(first.getPath(), false).getImp());
+		assertSamePixels(imps[1], new PRZ(second.getPath(), false).getImp());
+	}
 }

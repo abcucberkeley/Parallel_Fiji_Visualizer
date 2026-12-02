@@ -66,6 +66,11 @@ public class PWZ {
 	 * once complete, so that a save that fails leaves nothing under that name;
 	 * an existing folder of that name (an array saved before) is written in
 	 * place, as it always was.
+	 *
+	 * cpp-zarr keeps the buffers of its chunks between calls, so that the
+	 * runs of a save do not allocate them anew; once the save is over, failed
+	 * or not, they are freed, or Fiji would hold up to 1 GiB of them until it
+	 * exits.
 	 */
 	static void write(ImagePlus imp, File dir) {
 		ImageStack stack = imp.getImageStack();
@@ -75,6 +80,13 @@ public class PWZ {
 		}
 		finally {
 			if (paused) ((ParallelVirtualStack) stack).setReadAhead(true);
+			try {
+				ParallelWriteNative.releaseZarrBuffers();
+			}
+			catch (LinkageError e) {
+				// (natives that did not load kept nothing, and the save's own
+				// error, which says why they did not, must not be replaced)
+			}
 		}
 	}
 

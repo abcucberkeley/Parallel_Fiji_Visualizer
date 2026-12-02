@@ -69,6 +69,17 @@ public class ParallelWriteNative {
 	native void writeZarrPlanes(String fileName, long address, long capacity, long[] shape, long[] chunks,
 		long[] start, long[] end, long[] strides, String cname, int bits);
 
+	/**
+	 * Frees the buffers cpp-zarr keeps between reads and writes (for chunks
+	 * over 1 MB, up to 1 GiB or an eighth of the process's memory), which
+	 * Fiji would otherwise hold until it exits. Reads in other threads may
+	 * run meanwhile: the buffers they are using are not freed.
+	 */
+	static native void releaseZarrBuffers();
+
+	/** For tests: the bytes of the buffers cpp-zarr keeps between calls now. */
+	static native long keptZarrBufferBytes();
+
 	/** The most bytes of planes a TIFF save holds in native memory at once (one run of slices) */
 	static final long TIFF_RUN_BYTES = 1L << 30;
 
