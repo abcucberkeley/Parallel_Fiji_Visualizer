@@ -816,15 +816,20 @@ public class RenameRetryTest {
 	public void strayMetadataTempsAreRemovedOnWindows() throws Exception {
 		File folder = tmp.newFolder("strays.zarr");
 		String[] names = { ".zarray", ".zarray12345", ".zarray0123", ".zarray123456", ".zarray54321",
-			".zarray0f8e4c2a-1b3d-4e5f-9a7b-6c5d4e3f2a1b", ".zattrs", "0", ".zarray12345.txt" };
+			".zarray0f8e4c2a-1b3d-4e5f-9a7b-6c5d4e3f2a1b", ".zattrs", "0", ".zarray12345.txt",
+			// (cpp-zarr 1.8.2's names on Windows: a letter a-z, then 4 of 0-9 and
+			// a-z; the upper-case one differs from those in more than case, for
+			// file systems that ignore it)
+			".zarraya1b2c", ".zarrayz0000", ".zarrayq9r8s", ".zarrayA9Z8Y", ".zarray1abcd", ".zarraya1b2", ".zarraya1b2c3" };
 		for (String name : names) Files.write(new File(folder, name).toPath(), bytes(name));
-		assertEquals(new java.util.TreeSet<String>(java.util.Arrays.asList(".zarray12345", ".zarray54321", ".zarray0f8e4c2a-1b3d-4e5f-9a7b-6c5d4e3f2a1b")),
+		assertEquals(new java.util.TreeSet<String>(java.util.Arrays.asList(".zarray12345", ".zarray54321", ".zarray0f8e4c2a-1b3d-4e5f-9a7b-6c5d4e3f2a1b",
+			".zarraya1b2c", ".zarrayz0000", ".zarrayq9r8s")),
 			new java.util.TreeSet<String>(PWZ.strayMetadataTemps(folder)));
-		PWZ.removeStrayMetadataTemps(folder, new java.util.HashSet<String>(java.util.Arrays.asList(".zarray54321")), true);
+		PWZ.removeStrayMetadataTemps(folder, new java.util.HashSet<String>(java.util.Arrays.asList(".zarray54321", ".zarrayq9r8s")), true);
 		List<String> left = new ArrayList<>(java.util.Arrays.asList(folder.list()));
 		java.util.Collections.sort(left);
 		List<String> expected = new ArrayList<>(java.util.Arrays.asList(names));
-		if (WINDOWS) expected.removeAll(java.util.Arrays.asList(".zarray12345", ".zarray0f8e4c2a-1b3d-4e5f-9a7b-6c5d4e3f2a1b"));
+		if (WINDOWS) expected.removeAll(java.util.Arrays.asList(".zarray12345", ".zarray0f8e4c2a-1b3d-4e5f-9a7b-6c5d4e3f2a1b", ".zarraya1b2c", ".zarrayz0000"));
 		java.util.Collections.sort(expected);
 		assertEquals(expected, left);
 	}

@@ -77,6 +77,10 @@ public class PWZ {
 	 * fails while any other program has the file open, a child process
 	 * included: one that another thread of Fiji starts while cpp-zarr has the
 	 * file open inherits it.) An array written in place keeps them.
+	 * (cpp-zarr 1.8.2 opens its files so that no child process inherits
+	 * them, and retries a rename for up to 2 s; new arrays still write their
+	 * chunks under their own names, for the other programs that may hold a
+	 * file open.)
 	 *
 	 * cpp-zarr keeps the buffers of its chunks between calls, so that the
 	 * runs of a save do not allocate them anew; once the save is over, failed
@@ -245,13 +249,16 @@ public class PWZ {
 	 * Writes the array's metadata (.zarray). cpp-zarr writes it under a
 	 * temporary name and renames it, and on Windows the rename (and the
 	 * temporary file's removal) fails while another program has the file
-	 * open: a virus scanner, or a child process that another thread of Fiji
-	 * (Fiji itself, or a plugin) started while the file was open, which
+	 * open: a virus scanner, or (until cpp-zarr 1.8.2, which opens its files
+	 * so that none inherits them) a child process that another thread of
+	 * Fiji (Fiji itself, or a plugin) started while the file was open, which
 	 * inherits it until it exits. So on Windows a failed rename is retried,
 	 * with growing pauses, for metadataRetryMillis, unless the .zarray in the
-	 * way is read-only. Anything else (the temporary file could not be made,
-	 * a path refused, a Zarr v3 array in the way) fails at once, as does
-	 * every failure elsewhere.
+	 * way is read-only. (cpp-zarr reports a temporary file it could not
+	 * write whole, on a full disk, as it does a failed rename: that is
+	 * retried too, and then fails with the same message.) Anything else (the
+	 * temporary file could not be made, a path refused, a Zarr v3 array in
+	 * the way) fails at once, as does every failure elsewhere.
 	 */
 	static void writeMetadata(ParallelWriteNative natives, File out, long[] shape, long[] chunks, int bits) {
 		long deadline = System.nanoTime() + metadataRetryMillis * 1000000L;
@@ -292,9 +299,10 @@ public class PWZ {
 
 	/**
 	 * The names of cpp-zarr's temporary metadata files: .zarray and the
-	 * temporary name's suffix (5 digits on Windows, a UUID elsewhere).
+	 * temporary name's suffix (on Windows a letter a-z and 4 of 0-9 and a-z,
+	 * or, until cpp-zarr 1.8.1, 5 digits; a UUID elsewhere).
 	 */
-	private static final Pattern METADATA_TEMP = Pattern.compile("\\.zarray(\\d{5}|\\p{XDigit}{8}(-\\p{XDigit}{4}){3}-\\p{XDigit}{12})");
+	private static final Pattern METADATA_TEMP = Pattern.compile("\\.zarray(\\d{5}|[a-z][0-9a-z]{4}|\\p{XDigit}{8}(-\\p{XDigit}{4}){3}-\\p{XDigit}{12})");
 
 	/** cpp-zarr's temporary metadata files in folder, by name. */
 	static Set<String> strayMetadataTemps(File folder) {

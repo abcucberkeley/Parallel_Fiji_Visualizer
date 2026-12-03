@@ -71,7 +71,7 @@ zarr newArray(const std::string& file, const std::vector<uint64_t>& shape, const
 // What a write makes of cpp-zarr's code why: as a read does (pfv::zarrError),
 // but for the metadata it could not write, which the read side would call
 // missing ("cannotOpenZarray:<path>" is thrown only when writing it, by
-// opening or renaming its temporary file).
+// opening, writing or renaming its temporary file).
 std::string writeError(const std::string& why) {
 	const std::string kind = "cannotOpenZarray:";
 	if (why.compare(0, kind.size(), kind) == 0)
