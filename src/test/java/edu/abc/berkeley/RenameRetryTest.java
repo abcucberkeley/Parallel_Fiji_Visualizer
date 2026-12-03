@@ -6,19 +6,25 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.junit.Assume.assumeFalse;
 import static org.junit.Assume.assumeTrue;
 
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import org.junit.After;
@@ -117,14 +123,26 @@ public class RenameRetryTest {
 		assertArrayEquals(bytes("folder content"), Files.readAllBytes(new File(target, "a.txt").toPath()));
 	}
 
+	/** ... and the wait is said once in ImageJ's log (which prints to System.out without ImageJ's window). */
 	@Test
 	public void aPartFileHeldForAMomentIsWaitedFor() throws Exception {
 		windowsOnly();
 		File target = new File(tmp.getRoot(), "out.tif");
 		File part = partFile(target);
 		Thread release = closeAfter(hold(part), 300);
-		PWT.moveIntoPlace(part, target);
+		PrintStream out = System.out;
+		ByteArrayOutputStream logged = new ByteArrayOutputStream();
+		System.setOut(new PrintStream(logged, true));
+		try {
+			PWT.moveIntoPlace(part, target);
+		}
+		finally {
+			System.setOut(out);
+		}
 		release.join();
+		String log = logged.toString();
+		assertTrue(log, log.contains("Waiting (up to 30 s) for another program to let go of " + target));
+		assertEquals(log, log.indexOf("Waiting"), log.lastIndexOf("Waiting"));
 		assertFalse(part.exists());
 		assertArrayEquals(bytes("file content"), Files.readAllBytes(target.toPath()));
 	}
@@ -409,7 +427,12 @@ public class RenameRetryTest {
 		assertEquals(new ArrayList<File>(), parts(tmp.getRoot()));
 	}
 
-	/** Windows: a read-only file is never let go of, so its rename is not retried; the part is kept. */
+	/**
+	 * Windows: a read-only file is never let go of, so its rename is not
+	 * retried; the part is kept. (A TIFF save refuses a read-only file before
+	 * it writes anything, see aReadOnlyTiffIsRefused; this is one made
+	 * read-only while the save ran.)
+	 */
 	@Test
 	public void aReadOnlyTargetIsNotWaitedFor() throws Exception {
 		windowsOnly();
@@ -432,6 +455,92 @@ public class RenameRetryTest {
 		assertTrue("waited " + ms + " ms", ms < 5000);
 		assertArrayEquals(bytes("file content"), Files.readAllBytes(part.toPath()));
 		assertArrayEquals(bytes("saved before"), Files.readAllBytes(target.toPath()));
+	}
+
+	/**
+	 * A TIFF to be saved over a file the user may not write (read-only, or
+	 * another user's): refused before anything is written, everywhere (on
+	 * Linux and macOS the rename would replace it), the file untouched. Not
+	 * as the superuser, who may write it.
+	 */
+	@Test
+	public void aReadOnlyTiffIsRefused() throws Exception {
+		File file = new File(tmp.getRoot(), "saved.tif");
+		Files.write(file.toPath(), bytes("saved before"));
+		assertTrue(file.setWritable(false));
+		try {
+			assumeFalse("the superuser may write a read-only file", file.canWrite());
+			PWT.write(stack(3), file.getPath());
+			fail("saved over a read-only file");
+		}
+		catch (RuntimeException e) {
+			assertTrue(e.getMessage(), e.getMessage().startsWith("Could not save saved.tif: the file there cannot be written"));
+		}
+		finally {
+			file.setWritable(true);
+		}
+		assertArrayEquals(bytes("saved before"), Files.readAllBytes(file.toPath()));
+		assertEquals(new ArrayList<File>(), parts(tmp.getRoot()));
+	}
+
+	private static void posixOnly() {
+		assumeFalse("POSIX permissions and symbolic links (Windows makes links for administrators only)", WINDOWS);
+	}
+
+	/** Linux and macOS: a TIFF saved over a file keeps that file's permissions. */
+	@Test
+	public void aReplacedTiffKeepsItsPermissions() throws Exception {
+		posixOnly();
+		Natives.required();
+		File file = new File(tmp.getRoot(), "saved.tif");
+		for (String perms : new String[] { "rw-r-----", "rw-rw----", "rwxrw-r--" }) {
+			Files.write(file.toPath(), bytes("saved before"));
+			Set<PosixFilePermission> set = PosixFilePermissions.fromString(perms);
+			Files.setPosixFilePermissions(file.toPath(), set);
+			ImagePlus imp = stack(3);
+			PWT.write(imp, file.getPath());
+			assertEquals(perms, PosixFilePermissions.toString(Files.getPosixFilePermissions(file.toPath())));
+			assertSamePlanes(imp, new PRT(file.getPath(), false).getImp());
+		}
+		assertEquals(new ArrayList<File>(), parts(tmp.getRoot()));
+	}
+
+	/** Linux and macOS: a TIFF saved to a symbolic link is written to the file it leads to; the link stays. */
+	@Test
+	public void aTiffIsSavedThroughALink() throws Exception {
+		posixOnly();
+		Natives.required();
+		File data = tmp.newFolder("data"), real = new File(data, "real.tif");
+		Files.write(real.toPath(), bytes("saved before"));
+		File link = new File(tmp.getRoot(), "link.tif");
+		Files.createSymbolicLink(link.toPath(), real.toPath());
+		ImagePlus imp = stack(3);
+		PWT.write(imp, link.getPath());
+		assertTrue(Files.isSymbolicLink(link.toPath()));
+		assertEquals(real.toPath(), Files.readSymbolicLink(link.toPath()));
+		assertSamePlanes(imp, new PRT(real.getPath(), false).getImp());
+		assertEquals(new ArrayList<File>(), parts(tmp.getRoot()));
+		assertEquals(new ArrayList<File>(), parts(data));
+	}
+
+	/** Linux and macOS: a TIFF to be saved to a link that leads nowhere is refused; nothing is written. */
+	@Test
+	public void aTiffToADanglingLinkIsRefused() throws Exception {
+		posixOnly();
+		File data = tmp.newFolder("data"), missing = new File(data, "missing.tif");
+		File link = new File(tmp.getRoot(), "link.tif");
+		Files.createSymbolicLink(link.toPath(), missing.toPath());
+		try {
+			PWT.write(stack(3), link.getPath());
+			fail("saved through a dangling link");
+		}
+		catch (RuntimeException e) {
+			assertTrue(e.getMessage(), e.getMessage().startsWith("Could not save link.tif: it is a link to a file that is not there"));
+		}
+		assertTrue(Files.isSymbolicLink(link.toPath()));
+		assertFalse(missing.exists());
+		assertEquals(new ArrayList<File>(), parts(tmp.getRoot()));
+		assertEquals(new ArrayList<File>(), parts(data));
 	}
 
 	/** Windows: a TIFF saved over a file another program holds open is kept under its temporary name; the old file stays. */
@@ -617,6 +726,7 @@ public class RenameRetryTest {
 		assertTrue("a .zarray that can be replaced", PWZ.metadataRenameFailed(new RuntimeException("Could not write the Zarr metadata (" + path + "/.zarray)"), out));
 		assertTrue(zarray.setWritable(false));
 		try {
+			assumeFalse("the superuser may write a read-only file", zarray.canWrite());
 			assertFalse("a read-only .zarray", PWZ.metadataRenameFailed(new RuntimeException("Could not write the Zarr metadata (" + path + "/.zarray)"), out));
 		}
 		finally {

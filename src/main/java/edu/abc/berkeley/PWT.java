@@ -10,6 +10,7 @@ import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.NotDirectoryException;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Locale;
 import java.util.Random;
@@ -106,11 +107,16 @@ public class PWT {
 		if(bits != 8 && bits != 16 && bits != 32) throw new RuntimeException("Unsupported bit depth for TIFF writing (expected 8, 16 or 32)");
 		final long planeElems = (long)x*y, planeBytes = planeElems*(bits/8);
 		final long totalBytes = planeBytes*z;
-		final File outFile = new File(fileName).getAbsoluteFile();
+		final File chosen = new File(fileName).getAbsoluteFile();
 		// (a folder there could not be replaced by the file: refused before
 		// anything is written, rather than after)
-		if(outFile.isDirectory()) throw new RuntimeException("Could not save " + outFile.getName()
+		if(chosen.isDirectory()) throw new RuntimeException("Could not save " + chosen.getName()
 			+ ": a folder of that name is in the way; choose another name");
+		final File outFile = linkTarget(chosen);
+		// (the rename below replaces a file whatever its permissions, where
+		// Linux and macOS allow it, and ImageJ's writer would fail to open it)
+		if(outFile.exists() && !outFile.canWrite()) throw new RuntimeException("Could not save " + chosen.getName()
+			+ ": the file there cannot be written (read-only, or another user's); choose another name or make it writable");
 		// Written under a name of its own beside the file, which becomes the
 		// file only once complete: a save that fails leaves the folder as it
 		// was, a file of that name included
@@ -133,6 +139,7 @@ public class PWT {
 					run.natives.writeTiffPlanes(part.getPath(), run.address(), run.capacity(), x, y, n, bits, first > 0, z);
 				}
 			}
+			keepPermissions(outFile, part);
 			moveIntoPlace(part, outFile);
 			progress.finish();
 		}
@@ -151,6 +158,40 @@ public class PWT {
 			// After a failure (the writers have closed it by now: Windows deletes
 			// no open file), unless the part is complete and only its rename failed
 			if(!kept && part.exists() && !part.delete()) IJ.log("Could not remove the incomplete " + part);
+		}
+	}
+
+	/**
+	 * The file a save to file writes: file, or if it is a symbolic link, the
+	 * file the link leads to, so that the part is renamed over that file and
+	 * the link stays a link (as when the file itself was written). A link that
+	 * leads nowhere is refused: where it led (a drive or share not there now,
+	 * a file moved) is seldom where the save is meant to go.
+	 */
+	static File linkTarget(File file) {
+		Path p = file.toPath();
+		if(!Files.isSymbolicLink(p)) return file;
+		try {
+			return p.toRealPath().toFile();
+		}
+		catch(IOException e) {
+			throw new RuntimeException("Could not save " + file.getName()
+				+ ": it is a link to a file that is not there; choose another name or fix the link", e);
+		}
+	}
+
+	/**
+	 * Gives part the permissions of the file it is to replace, on systems
+	 * with POSIX permissions (not its owner or group: only the superuser may
+	 * give a file away). Best effort: the save goes on without them.
+	 */
+	static void keepPermissions(File file, File part) {
+		if(!file.isFile()) return;
+		try {
+			Files.setPosixFilePermissions(part.toPath(), Files.getPosixFilePermissions(file.toPath()));
+		}
+		catch(IOException | UnsupportedOperationException | SecurityException e) {
+			// (Windows, or a file system without them: the part's own)
 		}
 	}
 
@@ -231,25 +272,56 @@ public class PWT {
 	 * rename.
 	 */
 	static void moveIntoPlace(File part, File file) throws IOException {
+		try {
+			// (no program lets go of a folder in the way, an empty one was removed
+			// before, and a read-only file stays so)
+			retried(() -> moveOnce(part, file), file, () -> file.isDirectory() || (file.isFile() && !file.canWrite()));
+		}
+		catch(IOException e) {
+			throw kept(part, file, e);
+		}
+	}
+
+	/** A step of a save that may throw IOException. */
+	interface IOStep {
+		void run() throws IOException;
+	}
+
+	/** A test, at a failure, of whether waiting cannot help. */
+	interface Hopeless {
+		boolean now();
+	}
+
+	/**
+	 * Runs step, which renames or removes file; on Windows, while it is
+	 * refused as another program holding a file would refuse it (and hopeless
+	 * does not say otherwise), retries it with growing pauses for
+	 * renameRetryMillis, saying so once in ImageJ's log: the wait is not
+	 * silent. Throws its last failure (at once, if the thread is interrupted,
+	 * which stays so).
+	 */
+	static void retried(IOStep step, File file, Hopeless hopeless) throws IOException {
 		long deadline = System.nanoTime() + renameRetryMillis * 1000000L;
 		long pause = 50;
+		boolean said = false;
 		while(true) {
 			try {
-				moveOnce(part, file);
+				step.run();
 				return;
 			}
 			catch(IOException e) {
 				long left = (deadline - System.nanoTime()) / 1000000L;
-				// (no program lets go of a folder in the way, an empty one was removed
-				// before, and a read-only file stays so)
-				if(!WINDOWS || !inUse(e) || file.isDirectory() || (file.isFile() && !file.canWrite()) || left <= 0)
-					throw kept(part, file, e);
+				if(!WINDOWS || !inUse(e) || hopeless.now() || left <= 0) throw e;
+				if(!said) {
+					IJ.log("Waiting (up to " + (renameRetryMillis + 999) / 1000 + " s) for another program to let go of " + file);
+					said = true;
+				}
 				try {
 					Thread.sleep(Math.min(pause, left));
 				}
 				catch(InterruptedException i) {
 					Thread.currentThread().interrupt();
-					throw kept(part, file, e);
+					throw e;
 				}
 				pause = Math.min(2*pause, 1000);
 			}

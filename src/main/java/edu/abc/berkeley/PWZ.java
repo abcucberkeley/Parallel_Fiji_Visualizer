@@ -189,10 +189,11 @@ public class PWZ {
 				removeStrayMetadataTemps(out, strayBefore, false);
 				// An empty folder of that name (made in the file chooser) gives way;
 				// if it cannot (something was put in it meanwhile, or another
-				// program works in it), the complete array is kept all the same
+				// program works in it, beyond the wait for one on Windows), the
+				// complete array is kept all the same
 				if(dir.isDirectory()) {
 					try {
-						Files.delete(dir.toPath());
+						PWT.retried(() -> Files.delete(dir.toPath()), dir, () -> false);
 					}
 					catch(IOException e) {
 						throw PWT.kept(out, dir, e);

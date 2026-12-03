@@ -105,7 +105,10 @@ the message says where; on Windows the rename is first
 retried for up to 30 seconds while another program (a virus scanner, the
 search indexer) has the file or folder open. A save to a name taken by
 something of the other kind (a file for a Zarr, a folder for a TIFF) is
-refused before anything is written. RGB images, and images opened from TIFFs
+refused before anything is written, as is a TIFF save over a file you may not
+write (read-only, or another user's). A TIFF saved over a file keeps that
+file's permissions (on Linux and macOS), and one saved to a symbolic link is
+written to the file the link leads to. RGB images, and images opened from TIFFs
 that ImageJ saved, are saved by ImageJ's own writer straight to the file you
 chose.
 
