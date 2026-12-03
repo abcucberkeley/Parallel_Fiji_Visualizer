@@ -68,6 +68,17 @@ zarr newArray(const std::string& file, const std::vector<uint64_t>& shape, const
 		std::vector<uint64_t>(n, 0), false, std::vector<uint64_t>(n, 1));
 }
 
+// What a write makes of cpp-zarr's code why: as a read does (pfv::zarrError),
+// but for the metadata it could not write, which the read side would call
+// missing ("cannotOpenZarray:<path>" is thrown only when writing it, by
+// opening or renaming its temporary file).
+std::string writeError(const std::string& why) {
+	const std::string kind = "cannotOpenZarray:";
+	if (why.compare(0, kind.size(), kind) == 0)
+		return "Could not write the Zarr metadata (" + why.substr(kind.size()) + ")";
+	return pfv::zarrError(why);
+}
+
 // Runs write of the array at path, turning what cpp-zarr throws into a
 // RuntimeException. cpp-zarr reports problems by throwing std::string, and
 // nothing may escape a JNI function: an uncaught C++ exception aborts the JVM,
@@ -78,7 +89,7 @@ void guarded(JNIEnv* env, const pfv::NativePath& path, Write write) {
 		write();
 	}
 	catch (const std::string& why) {
-		pfv::throwRuntime(env, path.readable(pfv::zarrError(why)));
+		pfv::throwRuntime(env, path.readable(writeError(why)));
 	}
 	catch (const std::exception& e) {
 		pfv::throwRuntime(env, path.readable(e.what()));
@@ -94,7 +105,10 @@ void guarded(JNIEnv* env, const pfv::NativePath& path, Write write) {
 // then y, then the stack) be written as it is, with no transposed copy. With
 // metadata, the array's .zarray is written first. A region of whole chunks
 // (or ending at the array's edge) writes those chunk files exactly as a write
-// of the whole array does. Throws a RuntimeException if it fails.
+// of the whole array does. With useUuid, each chunk file is written under a
+// temporary name and renamed into place; without, under its own name (the
+// bytes are the same). Throws a RuntimeException if it fails, with cpp-zarr's
+// reason.
 void writeZarrRegion(JNIEnv* env, const pfv::NativePath& file, const void* data,
                      const std::vector<uint64_t>& shape, const std::vector<uint64_t>& chunks,
                      const std::vector<uint64_t>& start, const std::vector<uint64_t>& end,
@@ -108,7 +122,14 @@ void writeZarrRegion(JNIEnv* env, const pfv::NativePath& file, const void* data,
 		std::vector<uint64_t> region(shape.size());
 		for (size_t d = 0; d < region.size(); d++) region[d] = end[d] - start[d];
 		const uint8_t failed = parallelWriteZarr(Zarr, const_cast<void*>(data), start, end, region, inStrides, bits, useUuid, false, true);
-		if (failed) pfv::throwRuntime(env, "Writing the Zarr failed (is the disk full or the folder not writable?)");
+		if (failed) {
+			// (cpp-zarr's reason, such as a chunk it could not move into place,
+			// ends with a newline)
+			std::string why = Zarr.get_errString();
+			while (!why.empty() && (why.back() == '\n' || why.back() == '\r')) why.pop_back();
+			pfv::throwRuntime(env, file.readable(why.empty() ? "Writing the Zarr failed (is the disk full or the folder not writable?)"
+				: "Writing the Zarr failed: " + why));
+		}
 	});
 }
 
@@ -212,10 +233,10 @@ JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_writeZarrMetada
 
 // The region [start, end) of a Zarr v2 array whose metadata is written, from
 // the native buffer at address (of capacity bytes) that
-// ParallelWriteNative.PlaneBuffer filled; see writeZarrRegion.
+// ParallelWriteNative.PlaneBuffer filled; see writeZarrRegion (useUuid too).
 JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_writeZarrPlanes
 	(JNIEnv* env, jobject, jstring fileName, jlong address, jlong capacity, jlongArray jShape, jlongArray jChunks,
-	 jlongArray jStart, jlongArray jEnd, jlongArray jStrides, jstring jCname, jint jBits)
+	 jlongArray jStart, jlongArray jEnd, jlongArray jStrides, jstring jCname, jint jBits, jboolean jUseUuid)
 {
 	const std::vector<uint64_t> shape = toVector(env, jShape), chunks = toVector(env, jChunks);
 	const std::vector<uint64_t> start = toVector(env, jStart), end = toVector(env, jEnd), strides = toVector(env, jStrides);
@@ -245,7 +266,7 @@ JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_writeZarrPlanes
 	if (!strings(env, fileName, file, jCname, cname)) return;
 	const double began = now();
 	writeZarrRegion(env, file, (const void*)(intptr_t)address, shape, chunks, start, end, strides, cname,
-		(uint64_t)jBits, true, false);
+		(uint64_t)jBits, jUseUuid != JNI_FALSE, false);
 	if (timingWanted())
 		fprintf(stderr, "    [native zarr write] %llu chunks in %.3f s (threads %d)\n",
 			(unsigned long long)chunkCount(chunks, start, end), now() - began, omp_get_max_threads());

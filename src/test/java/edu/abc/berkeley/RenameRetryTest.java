@@ -53,11 +53,12 @@ public class RenameRetryTest {
 	@Rule
 	public TemporaryFolder tmp = new TemporaryFolder();
 
-	private final long retryMillis = PWT.renameRetryMillis;
+	private final long retryMillis = PWT.renameRetryMillis, metadataRetryMillis = PWZ.metadataRetryMillis;
 
 	@After
 	public void restore() {
 		PWT.renameRetryMillis = retryMillis;
+		PWZ.metadataRetryMillis = metadataRetryMillis;
 		ParallelWriteNative.setRunBytes(0);
 		Thread.interrupted();
 	}
@@ -550,5 +551,59 @@ public class RenameRetryTest {
 		assertTrue("the save failed before it wrote its part", partSeen[0]);
 		assertEquals(new ArrayList<File>(), parts(folder));
 		assertFalse(dir.exists());
+	}
+
+	// ---- A Zarr's metadata ------------------------------------------------
+
+	/** A Zarr's metadata (.zarray) held for a moment is written once let go, leaving no temporary file. */
+	@Test
+	public void zarrMetadataHeldForAMomentIsWaitedFor() throws Exception {
+		windowsOnly();
+		Natives.required();
+		File part = PWT.partOf(new File(tmp.getRoot(), "out.zarr"));
+		ParallelWriteNative n = new ParallelWriteNative();
+		long[] shape = { 4, 5, 6 }, chunks = { 4, 5, 6 };
+		n.writeZarrMetadata(part.getPath(), shape, chunks, "zstd", 16);
+		File zarray = new File(part, ".zarray");
+		// (cpp-zarr writes it anew under a temporary name and renames that over it:
+		// refused while it is open)
+		long start = System.nanoTime();
+		Thread release = closeAfter(hold(zarray), 300);
+		PWZ.writeMetadata(n, part, new long[] { 8, 5, 6 }, chunks, 16);
+		long ms = (System.nanoTime() - start) / 1000000;
+		release.join();
+		assertTrue("written after " + ms + " ms, while it was held", ms >= 250);
+		PWZ.removeStrayMetadataTemps(part, new java.util.HashSet<String>());
+		assertEquals(java.util.Arrays.asList(".zarray"), java.util.Arrays.asList(part.list()));
+		assertTrue(new String(Files.readAllBytes(zarray.toPath()), StandardCharsets.UTF_8).replaceAll("\\s", "").contains("\"shape\":[8,5,6]"));
+	}
+
+	/** Metadata that cannot be written says so, not that it is missing (as a read would). */
+	@Test
+	public void zarrMetadataThatCannotBeWrittenSaysSo() throws Exception {
+		Natives.required();
+		File file = tmp.newFile("not-a-folder");
+		PWZ.metadataRetryMillis = 200;
+		try {
+			PWZ.writeMetadata(new ParallelWriteNative(), new File(file, "out.zarr"), new long[] { 4, 5, 6 }, new long[] { 4, 5, 6 }, 16);
+			fail("wrote metadata under a file");
+		}
+		catch (RuntimeException e) {
+			assertTrue(e.getMessage(), e.getMessage().startsWith("Could not write the Zarr metadata ("));
+			assertFalse(e.getMessage(), e.getMessage().contains("is this a Zarr array"));
+		}
+	}
+
+	/** Only cpp-zarr's temporary metadata files are removed, and not those there before. */
+	@Test
+	public void strayMetadataTempsAreRemoved() throws Exception {
+		File folder = tmp.newFolder("strays.zarr");
+		String[] names = { ".zarray", ".zarray12345", ".zarray0123", ".zarray123456", ".zarray54321",
+			".zarray0f8e4c2a-1b3d-4e5f-9a7b-6c5d4e3f2a1b", ".zattrs", "0", ".zarray12345.txt" };
+		for (String name : names) Files.write(new File(folder, name).toPath(), bytes(name));
+		PWZ.removeStrayMetadataTemps(folder, new java.util.HashSet<String>(java.util.Arrays.asList(".zarray54321")));
+		List<String> left = new ArrayList<>(java.util.Arrays.asList(folder.list()));
+		java.util.Collections.sort(left);
+		assertEquals(java.util.Arrays.asList(".zarray", ".zarray0123", ".zarray12345.txt", ".zarray123456", ".zarray54321", ".zattrs", "0"), left);
 	}
 }

@@ -64,10 +64,13 @@ public class ParallelWriteNative {
 	/**
 	 * Writes the region [start, end) of whole chunks of the Zarr v2 array
 	 * whose metadata is written, as parallelWriteZarrArray does, from the
-	 * buffer laid out as strides says.
+	 * buffer laid out as strides says. With useUuid, each chunk file is
+	 * written under a temporary name and renamed into place (as
+	 * parallelWriteZarrArray does); without, under its own name, with the
+	 * same bytes.
 	 */
 	native void writeZarrPlanes(String fileName, long address, long capacity, long[] shape, long[] chunks,
-		long[] start, long[] end, long[] strides, String cname, int bits);
+		long[] start, long[] end, long[] strides, String cname, int bits, boolean useUuid);
 
 	/**
 	 * Frees the buffers cpp-zarr keeps between reads and writes (for chunks

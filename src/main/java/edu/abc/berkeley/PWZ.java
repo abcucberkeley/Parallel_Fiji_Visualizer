@@ -7,7 +7,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.function.DoubleSupplier;
+import java.util.regex.Pattern;
 
 import javax.swing.JFileChooser;
 
@@ -66,6 +70,13 @@ public class PWZ {
 	 * once complete, so that a save that fails leaves nothing under that name;
 	 * an existing folder of that name (an array saved before) is written in
 	 * place, as it always was.
+	 *
+	 * A new array's chunk files are written under their own names in its
+	 * folder: the folder is what is renamed once complete. (cpp-zarr would
+	 * write each under a temporary name and rename it, and on Windows a rename
+	 * fails while any other program has the file open, a child process
+	 * included: one that another thread of Fiji starts while cpp-zarr has the
+	 * file open inherits it.) An array written in place keeps them.
 	 *
 	 * cpp-zarr keeps the buffers of its chunks between calls, so that the
 	 * runs of a save do not allocate them anew; once the save is over, failed
@@ -129,6 +140,8 @@ public class PWZ {
 		int[] run = runOf(Math.max(depth, ParallelWriteNative.zarrRunBytes() / planeBytes), depth, z, c, t);
 		boolean inPlace = dir.isDirectory() && !isEmptyFolder(dir);
 		File out = inPlace ? dir : PWT.partOf(dir);
+		// (cpp-zarr's own leftovers in a folder written in place are not this save's to remove)
+		Set<String> strayBefore = inPlace ? strayMetadataTemps(out) : Collections.<String>emptySet();
 		final ChunkSampler sampler = new ChunkSampler(out, shape, chunks);
 		ProgressEstimator progress = ProgressEstimator.begin("writeZarr", planeBytes*n,
 			sampler.chunks, "Writing "+dir.getName(), sampler);
@@ -139,7 +152,8 @@ public class PWZ {
 				// (runs of fewer chunk rows when there is less native memory than asked)
 				run = runOf(buffer.planes, depth, z, c, t);
 				int zr = run[0], cr = run[1], tr = run[2];
-				buffer.natives.writeZarrMetadata(out.getPath(), shape, chunks, "zstd", bits);
+				writeMetadata(buffer.natives, out, shape, chunks, bits);
+				removeStrayMetadataTemps(out, strayBefore);
 				for(int t0 = 0; t0 < t; t0 += tr)
 					for(int c0 = 0; c0 < c; c0 += cr)
 						for(int z0 = 0; z0 < z; z0 += zr) {
@@ -163,13 +177,15 @@ public class PWZ {
 								strides = new long[] { w, 1, plane };
 							}
 							buffer.natives.writeZarrPlanes(out.getPath(), buffer.address(), buffer.capacity(), shape, chunks,
-								from, to, strides, "zstd", bits);
+								from, to, strides, "zstd", bits, inPlace);
 						}
 			}
 			StringBuilder json = new StringBuilder("{\"_ARRAY_DIMENSIONS\": [");
 			for(int i = 0; i < names.length; i++) json.append(i > 0 ? ", " : "").append('"').append(names[i]).append('"');
 			Files.write(new File(out, ZarrMetadata.V2_ATTRIBUTES).toPath(), json.append("]}\n").toString().getBytes(StandardCharsets.UTF_8));
 			sampler.stop();
+			// (a child process that inherited one may have exited by now)
+			removeStrayMetadataTemps(out, strayBefore);
 			if(!inPlace) {
 				// An empty folder of that name (made in the file chooser) gives way;
 				// if it cannot (something was put in it meanwhile, or another
@@ -218,6 +234,89 @@ public class PWZ {
 		return new int[] { zr, cr, tr };
 	}
 
+	/** How long, in ms, writeMetadata retries on Windows (settable for tests). */
+	static volatile long metadataRetryMillis = 10000;
+
+	/**
+	 * Writes the array's metadata (.zarray). cpp-zarr writes it under a
+	 * temporary name and renames it, and on Windows the rename (and the
+	 * temporary file's removal) fails while another program has the file
+	 * open: a virus scanner, or a child process that another thread of Fiji
+	 * (Fiji itself, or a plugin) started while the file was open, which
+	 * inherits it until it exits. So on Windows a failed write is retried,
+	 * with growing pauses, for metadataRetryMillis; elsewhere a failure is
+	 * final.
+	 */
+	static void writeMetadata(ParallelWriteNative natives, File out, long[] shape, long[] chunks, int bits) {
+		long deadline = System.nanoTime() + metadataRetryMillis * 1000000L;
+		long pause = 20;
+		while(true) {
+			try {
+				natives.writeZarrMetadata(out.getPath(), shape, chunks, "zstd", bits);
+				return;
+			}
+			catch(RuntimeException e) {
+				long left = (deadline - System.nanoTime()) / 1000000L;
+				if(!PWT.WINDOWS || left <= 0) throw e;
+				try {
+					Thread.sleep(Math.min(pause, left));
+				}
+				catch(InterruptedException i) {
+					Thread.currentThread().interrupt();
+					throw e;
+				}
+				pause = Math.min(2*pause, 500);
+			}
+		}
+	}
+
+	/**
+	 * The names of cpp-zarr's temporary metadata files: .zarray and the
+	 * temporary name's suffix (5 digits on Windows, a UUID elsewhere).
+	 */
+	private static final Pattern METADATA_TEMP = Pattern.compile("\\.zarray(\\d{5}|\\p{XDigit}{8}(-\\p{XDigit}{4}){3}-\\p{XDigit}{12})");
+
+	/** cpp-zarr's temporary metadata files in folder, by name. */
+	static Set<String> strayMetadataTemps(File folder) {
+		Set<String> names = new HashSet<>();
+		String[] all = folder.list();
+		if(all != null) for(String name : all) if(METADATA_TEMP.matcher(name).matches()) names.add(name);
+		return names;
+	}
+
+	/**
+	 * Removes cpp-zarr's temporary metadata files from folder, but for those
+	 * named in before. A failed metadata write leaves one behind when another
+	 * program has it open (see writeMetadata), so its removal is retried for a
+	 * moment; one that still cannot be removed is logged and left, harmless
+	 * beside the metadata.
+	 */
+	static void removeStrayMetadataTemps(File folder, Set<String> before) {
+		for(String name : strayMetadataTemps(folder)) {
+			if(before.contains(name)) continue;
+			Path p = new File(folder, name).toPath();
+			for(long pause = 20;; pause *= 2) {
+				try {
+					Files.deleteIfExists(p);
+					break;
+				}
+				catch(IOException e) {
+					if(pause > 320) {
+						IJ.log("Could not remove the temporary file " + p + " (" + e + ")");
+						break;
+					}
+					try {
+						Thread.sleep(pause);
+					}
+					catch(InterruptedException i) {
+						Thread.currentThread().interrupt();
+						break;
+					}
+				}
+			}
+		}
+	}
+
 	private static boolean isEmptyFolder(File dir) {
 		String[] names = dir.list();
 		return names != null && names.length == 0;
@@ -254,7 +353,9 @@ public class PWZ {
 	 * checked twice a second on a thread of their own, keeping the file system
 	 * off the Swing thread that polls the fraction. Chunks appear under their
 	 * names only once written; chunks of zeros are not written at all, so the
-	 * fraction can only fall short, and the bar is then paced by time.
+	 * fraction can only fall short, and the bar is then paced by time. (A
+	 * new array's chunks are written under their own names, so one may be
+	 * counted while it is being written: a moment early.)
 	 */
 	private static final class ChunkSampler implements DoubleSupplier {
 		final long chunks;

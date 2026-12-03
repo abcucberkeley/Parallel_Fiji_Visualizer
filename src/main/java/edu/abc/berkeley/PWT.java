@@ -212,7 +212,7 @@ public class PWT {
 	}
 
 	/** Whether this is Windows, where a rename can fail for a moment because another program has the file open. */
-	private static final boolean WINDOWS = System.getProperty("os.name", "").startsWith("Windows");
+	static final boolean WINDOWS = System.getProperty("os.name", "").startsWith("Windows");
 
 	/** How long, in ms, moveIntoPlace retries a rename that Windows refuses (settable for tests). */
 	static volatile long renameRetryMillis = 30000;

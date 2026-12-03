@@ -288,6 +288,56 @@ public class SlabSaveTest {
 		assertEquals(Arrays.asList("saved.zarr"), contents(nested.getParentFile()));
 	}
 
+	/**
+	 * A new array's chunk files are written under their own names (its folder
+	 * is renamed once complete), an array written in place under temporary
+	 * names renamed into place: the bytes are the same, and two regions written
+	 * at once (whole chunk rows each, as two runs could be) leave no other file.
+	 */
+	@Test
+	public void zarrChunksWrittenUnderTheirOwnNamesAreTheSameBytes() throws Exception {
+		for (int bits : new int[] { 8, 16, 32 }) {
+			// Three chunk rows along z (256, 256 and 8 planes), the second zero
+			final int w = 257, h = 9, z = 520;
+			ImagePlus imp = image(bits, w, h, 1, z, 1, 256, 512);
+			final long plane = (long) w * h;
+			final long[] shape = { h, w, z }, chunks = { h, 256, 256 }, strides = { w, 1, plane };
+			try (ParallelWriteNative.PlaneBuffer b = ParallelWriteNative.PlaneBuffer.allocate(plane, bits, z, 1)) {
+				assertEquals(z, b.planes);
+				b.put(imp.getStack(), 1, 1, z, 0, 1);
+				ParallelWriteNative n = b.natives;
+				File renamed = new File(tmp.getRoot(), "renamed" + bits + ".zarr"), named = new File(tmp.getRoot(), "named" + bits + ".zarr");
+				n.writeZarrMetadata(renamed.getPath(), shape, chunks, "zstd", bits);
+				n.writeZarrPlanes(renamed.getPath(), b.address(), b.capacity(), shape, chunks, new long[] { 0, 0, 0 }, shape, strides, "zstd", bits, true);
+				n.writeZarrMetadata(named.getPath(), shape, chunks, "zstd", bits);
+				final List<Throwable> failed = java.util.Collections.synchronizedList(new ArrayList<>());
+				Thread[] runs = new Thread[2];
+				for (int r = 0; r < 2; r++) {
+					final long[] from = { 0, 0, r == 0 ? 0 : 256 }, to = { h, w, r == 0 ? 256 : z };
+					// (a region is read from the start of the memory it is given)
+					final long skip = from[2] * plane * (bits / 8);
+					runs[r] = new Thread(() -> {
+						try {
+							n.writeZarrPlanes(named.getPath(), b.address() + skip, b.capacity() - skip, shape, chunks, from, to, strides, "zstd", bits, false);
+						}
+						catch (Throwable e) {
+							failed.add(e);
+						}
+					});
+					runs[r].start();
+				}
+				for (Thread r : runs) r.join();
+				assertEquals("the two runs at once", Arrays.<Throwable>asList(), failed);
+				Map<String, byte[]> expected = files(renamed);
+				// (the metadata, and two chunks along x in the first and last rows:
+				// the second row is zeros, and chunks of zeros are not written)
+				assertEquals(Arrays.asList(".zarray", "0/0/0", "0/0/2", "0/1/0", "0/1/2"), new ArrayList<>(expected.keySet()));
+				assertSameFiles(bits + " bits", expected, files(named));
+				assertSamePlanes(bits + " bits", imp, new PRZ(named.getPath(), false).getImp());
+			}
+		}
+	}
+
 	// ---- Virtual stacks -------------------------------------------------
 
 	/** Threads named name, alive now. */
@@ -486,11 +536,11 @@ public class SlabSaveTest {
 			n.putPlanes(b.address(), b.capacity(), new Object[] { ok, ok }, 2, 30, 16, 1, 2);
 			assertRefused(() -> n.writeTiffPlanes(f.getPath(), b.address(), b.capacity(), 6, 5, 5, 16, false, 5), "slices past the end", "not all in their native buffer");
 			assertRefused(() -> n.writeZarrPlanes(dir.getPath(), b.address(), b.capacity(), new long[] { 5, 6, 8 }, new long[] { 5, 6, 2 },
-				new long[] { 0, 0, 0 }, new long[] { 5, 6, 5 }, new long[] { 6, 1, 30 }, "zstd", 16), "a region past the buffer", "not all in its native buffer");
+				new long[] { 0, 0, 0 }, new long[] { 5, 6, 5 }, new long[] { 6, 1, 30 }, "zstd", 16, false), "a region past the buffer", "not all in its native buffer");
 			assertRefused(() -> n.writeZarrPlanes(dir.getPath(), b.address(), b.capacity(), new long[] { 5, 6, 8 }, new long[] { 5, 6, 2 },
-				new long[] { 0, 0, 1 }, new long[] { 5, 6, 3 }, new long[] { 6, 1, 30 }, "zstd", 16), "a region of parts of chunks", "not whole chunks");
+				new long[] { 0, 0, 1 }, new long[] { 5, 6, 3 }, new long[] { 6, 1, 30 }, "zstd", 16, false), "a region of parts of chunks", "not whole chunks");
 			assertRefused(() -> n.writeZarrPlanes(dir.getPath(), b.address(), b.capacity(), new long[] { 5, 6, 8 }, new long[] { 5, 6, 2 },
-				new long[] { 0, 0, 0 }, new long[] { 5, 6, 2 }, new long[] { 6, 1, Long.MAX_VALUE / 4 }, "zstd", 16), "a stride that overflows", "not all in its native buffer");
+				new long[] { 0, 0, 0 }, new long[] { 5, 6, 2 }, new long[] { 6, 1, Long.MAX_VALUE / 4 }, "zstd", 16, false), "a stride that overflows", "not all in its native buffer");
 			assertEquals("nothing was written", Arrays.<String>asList(), contents(tmp.getRoot()));
 			b.close();
 			assertRefused(() -> b.address(), "a freed buffer", "freed");
