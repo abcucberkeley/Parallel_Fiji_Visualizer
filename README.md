@@ -99,8 +99,9 @@ so a save that fails leaves nothing under that name, and a file saved there
 before stays as it was; saving over a file needs free space for both until the
 save ends. The exception is Save as Zarr into a folder that already holds
 something (an array saved before): it writes into that folder in place, so a
-save that fails there leaves the array partly overwritten. If the rename fails, on any system, the finished save is kept under
-its temporary name and the message says where; on Windows the rename is first
+save that fails there leaves the array partly overwritten. If the rename
+fails, on any system, the finished save is kept under its temporary name and
+the message says where; on Windows the rename is first
 retried for up to 30 seconds while another program (a virus scanner, the
 search indexer) has the file or folder open. A save to a name taken by
 something of the other kind (a file for a Zarr, a folder for a TIFF) is
