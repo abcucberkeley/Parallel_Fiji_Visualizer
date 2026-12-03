@@ -97,7 +97,9 @@ Save as Zarr, and Save as Tiff through the plugin's own writer, write under a
 temporary name next to the file you chose and rename it when it is complete,
 so a save that fails leaves nothing under that name, and a file saved there
 before stays as it was; saving over a file needs free space for both until the
-save ends. If the rename fails, on any system, the finished save is kept under
+save ends. The exception is Save as Zarr into a folder that already holds
+something (an array saved before): it writes into that folder in place, so a
+save that fails there leaves the array partly overwritten. If the rename fails, on any system, the finished save is kept under
 its temporary name and the message says where; on Windows the rename is first
 retried for up to 30 seconds while another program (a virus scanner, the
 search indexer) has the file or folder open. A save to a name taken by

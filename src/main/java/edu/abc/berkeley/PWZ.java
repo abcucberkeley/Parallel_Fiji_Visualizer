@@ -153,7 +153,7 @@ public class PWZ {
 				run = runOf(buffer.planes, depth, z, c, t);
 				int zr = run[0], cr = run[1], tr = run[2];
 				writeMetadata(buffer.natives, out, shape, chunks, bits);
-				removeStrayMetadataTemps(out, strayBefore);
+				removeStrayMetadataTemps(out, strayBefore, false);
 				for(int t0 = 0; t0 < t; t0 += tr)
 					for(int c0 = 0; c0 < c; c0 += cr)
 						for(int z0 = 0; z0 < z; z0 += zr) {
@@ -184,9 +184,9 @@ public class PWZ {
 			for(int i = 0; i < names.length; i++) json.append(i > 0 ? ", " : "").append('"').append(names[i]).append('"');
 			Files.write(new File(out, ZarrMetadata.V2_ATTRIBUTES).toPath(), json.append("]}\n").toString().getBytes(StandardCharsets.UTF_8));
 			sampler.stop();
-			// (a child process that inherited one may have exited by now)
-			removeStrayMetadataTemps(out, strayBefore);
 			if(!inPlace) {
+				// (a child process that inherited one may have exited by now)
+				removeStrayMetadataTemps(out, strayBefore, false);
 				// An empty folder of that name (made in the file chooser) gives way;
 				// if it cannot (something was put in it meanwhile, or another
 				// program works in it), the complete array is kept all the same
@@ -200,6 +200,9 @@ public class PWZ {
 				}
 				PWT.moveIntoPlace(out, dir);
 			}
+			// (one more chance for a child process that outlived the steps
+			// before; what still cannot be removed is logged, by its final path)
+			removeStrayMetadataTemps(dir, strayBefore, true);
 			done = true;
 			progress.finish();
 		}
@@ -243,9 +246,11 @@ public class PWZ {
 	 * temporary file's removal) fails while another program has the file
 	 * open: a virus scanner, or a child process that another thread of Fiji
 	 * (Fiji itself, or a plugin) started while the file was open, which
-	 * inherits it until it exits. So on Windows a failed write is retried,
-	 * with growing pauses, for metadataRetryMillis; elsewhere a failure is
-	 * final.
+	 * inherits it until it exits. So on Windows a failed rename is retried,
+	 * with growing pauses, for metadataRetryMillis, unless the .zarray in the
+	 * way is read-only. Anything else (the temporary file could not be made,
+	 * a path refused, a Zarr v3 array in the way) fails at once, as does
+	 * every failure elsewhere.
 	 */
 	static void writeMetadata(ParallelWriteNative natives, File out, long[] shape, long[] chunks, int bits) {
 		long deadline = System.nanoTime() + metadataRetryMillis * 1000000L;
@@ -257,7 +262,7 @@ public class PWZ {
 			}
 			catch(RuntimeException e) {
 				long left = (deadline - System.nanoTime()) / 1000000L;
-				if(!PWT.WINDOWS || left <= 0) throw e;
+				if(!PWT.WINDOWS || !metadataRenameFailed(e, out) || left <= 0) throw e;
 				try {
 					Thread.sleep(Math.min(pause, left));
 				}
@@ -268,6 +273,20 @@ public class PWZ {
 				pause = Math.min(2*pause, 500);
 			}
 		}
+	}
+
+	/**
+	 * Whether e is cpp-zarr's failure to rename the metadata's temporary file
+	 * to out's .zarray (which the writer reports as it does an unopenable
+	 * temporary file, but naming the .zarray rather than the temporary file),
+	 * where a .zarray already there is not read-only: what another program
+	 * holding a file lets go of.
+	 */
+	static boolean metadataRenameFailed(RuntimeException e, File out) {
+		String msg = e.getMessage();
+		if(msg == null || !msg.startsWith("Could not write the Zarr metadata (") || !msg.endsWith("/.zarray)")) return false;
+		File zarray = new File(out, ".zarray");
+		return !zarray.exists() || zarray.canWrite();
 	}
 
 	/**
@@ -285,13 +304,15 @@ public class PWZ {
 	}
 
 	/**
-	 * Removes cpp-zarr's temporary metadata files from folder, but for those
-	 * named in before. A failed metadata write leaves one behind when another
-	 * program has it open (see writeMetadata), so its removal is retried for a
-	 * moment; one that still cannot be removed is logged and left, harmless
-	 * beside the metadata.
+	 * On Windows, removes cpp-zarr's temporary metadata files from folder, but
+	 * for those named in before. A failed metadata write leaves one behind
+	 * when another program has it open (see writeMetadata), so its removal is
+	 * retried for a moment; one that still cannot be removed is left, harmless
+	 * beside the metadata, and with log, logged. Elsewhere a metadata write
+	 * that succeeds leaves none, and one there may be another writer's.
 	 */
-	static void removeStrayMetadataTemps(File folder, Set<String> before) {
+	static void removeStrayMetadataTemps(File folder, Set<String> before, boolean log) {
+		if(!PWT.WINDOWS) return;
 		for(String name : strayMetadataTemps(folder)) {
 			if(before.contains(name)) continue;
 			Path p = new File(folder, name).toPath();
@@ -302,7 +323,7 @@ public class PWZ {
 				}
 				catch(IOException e) {
 					if(pause > 320) {
-						IJ.log("Could not remove the temporary file " + p + " (" + e + ")");
+						if(log) IJ.log("Could not remove the temporary file " + p + " (" + e + ")");
 						break;
 					}
 					try {

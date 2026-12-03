@@ -573,17 +573,21 @@ public class RenameRetryTest {
 		long ms = (System.nanoTime() - start) / 1000000;
 		release.join();
 		assertTrue("written after " + ms + " ms, while it was held", ms >= 250);
-		PWZ.removeStrayMetadataTemps(part, new java.util.HashSet<String>());
+		PWZ.removeStrayMetadataTemps(part, new java.util.HashSet<String>(), true);
 		assertEquals(java.util.Arrays.asList(".zarray"), java.util.Arrays.asList(part.list()));
 		assertTrue(new String(Files.readAllBytes(zarray.toPath()), StandardCharsets.UTF_8).replaceAll("\\s", "").contains("\"shape\":[8,5,6]"));
 	}
 
-	/** Metadata that cannot be written says so, not that it is missing (as a read would). */
+	/**
+	 * Metadata that cannot be written says so, not that it is missing (as a
+	 * read would); a temporary file that cannot be made is not retried, on
+	 * Windows either.
+	 */
 	@Test
 	public void zarrMetadataThatCannotBeWrittenSaysSo() throws Exception {
 		Natives.required();
 		File file = tmp.newFile("not-a-folder");
-		PWZ.metadataRetryMillis = 200;
+		long start = System.nanoTime();
 		try {
 			PWZ.writeMetadata(new ParallelWriteNative(), new File(file, "out.zarr"), new long[] { 4, 5, 6 }, new long[] { 4, 5, 6 }, 16);
 			fail("wrote metadata under a file");
@@ -591,19 +595,122 @@ public class RenameRetryTest {
 		catch (RuntimeException e) {
 			assertTrue(e.getMessage(), e.getMessage().startsWith("Could not write the Zarr metadata ("));
 			assertFalse(e.getMessage(), e.getMessage().contains("is this a Zarr array"));
+			assertFalse("the temporary file is named: " + e.getMessage(), PWZ.metadataRenameFailed(e, new File(file, "out.zarr")));
+		}
+		long ms = (System.nanoTime() - start) / 1000000;
+		assertTrue("failed after " + ms + " ms", ms < 2000);
+	}
+
+	/** Only a failed rename onto a .zarray that is not read-only is retried. */
+	@Test
+	public void onlyAFailedRenameOfTheMetadataIsRetried() throws Exception {
+		File out = tmp.newFolder("out.zarr");
+		String path = out.getPath();
+		assertTrue(PWZ.metadataRenameFailed(new RuntimeException("Could not write the Zarr metadata (" + path + "/.zarray)"), out));
+		assertFalse("the temporary file could not be made",
+			PWZ.metadataRenameFailed(new RuntimeException("Could not write the Zarr metadata (" + path + "/.zarray01234)"), out));
+		assertFalse(PWZ.metadataRenameFailed(new RuntimeException("Zarr error: zarrV3NotWritable:" + path), out));
+		assertFalse(PWZ.metadataRenameFailed(new RuntimeException("The path cannot be named on this system"), out));
+		assertFalse(PWZ.metadataRenameFailed(new RuntimeException((String) null), out));
+		File zarray = new File(out, ".zarray");
+		Files.write(zarray.toPath(), bytes("{}"));
+		assertTrue("a .zarray that can be replaced", PWZ.metadataRenameFailed(new RuntimeException("Could not write the Zarr metadata (" + path + "/.zarray)"), out));
+		assertTrue(zarray.setWritable(false));
+		try {
+			assertFalse("a read-only .zarray", PWZ.metadataRenameFailed(new RuntimeException("Could not write the Zarr metadata (" + path + "/.zarray)"), out));
+		}
+		finally {
+			zarray.setWritable(true);
 		}
 	}
 
-	/** Only cpp-zarr's temporary metadata files are removed, and not those there before. */
+	/**
+	 * cpp-zarr's temporary metadata files are found by name, and on Windows
+	 * removed, but for those there before; elsewhere none is removed (a write
+	 * that succeeds leaves none there, and one may be another writer's).
+	 */
 	@Test
-	public void strayMetadataTempsAreRemoved() throws Exception {
+	public void strayMetadataTempsAreRemovedOnWindows() throws Exception {
 		File folder = tmp.newFolder("strays.zarr");
 		String[] names = { ".zarray", ".zarray12345", ".zarray0123", ".zarray123456", ".zarray54321",
 			".zarray0f8e4c2a-1b3d-4e5f-9a7b-6c5d4e3f2a1b", ".zattrs", "0", ".zarray12345.txt" };
 		for (String name : names) Files.write(new File(folder, name).toPath(), bytes(name));
-		PWZ.removeStrayMetadataTemps(folder, new java.util.HashSet<String>(java.util.Arrays.asList(".zarray54321")));
+		assertEquals(new java.util.TreeSet<String>(java.util.Arrays.asList(".zarray12345", ".zarray54321", ".zarray0f8e4c2a-1b3d-4e5f-9a7b-6c5d4e3f2a1b")),
+			new java.util.TreeSet<String>(PWZ.strayMetadataTemps(folder)));
+		PWZ.removeStrayMetadataTemps(folder, new java.util.HashSet<String>(java.util.Arrays.asList(".zarray54321")), true);
 		List<String> left = new ArrayList<>(java.util.Arrays.asList(folder.list()));
 		java.util.Collections.sort(left);
-		assertEquals(java.util.Arrays.asList(".zarray", ".zarray0123", ".zarray12345.txt", ".zarray123456", ".zarray54321", ".zattrs", "0"), left);
+		List<String> expected = new ArrayList<>(java.util.Arrays.asList(names));
+		if (WINDOWS) expected.removeAll(java.util.Arrays.asList(".zarray12345", ".zarray0f8e4c2a-1b3d-4e5f-9a7b-6c5d4e3f2a1b"));
+		java.util.Collections.sort(expected);
+		assertEquals(expected, left);
+	}
+
+	/** Makes chunk 0/0/0 of the Zarr folder a non-empty folder, where cpp-zarr can write no file. */
+	private static void blockFirstChunk(File zarr) throws IOException {
+		File chunk = new File(zarr, "0" + File.separator + "0" + File.separator + "0");
+		if (chunk.isFile()) Files.delete(chunk.toPath());
+		assertTrue(chunk.mkdirs());
+		Files.write(new File(chunk, "x").toPath(), bytes("in the way"));
+	}
+
+	/**
+	 * A chunk a new Zarr save cannot write fails the save with cpp-zarr's
+	 * reason, naming the folder chosen (not its part), and leaves no part.
+	 * (Its chunks are written under their own names: the open fails.)
+	 */
+	@Test
+	public void aChunkANewZarrSaveCannotWriteSaysWhy() throws Exception {
+		Natives.required();
+		final File folder = tmp.getRoot();
+		// (its part is made, with its metadata, before its planes are read; the
+		// image reads one as it is made)
+		final boolean[] blocked = new boolean[1];
+		ImagePlus imp = virtual(3, n -> {
+			List<File> parts = parts(folder);
+			if (blocked[0] || parts.isEmpty()) return;
+			blockFirstChunk(parts.get(0));
+			blocked[0] = true;
+		});
+		File dir = new File(folder, "saved.zarr");
+		try {
+			PWZ.write(imp, dir);
+			fail("saved over a folder in a chunk's place");
+		}
+		catch (RuntimeException e) {
+			String msg = e.getMessage();
+			assertTrue(msg, msg.startsWith("Writing the Zarr failed: "));
+			assertTrue(msg, msg.contains("Cannot write to path"));
+			assertTrue(msg, msg.contains(dir.getPath()));
+			assertFalse(msg, msg.contains(".part"));
+		}
+		assertTrue("the chunk was blocked", blocked[0]);
+		assertEquals(new ArrayList<File>(), parts(folder));
+		assertFalse(dir.exists());
+	}
+
+	/**
+	 * An array saved again in place still writes each chunk under a
+	 * temporary name and renames it into place: a chunk in whose place is a
+	 * folder fails at the rename.
+	 */
+	@Test
+	public void aZarrSavedInPlaceStillRenamesItsChunks() throws Exception {
+		Natives.required();
+		File dir = new File(tmp.getRoot(), "saved.zarr");
+		PWZ.write(stack(3), dir);
+		blockFirstChunk(dir);
+		try {
+			PWZ.write(stack(3), dir);
+			fail("saved over a folder in a chunk's place");
+		}
+		catch (RuntimeException e) {
+			assertTrue(e.getMessage(), e.getMessage().startsWith("Writing the Zarr failed: Cannot move the temporary file into place: "));
+			assertTrue(e.getMessage(), e.getMessage().contains(dir.getPath()));
+		}
+		// (no temporary chunk is left beside it)
+		List<String> left = new ArrayList<>(java.util.Arrays.asList(new File(dir, "0" + File.separator + "0").list()));
+		java.util.Collections.sort(left);
+		assertEquals(java.util.Arrays.asList("0"), left);
 	}
 }
