@@ -761,6 +761,66 @@ public class RenameRetryTest {
 	}
 
 	/**
+	 * An array saved again in place while another program holds its .zarray
+	 * open for 3 s is saved once the file is let go, leaving no temporary
+	 * file. cpp-zarr (from 1.8.2) waits up to 2 s for such a rename itself;
+	 * what holds the file longer is waited for by writeMetadata.
+	 */
+	@Test
+	public void zarrMetadataHeldLongerThanCppZarrWaitsIsWaitedFor() throws Exception {
+		windowsOnly();
+		Natives.required();
+		File dir = new File(tmp.getRoot(), "saved.zarr");
+		PWZ.write(stack(3), dir);
+		// The same shape, other pixel values
+		ImagePlus again = stack(3);
+		for (int n = 1; n <= 3; n++) {
+			short[] p = (short[]) again.getStack().getPixels(n);
+			for (int i = 0; i < p.length; i++) p[i] += 7;
+		}
+		File zarray = new File(dir, ".zarray");
+		FileInputStream held = hold(zarray);
+		Thread release;
+		long start;
+		try {
+			// (the hold refuses a rename over the file, as cpp-zarr makes it)
+			File probe = tmp.newFile("probe");
+			try {
+				Files.move(probe.toPath(), zarray.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+				fail("renamed a file over the held .zarray");
+			}
+			catch (FileSystemException e) {
+				// (refused)
+			}
+			Files.delete(probe.toPath());
+			start = System.nanoTime();
+			release = closeAfter(held, 3000);
+		}
+		catch (Exception | AssertionError e) {
+			held.close();
+			throw e;
+		}
+		PWZ.write(again, dir);
+		long ms = (System.nanoTime() - start) / 1000000;
+		release.join();
+		System.out.println("RenameRetryTest: saved in place in " + ms + " ms while its .zarray was held for 3000 ms");
+		assertTrue("saved after " + ms + " ms, while its .zarray was held", ms >= 2500);
+		List<String> left = new ArrayList<>();
+		Path root = dir.toPath();
+		try (Stream<Path> all = Files.walk(root)) {
+			for (Path p : (Iterable<Path>) all::iterator)
+				if (Files.isRegularFile(p)) left.add(root.relativize(p).toString().replace(File.separatorChar, '/'));
+		}
+		java.util.Collections.sort(left);
+		assertEquals("no temporary file is left", java.util.Arrays.asList(".zarray", ".zattrs", "0/0/0"), left);
+		ImagePlus read = new PRZ(dir.getPath(), false).getImp();
+		assertEquals(3, read.getStackSize());
+		for (int n = 1; n <= 3; n++)
+			assertArrayEquals("plane " + n, (short[]) again.getStack().getPixels(n), (short[]) read.getStack().getPixels(n));
+		assertEquals("nothing is left beside the array", java.util.Arrays.asList("saved.zarr"), java.util.Arrays.asList(tmp.getRoot().list()));
+	}
+
+	/**
 	 * Metadata that cannot be written says so, not that it is missing (as a
 	 * read would); a temporary file that cannot be made is not retried, on
 	 * Windows either.

@@ -189,7 +189,9 @@ public class PWZ {
 			Files.write(new File(out, ZarrMetadata.V2_ATTRIBUTES).toPath(), json.append("]}\n").toString().getBytes(StandardCharsets.UTF_8));
 			sampler.stop();
 			if(!inPlace) {
-				// (a child process that inherited one may have exited by now)
+				// (a program that held one, a virus scanner or an indexer, may
+				// have let go by now; until cpp-zarr 1.8.2, also a child
+				// process that inherited one and has exited since)
 				removeStrayMetadataTemps(out, strayBefore, false);
 				// An empty folder of that name (made in the file chooser) gives way;
 				// if it cannot (something was put in it meanwhile, or another
