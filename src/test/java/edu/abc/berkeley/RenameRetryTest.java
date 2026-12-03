@@ -18,9 +18,14 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileSystemException;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.GroupPrincipal;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.UserPrincipalLookupService;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
@@ -123,13 +128,12 @@ public class RenameRetryTest {
 		assertArrayEquals(bytes("folder content"), Files.readAllBytes(new File(target, "a.txt").toPath()));
 	}
 
-	/** ... and the wait is said once in ImageJ's log (which prints to System.out without ImageJ's window). */
-	@Test
-	public void aPartFileHeldForAMomentIsWaitedFor() throws Exception {
-		windowsOnly();
-		File target = new File(tmp.getRoot(), "out.tif");
-		File part = partFile(target);
-		Thread release = closeAfter(hold(part), 300);
+	/**
+	 * part, held for ms, renamed to target; returns what ImageJ's log printed
+	 * meanwhile (to System.out, without ImageJ's window).
+	 */
+	private static String renamedWhileHeld(File part, File target, long ms) throws Exception {
+		Thread release = closeAfter(hold(part), ms);
 		PrintStream out = System.out;
 		ByteArrayOutputStream logged = new ByteArrayOutputStream();
 		System.setOut(new PrintStream(logged, true));
@@ -140,11 +144,28 @@ public class RenameRetryTest {
 			System.setOut(out);
 		}
 		release.join();
-		String log = logged.toString();
-		assertTrue(log, log.contains("Waiting (up to 30 s) for another program to let go of " + target));
-		assertEquals(log, log.indexOf("Waiting"), log.lastIndexOf("Waiting"));
 		assertFalse(part.exists());
 		assertArrayEquals(bytes("file content"), Files.readAllBytes(target.toPath()));
+		return logged.toString();
+	}
+
+	/** ... and a short wait (most are milliseconds) is not said in ImageJ's log, which Fiji would open. */
+	@Test
+	public void aPartFileHeldForAMomentIsWaitedFor() throws Exception {
+		windowsOnly();
+		File target = new File(tmp.getRoot(), "out.tif");
+		String log = renamedWhileHeld(partFile(target), target, 300);
+		assertFalse(log, log.contains("Waiting"));
+	}
+
+	/** A wait that lasts WAIT_LOG_MILLIS is said in ImageJ's log, once. */
+	@Test
+	public void aLongerWaitIsSaidOnce() throws Exception {
+		windowsOnly();
+		File target = new File(tmp.getRoot(), "out.tif");
+		String log = renamedWhileHeld(partFile(target), target, PWT.WAIT_LOG_MILLIS + 500);
+		assertTrue(log, log.contains("Waiting (up to 30 s) for another program to let go of " + target));
+		assertEquals(log, log.indexOf("Waiting"), log.lastIndexOf("Waiting"));
 	}
 
 	/** Held for longer than the retries: the part is kept, and the error names it. */
@@ -469,12 +490,15 @@ public class RenameRetryTest {
 		Files.write(file.toPath(), bytes("saved before"));
 		assertTrue(file.setWritable(false));
 		try {
+			// (outside the catch below: JUnit's assumption failure is a RuntimeException)
 			assumeFalse("the superuser may write a read-only file", file.canWrite());
-			PWT.write(stack(3), file.getPath());
-			fail("saved over a read-only file");
-		}
-		catch (RuntimeException e) {
-			assertTrue(e.getMessage(), e.getMessage().startsWith("Could not save saved.tif: the file there cannot be written"));
+			try {
+				PWT.write(stack(3), file.getPath());
+				fail("saved over a read-only file");
+			}
+			catch (RuntimeException e) {
+				assertTrue(e.getMessage(), e.getMessage().startsWith("Could not save saved.tif: the file there cannot be written"));
+			}
 		}
 		finally {
 			file.setWritable(true);
@@ -503,6 +527,55 @@ public class RenameRetryTest {
 			assertSamePlanes(imp, new PRT(file.getPath(), false).getImp());
 		}
 		assertEquals(new ArrayList<File>(), parts(tmp.getRoot()));
+	}
+
+	/**
+	 * Linux and macOS: a TIFF saved over a file keeps its group, where the
+	 * user is in it: one of their groups other than the one new files get.
+	 * Skipped for a user in no other group.
+	 */
+	@Test
+	public void aReplacedTiffKeepsItsGroup() throws Exception {
+		posixOnly();
+		Natives.required();
+		File file = new File(tmp.getRoot(), "saved.tif");
+		Files.write(file.toPath(), bytes("saved before"));
+		PosixFileAttributeView view = Files.getFileAttributeView(file.toPath(), PosixFileAttributeView.class);
+		GroupPrincipal own = view.readAttributes().group(), other = otherGroup(view, own);
+		assumeTrue("the user is in no group but " + own, other != null);
+		Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("rw-rw----"));
+		ImagePlus imp = stack(3);
+		PWT.write(imp, file.getPath());
+		PosixFileAttributes saved = Files.readAttributes(file.toPath(), PosixFileAttributes.class);
+		assertEquals(other, saved.group());
+		assertEquals("rw-rw----", PosixFilePermissions.toString(saved.permissions()));
+		assertSamePlanes(imp, new PRT(file.getPath(), false).getImp());
+	}
+
+	/** One of the user's groups (those `id -Gn` names) but own, set as view's group; null if there is none. */
+	private static GroupPrincipal otherGroup(PosixFileAttributeView view, GroupPrincipal own) throws Exception {
+		Process id = new ProcessBuilder("id", "-Gn").redirectErrorStream(true).start();
+		String names;
+		try (java.io.InputStream in = id.getInputStream()) {
+			ByteArrayOutputStream b = new ByteArrayOutputStream();
+			byte[] buf = new byte[4096];
+			for (int n; (n = in.read(buf)) > 0;) b.write(buf, 0, n);
+			names = b.toString("UTF-8").trim();
+		}
+		if (id.waitFor() != 0 || names.isEmpty()) return null;
+		UserPrincipalLookupService lookup = FileSystems.getDefault().getUserPrincipalLookupService();
+		for (String name : names.split("\\s+")) {
+			try {
+				GroupPrincipal g = lookup.lookupPrincipalByGroupName(name);
+				if (g.equals(own)) continue;
+				view.setGroup(g);
+				return g;
+			}
+			catch (IOException e) {
+				// (not found, or not settable: the next)
+			}
+		}
+		return null;
 	}
 
 	/** Linux and macOS: a TIFF saved to a symbolic link is written to the file it leads to; the link stays. */
@@ -535,7 +608,7 @@ public class RenameRetryTest {
 			fail("saved through a dangling link");
 		}
 		catch (RuntimeException e) {
-			assertTrue(e.getMessage(), e.getMessage().startsWith("Could not save link.tif: it is a link to a file that is not there"));
+			assertTrue(e.getMessage(), e.getMessage().startsWith("Could not save link.tif: it is a link that leads to no file"));
 		}
 		assertTrue(Files.isSymbolicLink(link.toPath()));
 		assertFalse(missing.exists());

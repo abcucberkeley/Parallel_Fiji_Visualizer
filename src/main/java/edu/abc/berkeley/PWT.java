@@ -12,6 +12,8 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.NotDirectoryException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
 import java.util.Locale;
 import java.util.Random;
 
@@ -165,8 +167,9 @@ public class PWT {
 	 * The file a save to file writes: file, or if it is a symbolic link, the
 	 * file the link leads to, so that the part is renamed over that file and
 	 * the link stays a link (as when the file itself was written). A link that
-	 * leads nowhere is refused: where it led (a drive or share not there now,
-	 * a file moved) is seldom where the save is meant to go.
+	 * leads to no file (one missing, a loop, a folder that cannot be entered)
+	 * is refused: where it led (a drive or share not there now, a file moved)
+	 * is seldom where the save is meant to go.
 	 */
 	static File linkTarget(File file) {
 		Path p = file.toPath();
@@ -176,22 +179,40 @@ public class PWT {
 		}
 		catch(IOException e) {
 			throw new RuntimeException("Could not save " + file.getName()
-				+ ": it is a link to a file that is not there; choose another name or fix the link", e);
+				+ ": it is a link that leads to no file (missing, or a loop); choose another name or fix the link", e);
 		}
 	}
 
 	/**
-	 * Gives part the permissions of the file it is to replace, on systems
-	 * with POSIX permissions (not its owner or group: only the superuser may
-	 * give a file away). Best effort: the save goes on without them.
+	 * Gives part the permission bits and, where the user may (a group they are
+	 * in), the group of the file it is to replace, on systems with POSIX
+	 * permissions; not its owner (only the superuser may give a file away) or
+	 * its ACLs. The group first: changing it may clear bits set before. Best
+	 * effort: the save goes on without them.
 	 */
 	static void keepPermissions(File file, File part) {
 		if(!file.isFile()) return;
+		PosixFileAttributes old;
+		PosixFileAttributeView view;
 		try {
-			Files.setPosixFilePermissions(part.toPath(), Files.getPosixFilePermissions(file.toPath()));
+			old = Files.readAttributes(file.toPath(), PosixFileAttributes.class);
+			view = Files.getFileAttributeView(part.toPath(), PosixFileAttributeView.class);
 		}
 		catch(IOException | UnsupportedOperationException | SecurityException e) {
-			// (Windows, or a file system without them: the part's own)
+			return; // (Windows, or a file system without them: the part's own)
+		}
+		if(view == null) return;
+		try {
+			view.setGroup(old.group());
+		}
+		catch(IOException | UnsupportedOperationException | SecurityException e) {
+			// (a group the user is not in: the part's own)
+		}
+		try {
+			view.setPermissions(old.permissions());
+		}
+		catch(IOException | UnsupportedOperationException | SecurityException e) {
+			// (the part's own)
 		}
 	}
 
@@ -259,6 +280,12 @@ public class PWT {
 	static volatile long renameRetryMillis = 30000;
 
 	/**
+	 * How long, in ms, retried waits before it says so in ImageJ's log (which
+	 * Fiji then opens): other programs mostly hold a file for milliseconds.
+	 */
+	static final long WAIT_LOG_MILLIS = 1000;
+
+	/**
 	 * Renames the complete part to file, replacing a file of that name (in one
 	 * step where the file system allows: no reader ever sees half a file).
 	 *
@@ -296,12 +323,12 @@ public class PWT {
 	 * Runs step, which renames or removes file; on Windows, while it is
 	 * refused as another program holding a file would refuse it (and hopeless
 	 * does not say otherwise), retries it with growing pauses for
-	 * renameRetryMillis, saying so once in ImageJ's log: the wait is not
-	 * silent. Throws its last failure (at once, if the thread is interrupted,
-	 * which stays so).
+	 * renameRetryMillis, saying so once in ImageJ's log when the wait has
+	 * lasted WAIT_LOG_MILLIS: a long wait is not silent. Throws its last
+	 * failure (at once, if the thread is interrupted, which stays so).
 	 */
 	static void retried(IOStep step, File file, Hopeless hopeless) throws IOException {
-		long deadline = System.nanoTime() + renameRetryMillis * 1000000L;
+		long start = System.nanoTime(), deadline = start + renameRetryMillis * 1000000L;
 		long pause = 50;
 		boolean said = false;
 		while(true) {
@@ -312,12 +339,15 @@ public class PWT {
 			catch(IOException e) {
 				long left = (deadline - System.nanoTime()) / 1000000L;
 				if(!WINDOWS || !inUse(e) || hopeless.now() || left <= 0) throw e;
-				if(!said) {
+				long waited = (System.nanoTime() - start) / 1000000L, sleep = Math.min(pause, left);
+				if(!said && waited >= WAIT_LOG_MILLIS) {
 					IJ.log("Waiting (up to " + (renameRetryMillis + 999) / 1000 + " s) for another program to let go of " + file);
 					said = true;
 				}
+				// (a try when the wait reaches WAIT_LOG_MILLIS, so that it is said then if still refused)
+				if(!said) sleep = Math.min(sleep, Math.max(1, WAIT_LOG_MILLIS - waited));
 				try {
-					Thread.sleep(Math.min(pause, left));
+					Thread.sleep(sleep);
 				}
 				catch(InterruptedException i) {
 					Thread.currentThread().interrupt();
