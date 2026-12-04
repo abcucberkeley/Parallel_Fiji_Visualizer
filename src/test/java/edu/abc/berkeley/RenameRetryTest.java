@@ -1088,9 +1088,11 @@ public class RenameRetryTest {
 	}
 
 	/**
-	 * Windows: a chunk file held open for less than cpp-zarr waits (300 ms
-	 * from before the save starts, so let go inside the 2 s wait whenever
-	 * the removal begins) is removed, and the save succeeds.
+	 * Windows: a chunk file held open for less than cpp-zarr waits (1 s from
+	 * before the save starts, so let go inside the 2 s wait whenever the
+	 * removal begins) is removed, and the save succeeds. An unheld save took
+	 * about 150 ms, so the hold nearly always overlaps the removal, and the
+	 * removal waits for it.
 	 */
 	@Test
 	public void aZeroChunkHeldForAMomentIsRemoved() throws Exception {
@@ -1098,7 +1100,7 @@ public class RenameRetryTest {
 		Natives.required();
 		File dir = new File(tmp.getRoot(), "saved.zarr");
 		PWZ.write(stack(3), dir);
-		Thread release = closeAfter(hold(onlyChunk(dir)), 300);
+		Thread release = closeAfter(hold(onlyChunk(dir)), 1000);
 		try {
 			assertSavedAsZeros(dir);
 		}

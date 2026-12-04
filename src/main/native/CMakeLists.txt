@@ -105,7 +105,9 @@ message(STATUS "Native libraries will be staged into: ${STAGE_DIRS}")
 # add_subdirectory/FetchContent. (Up to cpp-zarr 1.8.2 the two projects could
 # not share one CMake tree at all: cpp-tiff fetches stock zlib, targets
 # zlib/zlibstatic, and cpp-zarr's c-blosc2 made its zlib-ng under the same
-# names. From 1.8.3 cpp-zarr makes no target of a zlib's name.)
+# names. From 1.8.3 cpp-zarr makes no target of a zlib's name, but they
+# still cannot: cpp-tiff 1.8.1 and cpp-zarr 1.8.3 both declare zstd with
+# FetchContent_Declare(zstd).)
 # ---------------------------------------------------------------------------
 set(CPP_TIFF_VERSION v1.8.1)
 set(CPP_TIFF_SHA256 97181eaeef6a998d031e8c3e3ed05a388d925667ef5a4544854891191f1b2999)

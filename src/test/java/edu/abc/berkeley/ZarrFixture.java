@@ -8,10 +8,12 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
+import java.util.function.UnaryOperator;
 
 /**
  * Writes small uint16 Zarr arrays, v2 and v3, in the layouts other tools
- * write, for the tests: uncompressed, or (C order) with the zstd codec.
+ * write, for the tests: uncompressed, with the zstd codec (C order), or with
+ * chunks a caller's encoder makes.
  * Every element holds a different value, 1 + its index in C order, so a
  * test can tell exactly which element each pixel came from.
  */
@@ -73,13 +75,7 @@ final class ZarrFixture {
 
 	/** A Zarr v2 array (uncompressed, chunk files separated by "/"); attributes may be null. */
 	static File writeV2(File dir, long[] shape, long[] chunks, char order, String attributes) throws IOException {
-		dir.mkdirs();
-		write(new File(dir, ".zarray"), "{\"zarr_format\": 2, \"shape\": " + list(shape) + ", \"chunks\": " + list(chunks)
-			+ ", \"dtype\": \"<u2\", \"compressor\": null, \"fill_value\": 0, \"order\": \"" + order
-			+ "\", \"filters\": null, \"dimension_separator\": \"/\"}");
-		if (attributes != null) write(new File(dir, ".zattrs"), attributes);
-		writeChunks(dir, "", shape, chunks, stored(shape.length, order), false);
-		return dir;
+		return writeV2Encoded(dir, shape, chunks, order, "null", attributes, null);
 	}
 
 	/**
@@ -88,7 +84,7 @@ final class ZarrFixture {
 	 */
 	static File writeV2Zstd(File dir, long[] shape, long[] chunks, String attributes) throws IOException {
 		writeV2ZstdMetadata(dir, shape, chunks, attributes);
-		writeChunks(dir, "", shape, chunks, stored(shape.length, 'C'), true);
+		writeChunks(dir, "", shape, chunks, stored(shape.length, 'C'), ZstdFixture::frame);
 		return dir;
 	}
 
@@ -103,6 +99,36 @@ final class ZarrFixture {
 	}
 
 	/**
+	 * A Zarr v2 array whose .zarray names compressor (a JSON object) and
+	 * whose chunk files are what encode makes of each chunk's bytes (each
+	 * chunk full size, edge chunks padded with 0); attributes may be null.
+	 */
+	static File writeV2Encoded(File dir, long[] shape, long[] chunks, char order, String compressor, String attributes,
+	                           UnaryOperator<byte[]> encode) throws IOException {
+		dir.mkdirs();
+		write(new File(dir, ".zarray"), "{\"zarr_format\": 2, \"shape\": " + list(shape) + ", \"chunks\": " + list(chunks)
+			+ ", \"dtype\": \"<u2\", \"compressor\": " + compressor + ", \"fill_value\": 0, \"order\": \"" + order
+			+ "\", \"filters\": null, \"dimension_separator\": \"/\"}");
+		if (attributes != null) write(new File(dir, ".zattrs"), attributes);
+		writeChunks(dir, "", shape, chunks, stored(shape.length, order), encode);
+		return dir;
+	}
+
+	/**
+	 * A Zarr v3 array in C order whose chunks pass the bytes codec, then the
+	 * codec codec (a JSON object), its chunk files what encode makes of each
+	 * chunk's bytes; names may be null.
+	 */
+	static File writeV3Encoded(File dir, long[] shape, long[] chunks, String codec, String[] names,
+	                           UnaryOperator<byte[]> encode) throws IOException {
+		dir.mkdirs();
+		int[] stored = stored(shape.length, 'C');
+		write(new File(dir, "zarr.json"), v3Json(shape, chunks, "[" + chunkCodecs(stored) + ", " + codec + "]", names));
+		writeChunks(dir, "c/", shape, chunks, stored, encode);
+		return dir;
+	}
+
+	/**
 	 * A Zarr v3 array in C order whose chunks pass the bytes codec, then the
 	 * zstd codec: each chunk file one zstd frame; names may be null.
 	 */
@@ -111,7 +137,7 @@ final class ZarrFixture {
 		int[] stored = stored(shape.length, 'C');
 		write(new File(dir, "zarr.json"), v3Json(shape, chunks, "[" + chunkCodecs(stored)
 			+ ", {\"name\": \"zstd\", \"configuration\": {\"level\": 1, \"checksum\": false}}]", names));
-		writeChunks(dir, "c/", shape, chunks, stored, true);
+		writeChunks(dir, "c/", shape, chunks, stored, ZstdFixture::frame);
 		return dir;
 	}
 
@@ -130,7 +156,7 @@ final class ZarrFixture {
 	static File writeV3(File dir, long[] shape, long[] chunks, int[] stored, String[] names) throws IOException {
 		dir.mkdirs();
 		write(new File(dir, "zarr.json"), v3Json(shape, chunks, "[" + chunkCodecs(stored) + "]", names));
-		writeChunks(dir, "c/", shape, chunks, stored, false);
+		writeChunks(dir, "c/", shape, chunks, stored, null);
 		return dir;
 	}
 
@@ -270,8 +296,9 @@ final class ZarrFixture {
 		return b.append("]").toString();
 	}
 
-	/** Every chunk's file, as it is or (zstd) as one zstd frame. */
-	private static void writeChunks(File dir, String prefix, long[] shape, long[] chunks, int[] stored, boolean zstd) throws IOException {
+	/** Every chunk's file, as it is (encode null) or as encode makes it. */
+	private static void writeChunks(File dir, String prefix, long[] shape, long[] chunks, int[] stored,
+	                                UnaryOperator<byte[]> encode) throws IOException {
 		int n = shape.length;
 		long[] grid = new long[n];
 		long count = 1;
@@ -285,7 +312,7 @@ final class ZarrFixture {
 			File f = new File(dir, prefix + key(g));
 			f.getParentFile().mkdirs();
 			byte[] chunk = chunk(shape, chunks, g, stored);
-			Files.write(f.toPath(), zstd ? ZstdFixture.frame(chunk) : chunk);
+			Files.write(f.toPath(), encode == null ? chunk : encode.apply(chunk));
 		}
 	}
 

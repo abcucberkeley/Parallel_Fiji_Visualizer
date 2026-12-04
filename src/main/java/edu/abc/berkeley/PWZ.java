@@ -69,7 +69,10 @@ public class PWZ {
 	 * array is written under a name of its own beside dir, which becomes dir
 	 * once complete, so that a save that fails leaves nothing under that name;
 	 * an existing folder of that name (an array saved before) is written in
-	 * place, as it always was.
+	 * place, as it always was. Such a save also removes the chunk files of
+	 * chunks that are now all zeros, and fails with a message naming the file
+	 * if one cannot be removed (cpp-zarr 1.8.3; up to 1.8.2 the old file was
+	 * left and went on being read as the old pixels).
 	 *
 	 * A new array's chunk files are written under their own names in its
 	 * folder: the folder is what is renamed once complete. (cpp-zarr would

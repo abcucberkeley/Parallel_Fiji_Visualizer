@@ -99,20 +99,24 @@ so a save that fails leaves nothing under that name, and a file saved there
 before stays as it was; saving over a file needs free space for both until the
 save ends. The exception is Save as Zarr into a folder that already holds
 something (an array saved before): it writes into that folder in place, so a
-save that fails there leaves the array partly overwritten. If the rename
-fails, on any system, the finished save is kept under its temporary name and
-the message says where. On Windows, while another program (a virus scanner,
-the search indexer) has the file or folder open, the rename, and the removal
-of an empty folder of the chosen name, are each retried for up to 30 seconds.
-A save to a name taken by something of the other kind (a file for a Zarr, a
-folder for a TIFF) is refused before anything is written, as is a TIFF save
-over a file you may not write (on Windows, one marked read-only). A TIFF saved
-over a file keeps its permission bits and, where you may, its group (on Linux
-and macOS), but becomes yours and loses any ACLs. A TIFF saved to a symbolic
-link is written to the file the link leads to; a link that leads nowhere is
-refused. RGB images, and images opened from TIFFs
-that ImageJ saved, are saved by ImageJ's own writer straight to the file you
-chose.
+save that fails there leaves the array partly overwritten. Such a save also
+removes the chunk files of regions that are now all zeros (Zarr stores them as
+no file). If one cannot be removed (the file or its folder is read-only, or on
+Windows another program keeps it open for more than 2 seconds), the save fails
+with a message naming the file; up to 1.6.1 the old file was left and went on
+being read as the old pixels. If the rename fails, on any system, the finished
+save is kept under its temporary name and the message says where. On Windows,
+while another program (a virus scanner, the search indexer) has the file or
+folder open, the rename, and the removal of an empty folder of the chosen
+name, are each retried for up to 30 seconds. A save to a name taken by
+something of the other kind (a file for a Zarr, a folder for a TIFF) is
+refused before anything is written, as is a TIFF save over a file you may not
+write (on Windows, one marked read-only). A TIFF saved over a file keeps its
+permission bits and, where you may, its group (on Linux and macOS), but
+becomes yours and loses any ACLs. A TIFF saved to a symbolic link is written
+to the file the link leads to; a link that leads nowhere is refused. RGB
+images, and images opened from TIFFs that ImageJ saved, are saved by ImageJ's
+own writer straight to the file you chose.
 
 ### Saving as Zarr
 **Save as Zarr** writes a Zarr v2 array in MATLAB's axis order, as PetaKit5D
