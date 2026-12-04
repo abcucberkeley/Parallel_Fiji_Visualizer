@@ -99,17 +99,18 @@ message(STATUS "Native libraries will be staged into: ${STAGE_DIRS}")
 
 # ---------------------------------------------------------------------------
 # Upstream libraries: pinned release sources, each built in its own isolated
-# CMake invocation (superbuild). Isolation is required, not cosmetic: cpp-tiff
-# fetches stock zlib (targets zlib/zlibstatic) while cpp-zarr's c-blosc2
-# vendors zlib-ng under the same target names, so the two projects cannot
-# share one CMake tree. It also contains cpp-tiff's FORCE'd cache writes
-# (BUILD_SHARED_LIBS, SKIP_INSTALL_ALL, ...) which would leak into this build
-# under add_subdirectory/FetchContent.
+# CMake invocation (superbuild). Isolation is required, not cosmetic: it
+# contains cpp-tiff's FORCE'd cache writes (BUILD_SHARED_LIBS,
+# SKIP_INSTALL_ALL, ...), which would leak into this build under
+# add_subdirectory/FetchContent. (Up to cpp-zarr 1.8.2 the two projects could
+# not share one CMake tree at all: cpp-tiff fetches stock zlib, targets
+# zlib/zlibstatic, and cpp-zarr's c-blosc2 made its zlib-ng under the same
+# names. From 1.8.3 cpp-zarr makes no target of a zlib's name.)
 # ---------------------------------------------------------------------------
 set(CPP_TIFF_VERSION v1.8.1)
 set(CPP_TIFF_SHA256 97181eaeef6a998d031e8c3e3ed05a388d925667ef5a4544854891191f1b2999)
-set(CPP_ZARR_VERSION v1.8.2)
-set(CPP_ZARR_SHA256 fdd63f55976cb46a783adc1fda7e9aa5d3e8928c899284b3c9e36268d2c5e691)
+set(CPP_ZARR_VERSION v1.8.3)
+set(CPP_ZARR_SHA256 d74ddbcb937fe6599537bf0f50ea2470037e284e955ba3590c9d5a271aad2283)
 
 set(DEPS_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/deps")
 set(TIFF_PREFIX "${DEPS_PREFIX}/cpp-tiff")

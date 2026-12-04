@@ -961,4 +961,149 @@ public class RenameRetryTest {
 		java.util.Collections.sort(left);
 		assertEquals(java.util.Arrays.asList("0"), left);
 	}
+
+	// ---- A chunk that is all zeros now ------------------------------------
+
+	/** An image of stack(planes)'s size whose pixels are all zero. */
+	private static ImagePlus zeros(int planes) {
+		ImageStack stack = new ImageStack(W, H);
+		for (int n = 0; n < planes; n++) stack.addSlice(new ShortProcessor(W, H));
+		return new ImagePlus("zeros", stack);
+	}
+
+	/** The array's one chunk file (stack(3) is one chunk). */
+	private static File onlyChunk(File dir) {
+		return new File(dir, "0" + File.separator + "0" + File.separator + "0");
+	}
+
+	/**
+	 * Saves zeros(3) in place over dir, saved before as stack(3), while its
+	 * chunk file cannot be removed (an all-zero chunk is stored as no file):
+	 * the save fails, saying which chunk, and the chunk file is still there.
+	 * Up to cpp-zarr 1.8.2 the save succeeded and left the old chunk file,
+	 * so the array went on reading as the image saved before.
+	 */
+	private static void assertZeroChunkNotRemovedFails(File dir) {
+		try {
+			PWZ.write(zeros(3), dir);
+			fail("saved an all-zero chunk whose old file is still there");
+		}
+		catch (RuntimeException e) {
+			String msg = e.getMessage();
+			assertTrue(msg, msg.startsWith("Writing the Zarr failed: Cannot remove the chunk file "));
+			// (cpp-zarr names it <array>//0/0/0: the chunk's folders are
+			// joined to the array's path through an empty part)
+			assertTrue(msg, msg.contains(dir.getPath()));
+			assertTrue(msg, msg.contains("/0/0/0 ("));
+		}
+		assertTrue("the chunk file is still there", onlyChunk(dir).isFile());
+	}
+
+	/** Saves zeros(3) in place over dir: it reads as zeros, with no chunk file. */
+	private static void assertSavedAsZeros(File dir) {
+		ImagePlus zeros = zeros(3);
+		PWZ.write(zeros, dir);
+		assertFalse("an all-zero chunk is stored as no file", onlyChunk(dir).exists());
+		assertSamePlanes(zeros, new PRZ(dir.getPath(), false).getImp());
+	}
+
+	/**
+	 * Linux and macOS: an array saved in place whose chunk is all zeros now,
+	 * where the chunk's old file cannot be removed (its folder is read-only),
+	 * fails the save (from cpp-zarr 1.8.3); it is saved once the folder may be
+	 * written again. Not as the superuser, who may write the folder.
+	 */
+	@Test
+	public void aZeroChunkWhoseFileCannotBeRemovedFailsTheSave() throws Exception {
+		posixOnly();
+		Natives.required();
+		File dir = new File(tmp.getRoot(), "saved.zarr");
+		ImagePlus before = stack(3);
+		PWZ.write(before, dir);
+		File folder = onlyChunk(dir).getParentFile();
+		assertTrue(folder.setWritable(false));
+		try {
+			// (outside the catch in assertZeroChunkNotRemovedFails: JUnit's
+			// assumption failure is a RuntimeException)
+			assumeFalse("the superuser may write a read-only folder", folder.canWrite());
+			assertZeroChunkNotRemovedFails(dir);
+		}
+		finally {
+			folder.setWritable(true);
+		}
+		assertSamePlanes(before, new PRZ(dir.getPath(), false).getImp());
+		assertSavedAsZeros(dir);
+	}
+
+	/**
+	 * Windows: the same, where the chunk file is read-only. cpp-zarr does not
+	 * wait for a read-only file, so the save fails at once.
+	 */
+	@Test
+	public void aReadOnlyZeroChunkFailsTheSave() throws Exception {
+		windowsOnly();
+		Natives.required();
+		File dir = new File(tmp.getRoot(), "saved.zarr");
+		ImagePlus before = stack(3);
+		PWZ.write(before, dir);
+		File chunk = onlyChunk(dir);
+		assertTrue(chunk.setWritable(false));
+		long start = System.nanoTime();
+		try {
+			assertZeroChunkNotRemovedFails(dir);
+		}
+		finally {
+			chunk.setWritable(true);
+		}
+		long ms = (System.nanoTime() - start) / 1000000;
+		assertTrue("failed after " + ms + " ms", ms < 2000);
+		assertSamePlanes(before, new PRZ(dir.getPath(), false).getImp());
+		assertSavedAsZeros(dir);
+	}
+
+	/**
+	 * Windows: the same, where another program holds the chunk file open
+	 * (sharing no deletion) for longer than cpp-zarr waits for it to be let
+	 * go (2 s). The file is held until the save has returned, not for a fixed
+	 * time, so that the save fails however long it took to reach the
+	 * removal (held for a fixed 3 s, a removal begun more than 1 s after the
+	 * hold would outlast it, and succeed).
+	 */
+	@Test
+	public void aZeroChunkHeldLongerThanCppZarrWaitsFailsTheSave() throws Exception {
+		windowsOnly();
+		Natives.required();
+		File dir = new File(tmp.getRoot(), "saved.zarr");
+		ImagePlus before = stack(3);
+		PWZ.write(before, dir);
+		long start = System.nanoTime();
+		try (FileInputStream held = hold(onlyChunk(dir))) {
+			assertZeroChunkNotRemovedFails(dir);
+		}
+		long ms = (System.nanoTime() - start) / 1000000;
+		System.out.println("RenameRetryTest: a held all-zero chunk failed the save after " + ms + " ms");
+		assertTrue("failed after " + ms + " ms, before cpp-zarr's wait was over", ms >= 1900);
+		assertSamePlanes(before, new PRZ(dir.getPath(), false).getImp());
+		assertSavedAsZeros(dir);
+	}
+
+	/**
+	 * Windows: a chunk file held open for less than cpp-zarr waits (300 ms
+	 * from before the save starts, so let go inside the 2 s wait whenever
+	 * the removal begins) is removed, and the save succeeds.
+	 */
+	@Test
+	public void aZeroChunkHeldForAMomentIsRemoved() throws Exception {
+		windowsOnly();
+		Natives.required();
+		File dir = new File(tmp.getRoot(), "saved.zarr");
+		PWZ.write(stack(3), dir);
+		Thread release = closeAfter(hold(onlyChunk(dir)), 300);
+		try {
+			assertSavedAsZeros(dir);
+		}
+		finally {
+			release.join();
+		}
+	}
 }

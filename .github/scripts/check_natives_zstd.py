@@ -23,8 +23,8 @@
 #       cpp-tiff's libtiff compiles against (and, until cpp-zarr 1.8.2, c-blosc and cpp-zarr did; they now compile
 #       against c-blosc2's zlib-ng, whose 1.2.11.zlib-ng is not of that form) (a zstd 1.3.1 would also fail Z1 or,
 #       beside 1.6.0, Z2). The holders' other version texts are not of that form: 1.10.0 is LZ4's, 1.21.6
-#       c-blosc's, 2.23.1 c-blosc2's, 2.0.7 zlib-ng's (in c-blosc2), 2.5.1 and 2.5.3 BloscLZ's (in c-blosc and
-#       c-blosc2).
+#       c-blosc's, 2.23.1 c-blosc2's, 2.0.7 zlib-ng's (from c-blosc2's sources), 2.5.1 and 2.5.3 BloscLZ's (in
+#       c-blosc and c-blosc2).
 #   Z4: no file that is not a holder holds that error text, or defines ZSTD_decompressStream.
 #   Z5: no ELF file exports (nm -D --defined-only) a symbol starting ZSTD, ZDICT, HUF_ or FSE_. Mach-O and PE
 #       holders export zstd by design, so their exports are not checked.
