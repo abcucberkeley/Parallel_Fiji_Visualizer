@@ -32,8 +32,6 @@ jobs:
             os: windows-2025
           - name: macOS arm64
             os: macos-15
-          - name: macOS 26 arm64
-            os: macos-26
 
     steps:
       - uses: actions/checkout@v7
@@ -89,6 +87,16 @@ jobs:
       - name: Build the natives and run the tests
         run: mvn -B -ntp package -Pnative
 
+      # The macOS 26 job tests these natives (see below)
+      - name: Keep the macOS natives for macOS 26
+        if: ${{ !cancelled() && matrix.os == 'macos-15' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: natives-osx_arm64
+          path: target/classes/natives/osx_arm64
+          if-no-files-found: error
+          retention-days: 7
+
       # The natives must name no folder of the machine that built them (in
       # __FILE__ strings, debug information or run paths): neither the checkout
       # nor the home folder. On Linux they must also need no OpenMP runtime
@@ -109,3 +117,44 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then
             "$py" .github/scripts/check_release_abi.py --max GOMP_5.0 --max OMP_5.0 "$RUNNER_TEMP/natives.zip"
           fi
+
+  # Users' Macs run natives built on an older macOS (the release Mac's), and
+  # macOS 26's dyld refuses some libraries older ones load (a run path given
+  # twice), so the natives the macOS 15 job built are tested on macOS 26 as
+  # they ship. Nothing native is built here: Homebrew GCC 13 cannot compile
+  # the macOS 26 SDK's headers.
+  test-macos26:
+    name: macOS 26 arm64 (natives from macOS 15)
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      # Where the jar's natives are on the class path: the tests extract and
+      # load them from there, as Fiji does from the plugin jar
+      - uses: actions/download-artifact@v8
+        with:
+          name: natives-osx_arm64
+          path: target/classes/natives/osx_arm64
+
+      - name: Show the natives under test
+        run: |
+          sw_vers
+          ls -l target/classes/natives/osx_arm64
+          for lib in libcppTiff libcppZarr libParallelReadC libParallelWriteC libgomp.1; do
+            test -s "target/classes/natives/osx_arm64/$lib.dylib" || { echo "$lib.dylib missing"; exit 1; }
+          done
+          test ! -e target/natives
+
+      # No -Pnative, so nothing is built; pfv.requireNatives makes a test that
+      # needs the natives fail, not skip, when they cannot be loaded
+      - name: Run the tests
+        run: mvn -B -ntp test -Dpfv.requireNatives=true
