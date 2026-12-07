@@ -118,11 +118,13 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then
             "$py" .github/scripts/check_release_abi.py --max GOMP_5.0 --max OMP_5.0 "$RUNNER_TEMP/natives.zip"
           fi
-          # Every Mac library loads on every macOS the README promises: arm64,
-          # signed, no run path twice (which macOS 26 refuses), no library
-          # loaded from the compiler's folders, built for macOS 13.0 or older
+          # Every Mac library is arm64 and signed, has no run path twice (which
+          # macOS 26 refuses) and loads no library from the compiler's folders.
+          # The oldest macOS they are built for is checked on the release build
+          # (13.0, as the README promises): here it is the runner's own, as is
+          # that of Homebrew's libgomp
           if [ "$RUNNER_OS" = macOS ]; then
-            "$py" .github/scripts/check_macho.py --max-minos 13.0 "$RUNNER_TEMP/natives.zip"
+            "$py" .github/scripts/check_macho.py --max-minos "$(sw_vers -productVersion | cut -d. -f1).0" "$RUNNER_TEMP/natives.zip"
           fi
 
   # Users' Macs run natives built on an older macOS (the release Mac's), and
