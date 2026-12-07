@@ -32,11 +32,13 @@ import ij.ImagePlus;
  * Each read fails with an error that names the chunk file and shows no
  * pixels, and reads after it, on the same thread, read right. Through
  * cpp-zarr 1.8.3 the reader did not look at its read of a chunk file: a
- * folder, which Linux and macOS open for reading, failed on Linux with "Read
- * error: std::bad_alloc" (it has no size there, or a huge one) and left the
- * thread's buffer so that its next read crashed, Fiji with it; and a file
- * whose read fails decoded the bytes the thread had read before, another
- * chunk's (other pixels with no error, or a decoder's error).
+ * folder, which Linux and macOS open for reading, failed on most Linux file
+ * systems with "Read error: std::bad_alloc" (it has no size there, or a huge
+ * one; where it has a small one, the thread's previous chunk was decoded in
+ * its place) and left the thread's buffer so that its next read crashed,
+ * Fiji with it; and a file whose read fails decoded the bytes the thread had
+ * read before, another chunk's (other pixels with no error, or a decoder's
+ * error).
  */
 public class UnreadableChunkTest {
 
@@ -170,6 +172,8 @@ public class UnreadableChunkTest {
 		catch (IOException | UnsupportedOperationException e) {
 			assumeNoException("no link can be made here", e);
 		}
+		// (a folder mounted nosymfollow makes the link but does not follow it)
+		assumeTrue("the link is not followed here", Files.isRegularFile(file.toPath()));
 		for (int threads : new int[] { 1, 4 })
 			onThread(threads, () -> {
 				for (int again = 0; again < 2; again++)

@@ -979,10 +979,9 @@ public class RenameRetryTest {
 	/**
 	 * Saves zeros(3) in place over dir, saved before as stack(3), while its
 	 * chunk file cannot be removed (an all-zero chunk is stored as no file):
-	 * the save fails, saying which chunk, and why unless why is null, and the
-	 * chunk file is still there. Up to cpp-zarr 1.8.2 the save succeeded and
-	 * left the old chunk file, so the array went on reading as the image
-	 * saved before.
+	 * the save fails, saying which chunk and why, and the chunk file is still
+	 * there. Up to cpp-zarr 1.8.2 the save succeeded and left the old chunk
+	 * file, so the array went on reading as the image saved before.
 	 */
 	private static void assertZeroChunkNotRemovedFails(File dir, String why) {
 		try {
@@ -995,7 +994,7 @@ public class RenameRetryTest {
 			// (cpp-zarr names it <array>//0/0/0: the chunk's folders are
 			// joined to the array's path through an empty part)
 			assertTrue(msg, msg.contains(dir.getPath()));
-			assertTrue(msg, msg.contains("/0/0/0 (" + (why == null ? "" : why + "): ")));
+			assertTrue(msg, msg.contains("/0/0/0 (" + why + "): "));
 		}
 		assertTrue("the chunk file is still there", onlyChunk(dir).isFile());
 	}
@@ -1010,9 +1009,10 @@ public class RenameRetryTest {
 
 	/**
 	 * Linux and macOS: an array saved in place whose chunk is all zeros now,
-	 * where the chunk's old file cannot be removed (its folder is read-only),
-	 * fails the save (from cpp-zarr 1.8.3); it is saved once the folder may be
-	 * written again. Not as the superuser, who may write the folder.
+	 * where the chunk's old file cannot be removed (its folder is read-only,
+	 * so "Permission denied"), fails the save (from cpp-zarr 1.8.3); it is
+	 * saved once the folder may be written again. Not as the superuser, who
+	 * may write the folder.
 	 */
 	@Test
 	public void aZeroChunkWhoseFileCannotBeRemovedFailsTheSave() throws Exception {
@@ -1027,7 +1027,7 @@ public class RenameRetryTest {
 			// (outside the catch in assertZeroChunkNotRemovedFails: JUnit's
 			// assumption failure is a RuntimeException)
 			assumeFalse("the superuser may write a read-only folder", folder.canWrite());
-			assertZeroChunkNotRemovedFails(dir, null);
+			assertZeroChunkNotRemovedFails(dir, "Permission denied");
 		}
 		finally {
 			folder.setWritable(true);
