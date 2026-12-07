@@ -17,3 +17,6 @@ jenkinsNatives/
 .idea/
 *.iml
 .vscode/
+
+# Python bytecode of the check scripts
+__pycache__/
