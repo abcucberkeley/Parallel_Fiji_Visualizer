@@ -32,6 +32,8 @@ jobs:
             os: windows-2025
           - name: macOS arm64
             os: macos-15
+          - name: macOS 26 arm64
+            os: macos-26
 
     steps:
       - uses: actions/checkout@v7
