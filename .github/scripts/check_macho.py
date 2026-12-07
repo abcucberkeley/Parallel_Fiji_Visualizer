@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 # Checks that every Mach-O file the plugin ships for macOS loads there. Every member under a natives/osx* folder of
 # the inputs that is a Mach-O file (by its magic, whatever its name) is checked, and a .dylib there that is none fails:
-#   M1: it is for arm64 only (a universal file is fine if arm64 is its only architecture).
+#   M1: it is for arm64 only, not arm64e (a universal file is fine if arm64 is its only architecture).
 #   M2: no run path (LC_RPATH) comes twice. macOS 26's dyld refuses such a file ("duplicate LC_RPATH '@loader_path'"),
 #       and every release from 1.4.1 to 1.6.2 shipped libParallelReadC and libParallelWriteC so: GCC 13's Darwin
 #       driver adds -rpath @loader_path to every link, besides the one CMake gives.
 #   M3: every library it loads (LC_LOAD_DYLIB and the weak, re-exported, lazy and upward forms) is named
 #       @rpath/..., @loader_path/..., /usr/lib/... or /System/...: anything else (a compiler's absolute
-#       /opt/homebrew/... libgomp) is absent on users' Macs.
+#       /opt/homebrew/... libgomp) is absent on users' Macs. A library named @rpath/<file> or @loader_path/<file>
+#       must be a file of the same natives folder (the same platform folder of a jar or zip, or the same folder on
+#       disk): the plugin's libraries find each other only there, and a compiler's runtime (@rpath/libgcc_s...,
+#       @rpath/libstdc++...) would be found on every Mac with Homebrew's GCC, as all ours have, but on no user's.
 #   M4: the oldest macOS it runs on (LC_BUILD_VERSION's minos, or LC_VERSION_MIN_MACOSX) is no newer than 13.0, the
 #       oldest the README promises (--max-minos), and is stated.
 #   M5: it has a code signature (LC_CODE_SIGNATURE, pointing at an embedded signature inside the file): arm64 macOS
 #       loads no unsigned library. Whether the signature is valid is left to codesign -v on a Mac.
 # usage: check_macho.py [--max-minos X.Y] <folder, .zip or .jar> ...
+# A file that starts as a Mach-O file but is cut short, or whose load commands cannot be read, is a finding too.
 # exit: 0 if every rule holds, 1 on a finding, 2 on bad input (or no Mach-O file under natives/osx*)
 import argparse
 import collections
@@ -26,6 +30,7 @@ ARCH = "arm64"
 LOAD_PREFIXES = ("@rpath/", "@loader_path/", "/usr/lib/", "/System/")
 CPU_TYPES = {7: "i386", 0x01000007: "x86_64", 12: "arm", 0x0100000c: "arm64", 0x0200000c: "arm64_32",
              18: "ppc", 0x01000012: "ppc64"}
+CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E, CPU_SUBTYPE_MASK = 0x0100000c, 2, 0xff000000
 LC_REQ_DYLD = 0x80000000
 LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB = 0xc, 0x18 | LC_REQ_DYLD, 0x1f | LC_REQ_DYLD
 LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB = 0x20, 0x23 | LC_REQ_DYLD
@@ -75,29 +80,47 @@ def show(v):
     return "%d.%d" % v[:2] + (".%d" % v[2] if v[2] else "")
 
 
-def slices(data):
-    """[(architecture, offset, size)] of a thin or universal Mach-O file, or None if it is none. A universal file's
-    magic is shared with Java class files, whose next word (their version) is 45 or more."""
+THIN_MAGICS = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce")
+
+
+def is_macho(data):
+    """Whether the file starts as a Mach-O file, cut short or not. A universal file's magic is shared with Java class
+    files, whose next word (their version) is 45 or more."""
     magic = data[:4]
-    if magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
-        cpu = struct.unpack_from("<i", data, 4)[0] & 0xffffffff
-        return [(CPU_TYPES.get(cpu, "cpu 0x%x" % cpu), 0, len(data))]
-    if magic in (b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce"):
-        cpu = struct.unpack_from(">I", data, 4)[0]
-        return [(CPU_TYPES.get(cpu, "cpu 0x%x" % cpu) + " (big-endian)", 0, len(data))]
-    if magic in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf") and len(data) >= 8:
+    if magic in THIN_MAGICS or magic == b"\xca\xfe\xba\xbf":
+        return True
+    return magic == b"\xca\xfe\xba\xbe" and (len(data) < 8 or struct.unpack_from(">I", data, 4)[0] < 45)
+
+
+def arch_name(cpu, subtype):
+    if cpu == CPU_TYPE_ARM64 and subtype & ~CPU_SUBTYPE_MASK & 0xffffffff == CPU_SUBTYPE_ARM64E:
+        return "arm64e"
+    return CPU_TYPES.get(cpu, "cpu 0x%x" % cpu)
+
+
+def slices(data):
+    """[(architecture, offset, size)] of a Mach-O file (is_macho); ValueError if it is cut short."""
+    magic = data[:4]
+    try:
+        if magic in THIN_MAGICS[:2]:
+            cpu, subtype = struct.unpack_from("<II", data, 4)
+            return [(arch_name(cpu, subtype), 0, len(data))]
+        if magic in THIN_MAGICS[2:]:
+            cpu, subtype = struct.unpack_from(">II", data, 4)
+            return [(arch_name(cpu, subtype) + " (big-endian)", 0, len(data))]
         n = struct.unpack_from(">I", data, 4)[0]
-        if magic == b"\xca\xfe\xba\xbe" and n >= 45:
-            return None
         out = []
         for i in range(n):
             if magic == b"\xca\xfe\xba\xbe":
-                cpu, _, off, size, _ = struct.unpack_from(">IIIII", data, 8 + 20 * i)
+                cpu, subtype, off, size, _ = struct.unpack_from(">IIIII", data, 8 + 20 * i)
             else:
-                cpu, _, off, size, _, _ = struct.unpack_from(">IIQQII", data, 8 + 32 * i)
-            out.append((CPU_TYPES.get(cpu, "cpu 0x%x" % cpu), off, size))
+                cpu, subtype, off, size, _, _ = struct.unpack_from(">IIQQII", data, 8 + 32 * i)
+            if off + size > len(data):
+                raise ValueError("whose architecture %d runs past its end" % i)
+            out.append((arch_name(cpu, subtype), off, size))
         return out
-    return None
+    except struct.error:
+        raise ValueError("cut short (%d bytes)" % len(data))
 
 
 def load_commands(data):
@@ -120,8 +143,8 @@ def lc_string(lc):
     return lc[at:].split(b"\0")[0].decode("utf-8", "replace")
 
 
-def check_slice(data, max_minos):
-    """(summary, [findings]) of one thin Mach-O file."""
+def check_slice(data, max_minos, siblings):
+    """(summary, [findings]) of one thin Mach-O file whose natives folder holds the files named in siblings."""
     why = []
     if data[:4] not in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
         return "big-endian", ["a big-endian Mach-O file"]
@@ -146,6 +169,8 @@ def check_slice(data, max_minos):
     for name in loads:
         if not name.startswith(LOAD_PREFIXES):
             why.append("loads %s" % name)
+        elif name.startswith(("@rpath/", "@loader_path/")) and name.split("/", 1)[1] not in siblings:
+            why.append("loads %s, which is not in its natives folder" % name)
     if minos is None:
         why.append("no minimum macOS version (LC_BUILD_VERSION or LC_VERSION_MIN_MACOSX)")
     elif minos > max_minos:
@@ -162,11 +187,15 @@ def check_slice(data, max_minos):
     return summary, why
 
 
-def check(name, data, max_minos):
+def check(name, data, max_minos, siblings):
     """Print the file's lines; return its number of findings."""
-    parts = slices(data)
-    if parts is None:
+    if not is_macho(data):
         print("FAIL %s: not a Mach-O file" % name)
+        return 1
+    try:
+        parts = slices(data)
+    except ValueError as ex:
+        print("FAIL %s: a Mach-O file %s" % (name, ex))
         return 1
     why, summaries = [], []
     archs = [a for a, _, _ in parts]
@@ -174,8 +203,10 @@ def check(name, data, max_minos):
         why.append("architectures %s, not %s only" % (", ".join(archs), ARCH))
     for arch, off, size in parts:
         try:
-            summary, found = check_slice(data[off:off + size], max_minos)
-        except (ValueError, struct.error, IndexError) as ex:
+            summary, found = check_slice(data[off:off + size], max_minos, siblings)
+        except struct.error:
+            summary, found = "unreadable", ["cannot read its load commands: cut short (%d bytes)" % size]
+        except (ValueError, IndexError) as ex:
             summary, found = "unreadable", ["cannot read its load commands: %s" % ex]
         prefix = "%s: " % arch if len(parts) > 1 else ""
         summaries.append(prefix + summary)
@@ -200,13 +231,19 @@ def main(argv):
     findings, files = 0, 0
     try:
         for path in args.inputs:
+            # Every file of each natives folder, by folder, so that a library's loads can be looked up there
+            found, folders = [], collections.defaultdict(set)
             for name, data in members(path):
                 if not _OSX.search(name.replace("\\", "/")):
                     continue
-                if slices(data) is None and not name.lower().endswith(".dylib"):
+                folder, base = os.path.split(name.replace("\\", "/"))
+                folders[folder].add(base)
+                found.append((name, folder, data))
+            for name, folder, data in found:
+                if not is_macho(data) and not name.lower().endswith(".dylib"):
                     continue
                 files += 1
-                findings += check(name, data, max_minos)
+                findings += check(name, data, max_minos, folders[folder])
     except BadInput as ex:
         print(ex, file=sys.stderr)
         return 2

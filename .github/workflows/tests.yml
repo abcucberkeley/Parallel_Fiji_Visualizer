@@ -95,6 +95,7 @@ jobs:
           name: natives-osx_arm64
           path: target/classes/natives/osx_arm64
           if-no-files-found: error
+          overwrite: true
           retention-days: 7
 
       # The natives must name no folder of the machine that built them (in
@@ -127,11 +128,14 @@ jobs:
             "$py" .github/scripts/check_macho.py --max-minos "$(sw_vers -productVersion | cut -d. -f1).0" "$RUNNER_TEMP/natives.zip"
           fi
 
-  # Users' Macs run natives built on an older macOS (the release Mac's), and
-  # macOS 26's dyld refuses some libraries older ones load (a run path given
-  # twice), so the natives the macOS 15 job built are tested on macOS 26 as
-  # they ship. Nothing native is built here: Homebrew GCC 13 cannot compile
-  # the macOS 26 SDK's headers.
+  # Users' Macs run natives built on an older macOS, so the natives the
+  # macOS 15 job built are tested on macOS 26: this shows that natives built
+  # on an older macOS load and pass there. It cannot show a run path given
+  # twice (which macOS 26 refuses): macOS 15's newer Apple linker drops a
+  # repeated -rpath by itself. The shipped natives come from the release Mac,
+  # and their load commands are checked by the release build's gate. Nothing
+  # native is built here: Homebrew GCC 13 cannot compile the macOS 26 SDK's
+  # headers.
   test-macos26:
     name: macOS 26 arm64 (natives from macOS 15)
     needs: test

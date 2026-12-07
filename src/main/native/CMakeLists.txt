@@ -242,6 +242,13 @@ set_source_files_properties(reader_zarr.cpp writer_zarr.cpp PROPERTIES
 if(APPLE)
   include(CheckLinkerFlag)
   check_linker_flag(CXX -nodefaultrpaths PFV_NODEFAULTRPATHS)
+  # Upstream GCC up to 13 and Apple clang reject the flag but add no run paths
+  # of their own, so this is no error
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT PFV_NODEFAULTRPATHS)
+    message(WARNING "${CMAKE_CXX_COMPILER} rejects -nodefaultrpaths: if it adds "
+      "run paths of its own to every link, @loader_path may come twice in "
+      "libParallelReadC/libParallelWriteC, which macOS 26 refuses to load")
+  endif()
 endif()
 foreach(t ParallelReadC ParallelWriteC)
   target_include_directories(${t} PRIVATE
@@ -278,7 +285,8 @@ foreach(t ParallelReadC ParallelWriteC)
     # libcppTiff/libcppZarr carry @rpath install names; resolve them next to us.
     set_target_properties(${t} PROPERTIES
         BUILD_RPATH "@loader_path" INSTALL_RPATH "@loader_path")
-    # GCC 13's Darwin driver adds a run path of its own to every link: its
+    # Homebrew's GCC 13 driver adds run paths of its own to every link (as
+    # far as we know, upstream GCC embeds run paths only from GCC 14): its
     # "darwin_rpaths" spec gives -rpath @loader_path and one -rpath per library
     # folder of the compiler (Homebrew's Cellar), unless -nodefaultrpaths. With
     # ours, @loader_path came twice, and macOS 26's dyld refuses to load a
@@ -386,9 +394,11 @@ endif()
 
 # On macOS the four libraries load the bundled libgomp next to them, not the
 # compiler's (absent on users' Macs): its absolute install name is changed to
-# @loader_path/libgomp.1.dylib in the installed copies. That invalidates the
-# linker's ad-hoc signature, without which arm64 macOS loads no library, so
-# each is signed again (ad hoc).
+# @loader_path/libgomp.1.dylib in the installed copies. Arm64 macOS loads no
+# library without a valid signature. Apple's current install_name_tool signs a
+# linker-signed file again itself, but the one found first may not be Apple's
+# (the release Mac puts MacPorts first on PATH), so each is signed again here
+# (ad hoc).
 if(APPLE AND _gomp_id AND NOT _gomp_id MATCHES "^@")
   get_filename_component(_tiff_name "${CPPTIFF_SHARED}" NAME)
   get_filename_component(_zarr_name "${CPPZARR_SHARED}" NAME)
