@@ -239,6 +239,10 @@ set_source_files_properties(reader_tiff.cpp writer_tiff.cpp PROPERTIES
 set_source_files_properties(reader_zarr.cpp writer_zarr.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${ZARR_PREFIX}/include")
 
+if(APPLE)
+  include(CheckLinkerFlag)
+  check_linker_flag(CXX -nodefaultrpaths PFV_NODEFAULTRPATHS)
+endif()
 foreach(t ParallelReadC ParallelWriteC)
   target_include_directories(${t} PRIVATE
       ${PFV_JNI_INCLUDE_DIRS}
@@ -274,6 +278,14 @@ foreach(t ParallelReadC ParallelWriteC)
     # libcppTiff/libcppZarr carry @rpath install names; resolve them next to us.
     set_target_properties(${t} PROPERTIES
         BUILD_RPATH "@loader_path" INSTALL_RPATH "@loader_path")
+    # GCC 13's Darwin driver adds a run path of its own to every link: its
+    # "darwin_rpaths" spec gives -rpath @loader_path and one -rpath per library
+    # folder of the compiler (Homebrew's Cellar), unless -nodefaultrpaths. With
+    # ours, @loader_path came twice, and macOS 26's dyld refuses to load a
+    # library that has a run path twice ("duplicate LC_RPATH").
+    if(PFV_NODEFAULTRPATHS)
+      target_link_options(${t} PRIVATE -nodefaultrpaths)
+    endif()
   elseif(UNIX)
     set_target_properties(${t} PROPERTIES
         BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
@@ -323,8 +335,9 @@ endif()
 if(WIN32)
   set(_runtime_names libgomp-1.dll libwinpthread-1.dll libgcc_s_seh-1.dll)
 elseif(APPLE)
-  # NOTE: on macOS gcc emits an absolute install name for libgomp; bundling
-  # alone is not enough -- the CI mac stage must also run install_name_tool.
+  # GCC's libgomp has an absolute install name, which the libraries linked
+  # against it record; they are pointed at the bundled copy once installed
+  # (below).
   set(_runtime_names libgomp.1.dylib)
 else()
   set(_runtime_names libgomp.so.1)
@@ -351,6 +364,16 @@ foreach(_rt ${_runtime_names})
     foreach(_dest IN LISTS STAGE_DIRS)
       install(FILES ${_rt_real} DESTINATION ${_dest} RENAME ${_rt})
     endforeach()
+    if(APPLE AND _rt STREQUAL "libgomp.1.dylib")
+      execute_process(COMMAND otool -D "${_rt_real}"
+                      OUTPUT_VARIABLE _gomp_id OUTPUT_STRIP_TRAILING_WHITESPACE
+                      RESULT_VARIABLE _otool_result)
+      # otool -D prints "<file>:" and then the install name
+      string(REGEX REPLACE "^[^\n]*\n" "" _gomp_id "${_gomp_id}")
+      if(_otool_result OR NOT _gomp_id)
+        message(FATAL_ERROR "Cannot read the install name of ${_rt_real}")
+      endif()
+    endif()
   else()
     message(STATUS "Runtime library ${_rt} not found via compiler; not bundling")
   endif()
@@ -358,5 +381,31 @@ endforeach()
 if(EXTRA_RUNTIME_LIBS)
   foreach(_dest IN LISTS STAGE_DIRS)
     install(FILES ${EXTRA_RUNTIME_LIBS} DESTINATION ${_dest})
+  endforeach()
+endif()
+
+# On macOS the four libraries load the bundled libgomp next to them, not the
+# compiler's (absent on users' Macs): its absolute install name is changed to
+# @loader_path/libgomp.1.dylib in the installed copies. That invalidates the
+# linker's ad-hoc signature, without which arm64 macOS loads no library, so
+# each is signed again (ad hoc).
+if(APPLE AND _gomp_id AND NOT _gomp_id MATCHES "^@")
+  get_filename_component(_tiff_name "${CPPTIFF_SHARED}" NAME)
+  get_filename_component(_zarr_name "${CPPZARR_SHARED}" NAME)
+  foreach(_dest IN LISTS STAGE_DIRS)
+    foreach(_lib "$<TARGET_FILE_NAME:ParallelReadC>" "$<TARGET_FILE_NAME:ParallelWriteC>"
+                 ${_tiff_name} ${_zarr_name})
+      install(CODE "
+        set(_f \"\$ENV{DESTDIR}${_dest}/${_lib}\")
+        execute_process(COMMAND install_name_tool -change \"${_gomp_id}\" @loader_path/libgomp.1.dylib \"\${_f}\"
+                        RESULT_VARIABLE _r)
+        if(_r)
+          message(FATAL_ERROR \"install_name_tool failed on \${_f}\")
+        endif()
+        execute_process(COMMAND codesign -f -s - \"\${_f}\" RESULT_VARIABLE _r)
+        if(_r)
+          message(FATAL_ERROR \"codesign failed on \${_f}\")
+        endif()")
+    endforeach()
   endforeach()
 endif()

@@ -101,8 +101,9 @@ jobs:
       # __FILE__ strings, debug information or run paths): neither the checkout
       # nor the home folder. On Linux they must also need no OpenMP runtime
       # newer than the bundled libgomp of a release provides; glibc is checked
-      # on the release build, since these runners' glibc is newer.
-      - name: Check the natives for build paths and symbol versions
+      # on the release build, since these runners' glibc is newer. On macOS
+      # they must load on every supported macOS (check_macho.py).
+      - name: Check the natives for build paths, symbol versions and load commands
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Windows ]; then py=python; else py=python3; fi
@@ -116,6 +117,12 @@ jobs:
           "$py" .github/scripts/check_natives_zstd.py "$RUNNER_TEMP/natives.zip"
           if [ "$RUNNER_OS" = Linux ]; then
             "$py" .github/scripts/check_release_abi.py --max GOMP_5.0 --max OMP_5.0 "$RUNNER_TEMP/natives.zip"
+          fi
+          # Every Mac library loads on every macOS the README promises: arm64,
+          # signed, no run path twice (which macOS 26 refuses), no library
+          # loaded from the compiler's folders, built for macOS 13.0 or older
+          if [ "$RUNNER_OS" = macOS ]; then
+            "$py" .github/scripts/check_macho.py --max-minos 13.0 "$RUNNER_TEMP/natives.zip"
           fi
 
   # Users' Macs run natives built on an older macOS (the release Mac's), and
