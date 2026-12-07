@@ -71,8 +71,8 @@ public class PWZ {
 	 * an existing folder of that name (an array saved before) is written in
 	 * place, as it always was. Such a save also removes the chunk files of
 	 * chunks that are now all zeros, and fails with a message naming the file
-	 * if one cannot be removed (cpp-zarr 1.8.3; up to 1.8.2 the old file was
-	 * left and went on being read as the old pixels).
+	 * if one cannot be removed (from cpp-zarr 1.8.3; up to 1.8.2 the old file
+	 * was left and went on being read as the old pixels).
 	 *
 	 * A new array's chunk files are written under their own names in its
 	 * folder: the folder is what is renamed once complete. (cpp-zarr would
@@ -80,7 +80,7 @@ public class PWZ {
 	 * fails while any other program has the file open, a child process
 	 * included: one that another thread of Fiji starts while cpp-zarr has the
 	 * file open inherits it.) An array written in place keeps them.
-	 * (cpp-zarr 1.8.2 opens its files so that no child process inherits
+	 * (From 1.8.2 cpp-zarr opens its files so that no child process inherits
 	 * them, and retries a rename for up to 2 s; new arrays still write their
 	 * chunks under their own names, for the other programs that may hold a
 	 * file open.)

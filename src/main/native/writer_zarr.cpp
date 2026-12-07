@@ -70,7 +70,7 @@ zarr newArray(const std::string& file, const std::vector<uint64_t>& shape, const
 
 // What a write makes of cpp-zarr's code why: as a read does (pfv::zarrError),
 // but for the metadata it could not write, which the read side would call
-// missing. cpp-zarr 1.8.3 throws "cannotOpenZarray:<path>" only when writing
+// missing. cpp-zarr 1.8.4 throws "cannotOpenZarray:<path>" only when writing
 // metadata: by opening, writing or renaming its temporary file, or, in a v3
 // write_zarray or convert_to_v3 (neither of which the plugin calls), by not
 // removing a v2 array's .zarray.

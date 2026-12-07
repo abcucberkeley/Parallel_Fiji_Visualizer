@@ -102,17 +102,18 @@ message(STATUS "Native libraries will be staged into: ${STAGE_DIRS}")
 # CMake invocation (superbuild). Isolation is required, not cosmetic: it
 # contains cpp-tiff's FORCE'd cache writes (BUILD_SHARED_LIBS,
 # SKIP_INSTALL_ALL, ...), which would leak into this build under
-# add_subdirectory/FetchContent. (Up to cpp-zarr 1.8.2 the two projects could
-# not share one CMake tree at all: cpp-tiff fetches stock zlib, targets
-# zlib/zlibstatic, and cpp-zarr's c-blosc2 made its zlib-ng under the same
-# names. From 1.8.3 cpp-zarr makes no target of a zlib's name, but they
-# still cannot: cpp-tiff 1.8.1 and cpp-zarr 1.8.3 both declare zstd with
-# FetchContent_Declare(zstd).)
+# add_subdirectory/FetchContent. (Up to cpp-zarr 1.8.3 the two projects
+# could not share one CMake tree at all: up to 1.8.2 cpp-tiff's stock zlib
+# and cpp-zarr's c-blosc2 zlib-ng made targets of the same names
+# (zlib/zlibstatic), from 1.8.1 through 1.8.3 both declared zstd with
+# FetchContent_Declare(zstd), and through 1.8.3 cpp-zarr FORCE-set cache
+# entries such as BUILD_SHARED, BUILD_TESTS and ZSTD_LIBRARY. From 1.8.4
+# cpp-zarr fetches its zstd as cppzarr_zstd and leaves those entries alone.)
 # ---------------------------------------------------------------------------
 set(CPP_TIFF_VERSION v1.8.1)
 set(CPP_TIFF_SHA256 97181eaeef6a998d031e8c3e3ed05a388d925667ef5a4544854891191f1b2999)
-set(CPP_ZARR_VERSION v1.8.3)
-set(CPP_ZARR_SHA256 d74ddbcb937fe6599537bf0f50ea2470037e284e955ba3590c9d5a271aad2283)
+set(CPP_ZARR_VERSION v1.8.4)
+set(CPP_ZARR_SHA256 25f8c9d0af62152e9b1b0de0f3704311074058f2eaabe364ecbc22bd392b2c32)
 
 set(DEPS_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/deps")
 set(TIFF_PREFIX "${DEPS_PREFIX}/cpp-tiff")

@@ -979,11 +979,12 @@ public class RenameRetryTest {
 	/**
 	 * Saves zeros(3) in place over dir, saved before as stack(3), while its
 	 * chunk file cannot be removed (an all-zero chunk is stored as no file):
-	 * the save fails, saying which chunk, and the chunk file is still there.
-	 * Up to cpp-zarr 1.8.2 the save succeeded and left the old chunk file,
-	 * so the array went on reading as the image saved before.
+	 * the save fails, saying which chunk, and why unless why is null, and the
+	 * chunk file is still there. Up to cpp-zarr 1.8.2 the save succeeded and
+	 * left the old chunk file, so the array went on reading as the image
+	 * saved before.
 	 */
-	private static void assertZeroChunkNotRemovedFails(File dir) {
+	private static void assertZeroChunkNotRemovedFails(File dir, String why) {
 		try {
 			PWZ.write(zeros(3), dir);
 			fail("saved an all-zero chunk whose old file is still there");
@@ -994,7 +995,7 @@ public class RenameRetryTest {
 			// (cpp-zarr names it <array>//0/0/0: the chunk's folders are
 			// joined to the array's path through an empty part)
 			assertTrue(msg, msg.contains(dir.getPath()));
-			assertTrue(msg, msg.contains("/0/0/0 ("));
+			assertTrue(msg, msg.contains("/0/0/0 (" + (why == null ? "" : why + "): ")));
 		}
 		assertTrue("the chunk file is still there", onlyChunk(dir).isFile());
 	}
@@ -1026,7 +1027,7 @@ public class RenameRetryTest {
 			// (outside the catch in assertZeroChunkNotRemovedFails: JUnit's
 			// assumption failure is a RuntimeException)
 			assumeFalse("the superuser may write a read-only folder", folder.canWrite());
-			assertZeroChunkNotRemovedFails(dir);
+			assertZeroChunkNotRemovedFails(dir, null);
 		}
 		finally {
 			folder.setWritable(true);
@@ -1037,7 +1038,9 @@ public class RenameRetryTest {
 
 	/**
 	 * Windows: the same, where the chunk file is read-only. cpp-zarr does not
-	 * wait for a read-only file, so the save fails at once.
+	 * wait for a read-only file, so the save fails at once, and the reason is
+	 * that it may not be removed, not that it is in use (as for a held file
+	 * from cpp-zarr 1.8.4, below).
 	 */
 	@Test
 	public void aReadOnlyZeroChunkFailsTheSave() throws Exception {
@@ -1050,7 +1053,7 @@ public class RenameRetryTest {
 		assertTrue(chunk.setWritable(false));
 		long start = System.nanoTime();
 		try {
-			assertZeroChunkNotRemovedFails(dir);
+			assertZeroChunkNotRemovedFails(dir, "Permission denied");
 		}
 		finally {
 			chunk.setWritable(true);
@@ -1067,7 +1070,9 @@ public class RenameRetryTest {
 	 * go (2 s). The file is held until the save has returned, not for a fixed
 	 * time, so that the save fails however long it took to reach the
 	 * removal (held for a fixed 3 s, a removal begun more than 1 s after the
-	 * hold would outlast it, and succeed).
+	 * hold would outlast it, and succeed). The reason says that the file is
+	 * in use (from cpp-zarr 1.8.4; up to 1.8.3 it read "Permission denied",
+	 * as for a read-only file).
 	 */
 	@Test
 	public void aZeroChunkHeldLongerThanCppZarrWaitsFailsTheSave() throws Exception {
@@ -1078,7 +1083,7 @@ public class RenameRetryTest {
 		PWZ.write(before, dir);
 		long start = System.nanoTime();
 		try (FileInputStream held = hold(onlyChunk(dir))) {
-			assertZeroChunkNotRemovedFails(dir);
+			assertZeroChunkNotRemovedFails(dir, "in use: the file is open in another program, or elsewhere in this one");
 		}
 		long ms = (System.nanoTime() - start) / 1000000;
 		System.out.println("RenameRetryTest: a held all-zero chunk failed the save after " + ms + " ms");
