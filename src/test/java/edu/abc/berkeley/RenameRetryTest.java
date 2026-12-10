@@ -70,7 +70,12 @@ public class RenameRetryTest {
 	public void restore() {
 		PWT.renameRetryMillis = retryMillis;
 		PWZ.metadataRetryMillis = metadataRetryMillis;
-		ParallelWriteNative.setRunBytes(0);
+		try {
+			ParallelWriteNative.setRunBytes(0);
+		}
+		catch (LinkageError e) {
+			// natives not staged: the test was skipped by Natives.required() before it could change this
+		}
 		Thread.interrupted();
 	}
 
