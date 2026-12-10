@@ -70,8 +70,34 @@ public final class TiffImage {
 		this.sampleFormat = (int) info[TIFF_SAMPLE_FORMAT];
 		if (bits != 8 && bits != 16 && bits != 32 && bits != 64)
 			throw new IllegalArgumentException(title + " has " + bits + "-bit samples, which the plugin cannot read");
-		if (slices * channels() > Integer.MAX_VALUE)
-			throw new IllegalArgumentException(title + " has more planes than ImageJ can show");
+		// (an ImageJ stack's images= count can be any number: one of 2^63 or
+		// more arrives negative, and its product with the channels could wrap)
+		if (slices < 1 || slices > Integer.MAX_VALUE / Math.max(1, channels()))
+			throw new IllegalArgumentException(title + " has more planes than ImageJ can show (" + Long.toUnsignedString(slices) + " slices)");
+	}
+
+	/**
+	 * Whether the file is long enough for the slices an ImageJ stack claims
+	 * (its images= count): false for a stack cut short, or one whose count is
+	 * more than the file can hold. Other files, and files whose length Java
+	 * cannot tell, are taken to hold their slices (the reads check them).
+	 */
+	boolean holdsSlices() {
+		if (info[ParallelReadNative.TIFF_IMAGEJ] == 0) return true;
+		long length = new File(path).length();
+		if (length <= 0) return true;
+		try {
+			return Math.multiplyExact(slices, (long) width * height * samples * (bits / 8)) <= length;
+		}
+		catch (ArithmeticException e) {
+			return false;
+		}
+	}
+
+	/** Stops reading the file ahead, for an image that will not be read. */
+	void dropReadAhead() {
+		TiffReadAhead ahead = readAhead.getAndSet(null);
+		if (ahead != null) ahead.close();
 	}
 
 	/** 8-bit color, shown as ImageJ RGB. */

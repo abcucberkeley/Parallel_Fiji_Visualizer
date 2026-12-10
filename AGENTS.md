@@ -5,7 +5,7 @@
 > version, a build, test or release step) updates this file in the same commit, and
 > `python3 .github/scripts/check_agents_md.py` must pass. If something here is wrong, fix it; do not work around it.
 >
-> Checked against release `1.6.3`.
+> Checked against release `1.6.4`.
 
 ## What this is
 
@@ -117,6 +117,8 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 - Saves write under a temporary name next to the chosen one and rename it when complete. Save as Zarr into
   a folder that already holds an array writes in place: a failed save leaves it partly overwritten.
 - A missing or unloadable native library raises `UnsatisfiedLinkError` with what was looked for and where.
+- An ImageJ stack whose file is shorter than its slices (`images=` in its description) does not open, in memory
+  or as a virtual stack: "ends before its image data does".
 
 ## Work on it
 
@@ -164,7 +166,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.9 or 
 - A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the
   suite passes with `-Pnative`. There is no linter or formatter: keep the surrounding code's style.
 - The suite needs no display; unset `DISPLAY` when running it remotely (an unreachable X server fails 4 tests).
-- Without `-Pnative` the Java-only tests run and those that need the natives skip (95 run, 55 of them skipped,
+- Without `-Pnative` the Java-only tests run and those that need the natives skip (96 run, 56 of them skipped,
   on Linux); `-Dpfv.requireNatives=true` makes the latter fail instead. Commits still need the `-Pnative` suite.
 - CI checks the staged natives after zipping them: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (and the other checks in `.github/scripts/`).

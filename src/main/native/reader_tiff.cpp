@@ -254,9 +254,13 @@ ImageJStack imageJStack(const Request& r) {
 }
 
 // Whether the file holds every byte of the read: a file cut short fails
-// before anything is read (a read that comes up short fails as well)
+// before anything is read (a read that comes up short fails as well). The
+// end is found without the sum overflowing: with a crafted strip offset near
+// 2^64 it wrapped to a place inside the file.
 bool holdsRead(JNIEnv* env, const Request& r, const ImageJStack& s) {
-	if (s.fileBytes < 0 || s.offset + (r.zStart + r.slices) * r.sliceBytes() <= (uint64_t)s.fileBytes) return true;
+	if (s.fileBytes < 0) return true;
+	const uint64_t file = (uint64_t)s.fileBytes, slice = r.sliceBytes(), end = r.zStart + r.slices;
+	if (s.offset <= file && (slice == 0 || end <= (file - s.offset) / slice)) return true;
 	pfv::throwRuntime(env, readFailed);
 	return false;
 }

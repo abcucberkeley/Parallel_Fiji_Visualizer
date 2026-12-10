@@ -172,8 +172,12 @@ final class TiffFixture {
 		boolean oneBlock = true;
 		/** Rows per strip (0: the whole slice in one strip). */
 		int rowsPerStrip;
-		/** The strip offsets' type: 3 (SHORT), 4 (LONG) or 16 (LONG8, BigTIFF only). */
+		/** The strip offsets' type: 3 (SHORT), 4 (LONG), 9 (SLONG) or 16 (LONG8, BigTIFF only). */
 		int offsetType = 4;
+		/** With oneBlock, the description's images= text (null: slices), for crafted counts. */
+		String images;
+		/** The first strip's offset, unsigned (null: right after the directories, where the slices are written), for crafted offsets. */
+		Long firstOffset;
 
 		Layout(int bits, int format, int samples) {
 			this.bits = bits;
@@ -207,6 +211,16 @@ final class TiffFixture {
 
 		Layout oneBlock(boolean oneBlock) {
 			this.oneBlock = oneBlock;
+			return this;
+		}
+
+		Layout images(String images) {
+			this.images = images;
+			return this;
+		}
+
+		Layout firstOffset(long firstOffset) {
+			this.firstOffset = firstOffset;
 			return this;
 		}
 
@@ -320,7 +334,8 @@ final class TiffFixture {
 		final int strips = (l.height + rows - 1) / rows;
 		final long rowBytes = (long) l.width * l.samples * l.bits / 8;
 		final int ifds = l.oneBlock ? 1 : l.slices;
-		final String description = l.oneBlock ? "ImageJ=1.54f\nimages=" + l.slices + "\nslices=" + l.slices + "\nloop=false\n\0" : null;
+		final String images = l.images != null ? l.images : String.valueOf(l.slices);
+		final String description = l.oneBlock ? "ImageJ=1.54f\nimages=" + images + "\nslices=" + images + "\nloop=false\n\0" : null;
 		// A directory: its entries, then the values that do not fit in an entry
 		final List<Entry> entries = new ArrayList<Entry>();
 		entries.add(new Entry(256, 4, l.width));
@@ -353,7 +368,8 @@ final class TiffFixture {
 		else b.putShort((short) 42).putInt((int) header);
 		for (int i = 0; i < ifds; i++) {
 			final long ifd = header + i * ifdBytes;
-			for (int s = 0; s < strips; s++) offsets.values[s] = dataStart + i * l.sliceBytes() + s * rows * rowBytes;
+			final long first = l.firstOffset != null ? l.firstOffset : dataStart;
+			for (int s = 0; s < strips; s++) offsets.values[s] = first + i * l.sliceBytes() + s * rows * rowBytes;
 			if (l.offsetType == 3 && offsets.values[strips - 1] > 0xFFFF) throw new IllegalArgumentException("offsets too large for SHORT: " + l);
 			b.position((int) ifd);
 			if (big) b.putLong(entries.size());
@@ -381,7 +397,7 @@ final class TiffFixture {
 		return b.array();
 	}
 
-	/** A directory entry: its tag, type (2 ASCII, 3 SHORT, 4 LONG, 16 LONG8) and values. */
+	/** A directory entry: its tag, type (2 ASCII, 3 SHORT, 4 LONG, 9 SLONG, 16 LONG8) and values. */
 	private static final class Entry {
 		final int tag, type;
 		final long[] values;
@@ -406,14 +422,14 @@ final class TiffFixture {
 		}
 
 		long bytes() {
-			return (long) count() * (type == 2 ? 1 : type == 3 ? 2 : type == 4 ? 4 : 8);
+			return (long) count() * (type == 2 ? 1 : type == 3 ? 2 : type == 4 || type == 9 ? 4 : 8);
 		}
 
 		void put(ByteBuffer b) {
 			if (text != null) b.put(text);
 			else for (long v : values) {
 				if (type == 3) b.putShort((short) v);
-				else if (type == 4) b.putInt((int) v);
+				else if (type == 4 || type == 9) b.putInt((int) v);
 				else b.putLong(v);
 			}
 		}

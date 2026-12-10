@@ -110,10 +110,10 @@ message(STATUS "Native libraries will be staged into: ${STAGE_DIRS}")
 # entries such as BUILD_SHARED, BUILD_TESTS and ZSTD_LIBRARY. From 1.8.4
 # cpp-zarr fetches its zstd as cppzarr_zstd and leaves those entries alone.)
 # ---------------------------------------------------------------------------
-set(CPP_TIFF_VERSION v1.8.1)
-set(CPP_TIFF_SHA256 97181eaeef6a998d031e8c3e3ed05a388d925667ef5a4544854891191f1b2999)
-set(CPP_ZARR_VERSION v1.8.4)
-set(CPP_ZARR_SHA256 25f8c9d0af62152e9b1b0de0f3704311074058f2eaabe364ecbc22bd392b2c32)
+set(CPP_TIFF_VERSION v1.9.0)
+set(CPP_TIFF_SHA256 afbc0a811ae62c644620076b0087607e498d3dac6c629432099226ec779b5e20)
+set(CPP_ZARR_VERSION v1.9.0)
+set(CPP_ZARR_SHA256 8b10cc9d9c270c6d79afd208fa265103a906d75b3ad7d2011cd82958c578d096)
 
 set(DEPS_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/deps")
 set(TIFF_PREFIX "${DEPS_PREFIX}/cpp-tiff")
