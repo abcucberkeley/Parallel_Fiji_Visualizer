@@ -213,6 +213,9 @@ public class ParallelFolderOpener implements PlugIn {
 		SeriesLayout layout = null;
 		int firstZ = -1;
 		boolean uniformZ = true;
+		// Matt: why the first TIFF the check below passed by could not be
+		// opened, thrown if no file tells the size
+		RuntimeException unopened = null;
 		try {
 			for (int i=0; i<list.length; i++) {
 				Opener opener = new Opener();
@@ -232,9 +235,11 @@ public class ParallelFolderOpener implements PlugIn {
 					}
 					catch(RuntimeException e) {
 						// Matt: the next file tells the size instead (this one may
-						// be filtered out; the loop below fails on it, or skips it
-						// in a virtual stack, if it is opened)
+						// be filtered out). If the loop below opens it, the folder
+						// fails on it, naming it; a virtual stack skips it, unless
+						// it is the first file the folder opens (PRT opens that one)
 						IJ.redirectErrorMessages(false);
+						if (unopened==null) unopened = e;
 						continue;
 					}
 					FileInfo[] tiffInfo = PRT.isBigTiff(cFile) ? null : Opener.getTiffFileInfo(cFile);
@@ -276,6 +281,8 @@ public class ParallelFolderOpener implements PlugIn {
 					break;
 				}
 			}
+			if (width==0 && unopened!=null)
+				throw unopened;
 			if (width==0) {
 				IJ.error("Sequence Reader", "This folder does not appear to contain\n"
 				+ "any TIFF, JPEG, BMP, DICOM, GIF, FITS or PGM files.\n \n"
@@ -433,18 +440,27 @@ public class ParallelFolderOpener implements PlugIn {
 					opened = true;
 					//imp = opener.openImage(directory, list[i]);
 					String cFile = directory+File.separator+files[i]; 
-					if(prefetch!=null && prefetch.handles(i)) {
-						imp = prefetch.take(i);
+					try {
+						if(prefetch!=null && prefetch.handles(i)) {
+							imp = prefetch.take(i);
+						}
+						else if(PRT.isTiff(cFile)) {
+							PRT prt = new PRT(cFile,false);
+							imp = prt.getImp();
+						}
+						else if(ZarrMetadata.isZarr(new File(cFile))) {
+							PRZ prz = new PRZ(cFile,false);
+							imp = prz.getImp();
+						}
+						else imp = opener.openImage(directory, files[i]);
 					}
-					else if(PRT.isTiff(cFile)) {
-						PRT prt = new PRT(cFile,false);
-						imp = prt.getImp();
+					catch(RuntimeException e) {
+						// Matt: a TIFF's failure names the file (a read that fails,
+						// such as of a last plane still being written, does not)
+						String m = e.getMessage();
+						if (!PRT.isTiff(cFile) || (m!=null && m.startsWith(files[i]))) throw e;
+						throw new RuntimeException(files[i]+": "+m, e);
 					}
-					else if(ZarrMetadata.isZarr(new File(cFile))) {
-						PRZ prz = new PRZ(cFile,false);
-						imp = prz.getImp();
-					}
-					else imp = opener.openImage(directory, files[i]);
 					stackSize = imp!=null?imp.getStackSize():1;
 					if (imp!=null) {
 						if (firstZ<0) firstZ = stackSize;

@@ -499,22 +499,90 @@ public class CraftedImageJTiffTest {
 	}
 
 	/**
-	 * The script API's read with no destination of a plane of 2^31 pixels (a
-	 * TIFF of a few KB that claims 65,536 x 32,768 8-bit pixels): it fails at
-	 * once, before anything is read or allocated. A Java array cannot hold the
-	 * plane, and its length cast to 32 bits would have made one the natives
-	 * wrote past.
+	 * The script API's read with no destination of a plane of 2^32 + 2^16
+	 * pixels (a TIFF of a few KB that claims 65,536 x 65,537 8-bit pixels): it
+	 * fails at once, before anything is read or allocated. A Java array cannot
+	 * hold the plane, and its length cast to 32 bits was 65,536, an array the
+	 * natives would have written past.
 	 */
 	@Test(timeout = 30_000)
 	public void planeTooLargeForAJavaArray() throws Exception {
-		Layout l = new Layout(8, 1, 1).size(65536, 32768, 1).oneBlock(false).strips(1024, 4);
+		Layout l = new Layout(8, 1, 1).size(65536, 65537, 1).oneBlock(false).strips(1024, 4);
 		File f = new File(tmp.getRoot(), "wide.tif");
 		java.nio.file.Files.write(f.toPath(), TiffFixture.directories(l));
 		long[] info = new ParallelReadNative().getTiffInfo(f.getPath());
 		assertEquals("width", 65536, info[ParallelReadNative.TIFF_WIDTH]);
-		assertEquals("height", 32768, info[ParallelReadNative.TIFF_HEIGHT]);
+		assertEquals("height", 65537, info[ParallelReadNative.TIFF_HEIGHT]);
 		String m = failure("the read", () -> new ParallelReadNative().parallelReadTiffUINT8(f.getPath(), info, 0, 1, null));
 		assertTrue(m, m.contains("more pixels in a plane, than a Java array can hold"));
+	}
+
+	/**
+	 * A folder whose every TIFF the opener cannot open fails with why the
+	 * first one cannot be opened, not with ImageJ's message that the folder
+	 * holds no images: one of files being written, of their headers alone, and
+	 * one of a file named .tif that is no TIFF.
+	 */
+	@Test
+	public void folderOfNoTiffThatOpens() throws Exception {
+		Layout l = new Layout(16, 1, 1).size(64, 64, 4);
+		File writing = tmp.newFolder("writing");
+		for (String name : new String[] { "a_writing.tif", "b_writing.tif" })
+			java.nio.file.Files.write(new File(writing, name).toPath(), TiffFixture.directories(l));
+		for (String options : new String[] { "", "virtual" }) {
+			String m = failure("a folder of files being written, " + options, () -> ParallelFolderOpener.open(writing.getPath(), options, null));
+			assertTrue(m, m.matches("[ab]_writing\\.tif holds no whole slice of its 4 .*"));
+		}
+		File notTiff = tmp.newFolder("notTiff");
+		java.nio.file.Files.write(new File(notTiff, "x.tif").toPath(), "not a TIFF".getBytes("US-ASCII"));
+		String m = failure("a folder of a file that is no TIFF", () -> ParallelFolderOpener.open(notTiff.getPath(), "", null));
+		assertTrue(m, m.contains("The file cannot be opened as a TIFF"));
+	}
+
+	/**
+	 * A folder opened as a virtual stack, a 64 x 64 stack of 4 slices first,
+	 * then a 32 x 32 one: each file's planes are counted from its own size, so
+	 * the second adds 4, and the Log has no line about a file that ends early
+	 * (counted with the first file's plane size, it held 1 of 4).
+	 */
+	@Test
+	public void virtualFolderOfTwoPlaneSizes() throws Exception {
+		File dir = tmp.newFolder("sizes");
+		TiffFixture.write(new File(dir, "a.tif"), new Layout(16, 1, 1).size(64, 64, 4));
+		TiffFixture.write(new File(dir, "b.tif"), new Layout(16, 1, 1).size(32, 32, 4));
+		final ImagePlus[] opened = new ImagePlus[1];
+		List<String> log = logged(() -> opened[0] = ParallelFolderOpener.open(dir.getPath(), "virtual", null));
+		assertNotNull("did not open", opened[0]);
+		assertEquals("planes", 8, opened[0].getStackSize());
+		assertTrue("the Log holds " + log, log.stream().noneMatch(s -> s.contains("ends early")));
+	}
+
+	/**
+	 * A folder of single planes, a 2D time series whose last plane is still
+	 * being written (cut short): opening it in memory fails naming that file,
+	 * whose read fails without naming it.
+	 */
+	@Test
+	public void folderFailureNamesTheFile() throws Exception {
+		File dir = tmp.newFolder("series");
+		Layout l = new Layout(16, 1, 1).size(64, 64, 1);
+		for (String name : new String[] { "t0.tif", "t1.tif", "t2.tif" }) TiffFixture.write(new File(dir, name), l);
+		File last = new File(dir, "t2.tif");
+		cut(last.getPath(), last.length() - 100);
+		for (String readers : new String[] { "1", "2" }) {
+			System.setProperty(FolderPrefetch.READERS_PROPERTY, readers);
+			try {
+				ParallelFolderOpener.open(dir.getPath(), "", null);
+				fail(readers + " reader(s): opened");
+			}
+			catch (RuntimeException e) {
+				assertEquals(readers + " reader(s)", "t2.tif: Parallel TIFF read failed (is the file damaged?)", e.getMessage());
+				assertNotNull(readers + " reader(s): the cause", e.getCause());
+			}
+			finally {
+				System.clearProperty(FolderPrefetch.READERS_PROPERTY);
+			}
+		}
 	}
 
 	/**
