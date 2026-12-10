@@ -1,9 +1,9 @@
 /*
- * To the extent possible under law, the ImageJ developers have waived
- * all copyright and related or neighboring rights to this tutorial code.
+ * Copyright (c) 2022, Advanced Bioimaging Center
+ * All rights reserved.
  *
- * See the CC0 1.0 Universal license for details:
- *     http://creativecommons.org/publicdomain/zero/1.0/
+ * Licensed under the BSD 3-Clause License: see the LICENSE file at the root
+ * of this repository.
  */
 
 package edu.abc.berkeley;

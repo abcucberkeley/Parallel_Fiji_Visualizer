@@ -14,7 +14,7 @@
 
 	<groupId>edu.abc.berkeley</groupId>
 	<artifactId>Parallel_Fiji_Visualizer</artifactId>
-	<version>1.6.3</version>
+	<version>1.6.4</version>
 
 	<name>Parallel Fiji Visualizer</name>
 	<description>A parallel TIFF/Zarr reader/writer for ImageJ/Fiji that can use all CPU cores.</description>
@@ -26,8 +26,8 @@
 	</organization>
 	<licenses>
 		<license>
-			<name>CC0 1.0 Universal License</name>
-			<url>https://creativecommons.org/publicdomain/zero/1.0/</url>
+			<name>BSD 3-Clause License</name>
+			<url>https://opensource.org/licenses/BSD-3-Clause</url>
 			<distribution>repo</distribution>
 		</license>
 	</licenses>
@@ -85,7 +85,7 @@
 		<maven.compiler.release>8</maven.compiler.release>
 		<package-name>edu.abc.berkeley</package-name>
 		<main-class>edu.abc.berkeley.ParallelFijiVisualizer</main-class>
-		<license.licenseName>cc0</license.licenseName>
+		<license.licenseName>bsd_3</license.licenseName>
 		<license.copyrightOwners>The Advanced Bioimaging Center</license.copyrightOwners>
 		<!-- Override (-Dnative.build.dir=/tmp/...) to put the CMake build tree on
 		     a local disk: CMake's built-in tar cannot restore timestamps on some
