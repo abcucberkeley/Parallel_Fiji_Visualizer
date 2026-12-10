@@ -63,9 +63,10 @@ public class ParallelReadNative {
 	// elements per slice, or for images with several samples per pixel one per
 	// sample, a slice's samples one after another (except RGB8, which packs
 	// 8-bit color into ImageJ RGB pixels). The overloads without info read the
-	// whole file. TIFF_DATA_OFFSET is where an ImageJ stack's slices start in
-	// the file (its first strip's offset; 2^63 - 1 for one of 2^63 or more),
-	// or -1 for other files and when the natives cannot tell.
+	// whole file. TIFF_DATA_OFFSET is where an ImageJ stack of several slices
+	// starts its slices in the file (its first strip's offset; 2^63 - 1 for one
+	// of 2^63 or more), or -1 for other files, single planes, and when the
+	// natives cannot tell.
 
 	public static final int TIFF_WIDTH = 0, TIFF_HEIGHT = 1, TIFF_SLICES = 2, TIFF_DIRECTORIES = 3,
 		TIFF_BITS = 4, TIFF_SAMPLES = 5, TIFF_SAMPLE_FORMAT = 6, TIFF_STRIP_SIZE = 7, TIFF_COMPRESSION = 8,

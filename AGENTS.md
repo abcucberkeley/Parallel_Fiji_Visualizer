@@ -160,7 +160,7 @@ mvn process-classes -Pnative     # natives only, for IDE runs (after mvn clean, 
 ```sh
 mvn -B -ntp test -Dtest=PackagingTest     # quick (seconds, no natives): Java 8 class files, the menu entry
 mvn -B -ntp package -Pnative              # the suite, as CI runs it (costs under "Build")
-python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.9 or newer, seconds
+python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or newer, seconds
 ```
 
 - A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the

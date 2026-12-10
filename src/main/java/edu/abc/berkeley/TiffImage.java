@@ -96,10 +96,10 @@ public final class TiffImage {
 	 * FileInfoVirtualStack counts the images the file holds); one that holds
 	 * none is refused. Other files' slices are their directories, which
 	 * cpp-tiff found; so are an ImageJ stack's when Java cannot tell the
-	 * file's length (the reads check where the slices are).
+	 * file's length, and a single plane's (the reads check where they are).
 	 */
 	private long heldSlices() {
-		if (info[TIFF_IMAGEJ] == 0) return claimedSlices;
+		if (info[TIFF_IMAGEJ] == 0 || claimedSlices <= 1) return claimedSlices;
 		long length = new File(path).length();
 		if (length <= 0) return claimedSlices;
 		// (-1 if the natives could not follow the first directory: then they

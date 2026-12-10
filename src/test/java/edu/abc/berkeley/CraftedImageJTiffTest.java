@@ -14,6 +14,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.io.RandomAccessFile;
+import java.lang.reflect.Method;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
@@ -25,6 +26,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import edu.abc.berkeley.TiffFixture.Layout;
+import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
 import ij.plugin.ParallelFolderOpener;
@@ -382,9 +384,11 @@ public class CraftedImageJTiffTest {
 	 * (2^31 - 1) is crafted: each adds the slices it holds, read ahead or not,
 	 * and as a virtual stack too (where ImageJ's own reading of the count made
 	 * an entry for each slice it claims). A file that holds no whole slice
-	 * stops the folder from opening, as any file that cannot be read does;
-	 * as a virtual stack only when it is the first file the opener looks at,
-	 * and otherwise it is skipped.
+	 * (one being written, of its header alone) stops the folder from opening
+	 * in memory, as any file that cannot be read does, naming the file; a
+	 * virtual stack skips it, with a line in the Log; and a filter that leaves
+	 * it out opens the rest. The opener's first look at the folder, for the
+	 * images' size, passes it by wherever the listing puts it: here first.
 	 */
 	@Test(timeout = 120_000)
 	public void folderOfStacksThatEndEarly() throws Exception {
@@ -422,17 +426,123 @@ public class CraftedImageJTiffTest {
 			}
 		}
 		// A file that holds no whole slice
-		cut(TiffFixture.write(new File(dir, "d.tif"), l).getPath(), start + slice - 1);
-		String m = failure("a folder with a file that holds no whole slice", () -> ParallelFolderOpener.open(dir.getPath(), "", null));
-		assertTrue(m, m.contains("d.tif holds no whole slice"));
-		// As a virtual stack it is skipped, unless it is the file the opener
-		// looks at first (the folder's listing, in the file system's order)
+		java.nio.file.Files.write(new File(dir, "z_writing.tif").toPath(), TiffFixture.directories(l));
+		String m = failure("a folder with a file that holds no whole slice", () -> openWritingFirst(dir, ""));
+		assertTrue(m, m.contains("z_writing.tif holds no whole slice of its 4"));
+		final ImagePlus[] opened = new ImagePlus[1];
+		List<String> log = logged(() -> opened[0] = openWritingFirst(dir, "virtual"));
+		assertEquals("as a virtual stack: planes", 8, opened[0].getStackSize());
+		assertTrue("as a virtual stack: the Log holds " + log,
+			log.contains("z_writing.tif: opened 0 of 4 slices; the file ends early (is it damaged or still being written?)"));
+		for (String options : new String[] { "filter=a", "virtual filter=a" }) {
+			ImagePlus imp = openWritingFirst(dir, options);
+			assertNotNull(options + ": did not open", imp);
+			assertEquals(options + ": planes", 4, imp.getStackSize());
+			for (int z = 0; z < 4; z++)
+				assertArrayEquals(options + ": plane " + z, (short[]) TiffFixture.plane(l, z), (short[]) imp.getStack().getPixels(z + 1));
+		}
+	}
+
+	/**
+	 * A single plane saved by ImageJ, as IJ.saveAsTiff saves a 2D image (one
+	 * directory and an ImageJ description without images=), and one whose
+	 * description says images=1: one slice, no data offset asked for (-1, so
+	 * no further open of the file), and it opens. Cut short, it fails as its
+	 * plane is read, as in 1.6.3.
+	 */
+	@Test
+	public void singlePlane() throws Exception {
+		File saved = new File(tmp.getRoot(), "saved.tif");
+		ImagePlus ramp = IJ.createImage("plane", "16-bit ramp", 64, 48, 1);
+		assertTrue("ImageJ saved it", IJ.saveAsTiff(ramp, saved.getPath()));
+		Layout one = new Layout(16, 1, 1).size(64, 64, 1);
+		String fixture = write(one);
+		Object[][] planes = { { saved.getPath(), ramp.getProcessor().getPixels() }, { fixture, TiffFixture.plane(one, 0) } };
+		for (Object[] p : planes) {
+			String path = (String) p[0];
+			long[] info = new ParallelReadNative().getTiffInfo(path);
+			assertEquals(path + ": an ImageJ file", 1, info[TIFF_IMAGEJ]);
+			assertEquals(path + ": slices", 1, info[TIFF_SLICES]);
+			assertEquals(path + ": the data offset", -1, info[TIFF_DATA_OFFSET]);
+			ImagePlus imp = new PRT(path, false).getImp();
+			assertEquals(path + ": planes", 1, imp.getStackSize());
+			assertArrayEquals(path + ": pixels", (short[]) p[1], (short[]) imp.getProcessor().getPixels());
+		}
+		cut(fixture, new File(fixture).length() - 100);
+		assertEquals("cut short: slices", 1, TiffImage.open(fixture).slices);
+		String m = failure("cut short: PRT", () -> new PRT(fixture, false));
+		assertTrue(m, m.contains("damaged"));
+	}
+
+	/**
+	 * Strip offsets of the other integer types libtiff takes, BYTE, SSHORT and
+	 * SLONG8 (which cpp-tiff's reader reads): the data offset is found, so a
+	 * stack of 20 slices cut to 12 whole ones and a part opens 12, as with
+	 * SHORT, LONG and SLONG, not 13 counted from the start of the file.
+	 */
+	@Test
+	public void otherOffsetTypes() throws Exception {
+		Layout[] layouts = {
+			new Layout(16, 1, 1).size(64, 64, 20).strips(0, 1),
+			new Layout(16, 1, 1).size(64, 64, 20).strips(0, 8),
+			new Layout(16, 1, 1).size(64, 64, 20).bigTiff(true, 17),
+		};
+		for (Layout l : layouts) {
+			final long start = TiffFixture.directories(l).length, slice = l.sliceBytes();
+			String path = write(l);
+			cut(path, start + 12 * slice + 100);
+			assertEquals(l + ": the data offset", start, new ParallelReadNative().getTiffInfo(path)[TIFF_DATA_OFFSET]);
+			assertEquals(l + ": slices held", 12, TiffImage.open(path).slices);
+			opensHeld(l.toString(), path, l, 12, 20);
+		}
+		goodStackReads();
+	}
+
+	/**
+	 * The script API's read with no destination of a plane of 2^31 pixels (a
+	 * TIFF of a few KB that claims 65,536 x 32,768 8-bit pixels): it fails at
+	 * once, before anything is read or allocated. A Java array cannot hold the
+	 * plane, and its length cast to 32 bits would have made one the natives
+	 * wrote past.
+	 */
+	@Test(timeout = 30_000)
+	public void planeTooLargeForAJavaArray() throws Exception {
+		Layout l = new Layout(8, 1, 1).size(65536, 32768, 1).oneBlock(false).strips(1024, 4);
+		File f = new File(tmp.getRoot(), "wide.tif");
+		java.nio.file.Files.write(f.toPath(), TiffFixture.directories(l));
+		long[] info = new ParallelReadNative().getTiffInfo(f.getPath());
+		assertEquals("width", 65536, info[ParallelReadNative.TIFF_WIDTH]);
+		assertEquals("height", 32768, info[ParallelReadNative.TIFF_HEIGHT]);
+		String m = failure("the read", () -> new ParallelReadNative().parallelReadTiffUINT8(f.getPath(), info, 0, 1, null));
+		assertTrue(m, m.contains("more pixels in a plane, than a Java array can hold"));
+	}
+
+	/**
+	 * The folder opened with options as ParallelFolderOpener.open opens it,
+	 * but with the file being written (z_writing.tif) first in the folder's
+	 * listing, which the opener looks at in the file system's order.
+	 */
+	private static ImagePlus openWritingFirst(File dir, String options) {
+		ParallelFolderOpener opener = new ParallelFolderOpener() {
+			@Override
+			public String[] trimFileList(String[] raw) {
+				String[] list = super.trimFileList(raw);
+				for (int i = 0; i < list.length; i++)
+					if (list[i].equals("z_writing.tif")) {
+						list[i] = list[0];
+						list[0] = "z_writing.tif";
+					}
+				return list;
+			}
+		};
 		try {
-			ImagePlus imp = ParallelFolderOpener.open(dir.getPath(), "virtual", null);
-			assertEquals("as a virtual stack: planes", 8, imp.getStackSize());
+			Method setOptions = ParallelFolderOpener.class.getDeclaredMethod("setOptions", String.class);
+			setOptions.setAccessible(true);
+			setOptions.invoke(opener, options);
 		}
-		catch (IllegalArgumentException e) {
-			assertTrue(e.getMessage(), e.getMessage().contains("d.tif holds no whole slice"));
+		catch (ReflectiveOperationException e) {
+			throw new AssertionError(e);
 		}
+		return opener.openFolder(dir.getPath());
 	}
 }

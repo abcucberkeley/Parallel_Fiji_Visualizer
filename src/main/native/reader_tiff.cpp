@@ -202,10 +202,11 @@ bool hostBigEndian() {
 
 // The first strip's offset and the byte order, from the first directory of a
 // classic TIFF or a BigTIFF (StripOffsets as SHORT, LONG or LONG8, inline or
-// at an offset; also SLONG with slong, which libtiff takes: such files are
-// read by cpp-tiff, from the same offset). False if the directory is not as
-// expected.
-bool readFirstDirectory(pfv::RawFile& f, ImageJStack& s, bool slong = false) {
+// at an offset; with anyType also as the other integer types libtiff takes,
+// BYTE, SBYTE, SSHORT, SLONG and SLONG8, a signed one when not negative: such
+// files are read by cpp-tiff, from the same offset). False if the directory
+// is not as expected.
+bool readFirstDirectory(pfv::RawFile& f, ImageJStack& s, bool anyType = false) {
 	uint8_t h[16];
 	if (!f.readAt(h, 8, 0) || h[0] != h[1] || (h[0] != 'I' && h[0] != 'M')) return false;
 	const bool be = h[0] == 'M';
@@ -228,7 +229,9 @@ bool readFirstDirectory(pfv::RawFile& f, ImageJStack& s, bool slong = false) {
 		const uint8_t* q = e.data() + i * entryBytes;
 		if (fromBytes(q, 2, be) != 273) continue; // StripOffsets
 		const uint64_t type = fromBytes(q + 2, 2, be), count = fromBytes(q + 4, valueBytes, be);
-		const unsigned size = type == 3 ? 2 : type == 4 || (type == 9 && slong) ? 4 : type == 16 ? 8 : 0;
+		unsigned size = type == 3 ? 2 : type == 4 ? 4 : type == 16 ? 8 : 0;
+		const bool isSigned = type == 6 || type == 8 || type == 9 || type == 17;
+		if (anyType && size == 0) size = type == 1 || type == 6 ? 1 : type == 8 ? 2 : type == 9 ? 4 : type == 17 ? 8 : 0;
 		if (size == 0 || count == 0) return false;
 		const uint8_t* value = q + 4 + valueBytes;
 		uint8_t first[8];
@@ -237,6 +240,7 @@ bool readFirstDirectory(pfv::RawFile& f, ImageJStack& s, bool slong = false) {
 			value = first;
 		}
 		s.offset = fromBytes(value, size, be);
+		if (isSigned && (s.offset >> (8 * size - 1)) != 0) return false; // negative
 		s.swap = be != hostBigEndian();
 		return true;
 	}
@@ -259,7 +263,9 @@ ImageJStack imageJStack(const Request& r) {
 // Where an ImageJ stack's slices start (its first strip's offset, from which
 // the reads take them), for Java to count the slices the file holds whole;
 // -1 when its first directory cannot be followed. An offset of 2^63 or more,
-// past the end of any file, arrives as 2^63 - 1.
+// past the end of any file, arrives as 2^63 - 1. Asked only of stacks of
+// several slices (images=): a single plane has no slices to drop, and every
+// ImageJ-saved 2D TIFF would cost another open of its file.
 jlong imageJDataOffset(const std::string& path) {
 	pfv::RawFile f(path.c_str());
 	ImageJStack s;
@@ -782,7 +788,7 @@ JNIEXPORT jlongArray JNICALL Java_edu_abc_berkeley_ParallelReadNative_getTiffInf
 	v[I_TILED] = info.tiled ? 1 : 0;
 	v[I_IMAGEJ] = info.imageJ ? 1 : 0;
 	v[I_IMAGEJ_IMAGES] = (jlong)info.imageJImages;
-	v[I_DATA_OFFSET] = info.imageJ ? imageJDataOffset(path.native) : -1;
+	v[I_DATA_OFFSET] = info.imageJ && info.z > 1 ? imageJDataOffset(path.native) : -1;
 	jlongArray out = env->NewLongArray(I_COUNT);
 	if (out != nullptr) env->SetLongArrayRegion(out, 0, I_COUNT, v);
 	return out;

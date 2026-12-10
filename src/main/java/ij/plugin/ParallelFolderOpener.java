@@ -226,7 +226,17 @@ public class ParallelFolderOpener implements PlugIn {
 				// the size, the bit depth PRT/PRZ would open them with, and for
 				// TIFFs ImageJ's Info (a DICOM series saved as TIFF keeps its tags)
 				if(PRT.isTiff(cFile)) {
-					TiffImage tiff = TiffImage.open(cFile);
+					TiffImage tiff;
+					try {
+						tiff = TiffImage.open(cFile);
+					}
+					catch(RuntimeException e) {
+						// Matt: the next file tells the size instead (this one may
+						// be filtered out; the loop below fails on it, or skips it
+						// in a virtual stack, if it is opened)
+						IJ.redirectErrorMessages(false);
+						continue;
+					}
 					FileInfo[] tiffInfo = PRT.isBigTiff(cFile) ? null : Opener.getTiffFileInfo(cFile);
 					IJ.redirectErrorMessages(false);
 					width = tiff.width;
@@ -722,7 +732,9 @@ public class ParallelFolderOpener implements PlugIn {
 			return;
 		int n =info[0].nImages;
 		if (info.length==1 && n>1) {
-			long size = (long)fi.width*fi.height*fi.getBytesPerPixel();
+			// Matt: this file's own image size (the first file's FileInfo is
+			// empty when it is a BigTIFF, which ImageJ cannot read)
+			long size = (long)info[0].width*info[0].height*info[0].getBytesPerPixel();
 			// Matt: only the images the file holds whole, as ImageJ's own
 			// FileInfoVirtualStack counts them (validateNImages): a stack whose
 			// file ends early, or whose images= count is crafted (up to 2^31 - 1

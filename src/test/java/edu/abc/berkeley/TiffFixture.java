@@ -172,7 +172,10 @@ final class TiffFixture {
 		boolean oneBlock = true;
 		/** Rows per strip (0: the whole slice in one strip). */
 		int rowsPerStrip;
-		/** The strip offsets' type: 3 (SHORT), 4 (LONG), 9 (SLONG) or 16 (LONG8, BigTIFF only). */
+		/**
+		 * The strip offsets' type: 1 (BYTE), 3 (SHORT), 4 (LONG), 6 (SBYTE), 8
+		 * (SSHORT), 9 (SLONG), 16 (LONG8) or 17 (SLONG8; the last two BigTIFF only).
+		 */
 		int offsetType = 4;
 		/** The description's images= text (null: slices), for crafted counts; only with oneBlock (the only layout with a description). */
 		String images;
@@ -371,7 +374,8 @@ final class TiffFixture {
 			final long ifd = header + i * ifdBytes;
 			final long first = l.firstOffset != null ? l.firstOffset : dataStart;
 			for (int s = 0; s < strips; s++) offsets.values[s] = first + i * l.sliceBytes() + s * rows * rowBytes;
-			if (l.offsetType == 3 && offsets.values[strips - 1] > 0xFFFF) throw new IllegalArgumentException("offsets too large for SHORT: " + l);
+			final long most = l.offsetType == 1 ? 0xFF : l.offsetType == 6 ? 0x7F : l.offsetType == 3 ? 0xFFFF : l.offsetType == 8 ? 0x7FFF : -1;
+			if (most >= 0 && offsets.values[strips - 1] > most) throw new IllegalArgumentException("offsets too large for type " + l.offsetType + ": " + l);
 			b.position((int) ifd);
 			if (big) b.putLong(entries.size());
 			else b.putShort((short) entries.size());
@@ -398,7 +402,7 @@ final class TiffFixture {
 		return b.array();
 	}
 
-	/** A directory entry: its tag, type (2 ASCII, 3 SHORT, 4 LONG, 9 SLONG, 16 LONG8) and values. */
+	/** A directory entry: its tag, type (1 BYTE, 2 ASCII, 3 SHORT, 4 LONG, 6 SBYTE, 8 SSHORT, 9 SLONG, 16 LONG8, 17 SLONG8) and values. */
 	private static final class Entry {
 		final int tag, type;
 		final long[] values;
@@ -423,13 +427,14 @@ final class TiffFixture {
 		}
 
 		long bytes() {
-			return (long) count() * (type == 2 ? 1 : type == 3 ? 2 : type == 4 || type == 9 ? 4 : 8);
+			return (long) count() * (type == 1 || type == 2 || type == 6 ? 1 : type == 3 || type == 8 ? 2 : type == 4 || type == 9 ? 4 : 8);
 		}
 
 		void put(ByteBuffer b) {
 			if (text != null) b.put(text);
 			else for (long v : values) {
-				if (type == 3) b.putShort((short) v);
+				if (type == 1 || type == 6) b.put((byte) v);
+				else if (type == 3 || type == 8) b.putShort((short) v);
 				else if (type == 4 || type == 9) b.putInt((int) v);
 				else b.putLong(v);
 			}
