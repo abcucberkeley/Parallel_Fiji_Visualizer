@@ -47,13 +47,13 @@ public class ParallelFijiVisualizer implements PlugIn {
      */
 
 	public static void main(final String... args) throws Exception {
-		//ImagePlus imp = (new Opener()).openImage("/clusterfs/nvme/sayan/latticeSIM/DS/GPUsirecon/RAW_exp01_CamA_ch0_CAM1_stack0000_488nm_0000000msec_0019444262msecAbs_000x_000y_000z_0000t_recon.tif");
+		//ImagePlus imp = (new Opener()).openImage("/data/primary/image.tif");
     	new ImageJ();
     	new ParallelFijiVisualizer().run("");
         //ij.ui().showUI();
-        //PRZ test = new PRZ("/home/matt/Desktop/testImages/xrTest.zarr", 0, 0, 0, 1800, 512, 1, true);
+        //PRZ test = new PRZ("/data/primary/test.zarr", 0, 0, 0, 1800, 512, 1, true);
         //if(true) return;
-        //ImagePlus imp = (new Opener()).openImage("/home/matt/Desktop/testImages/xrBad2DTest/Scan_Iter_0000_CamA_ch0_CAM1_stack0000_514nm_0000000msec_0018669589msecAbs_MIP_z.tif");
+        //ImagePlus imp = (new Opener()).openImage("/data/primary/image_MIP_z.tif");
         //imp.show();
         //imp.
         //FileSaver fs = new FileSaver(imp);
@@ -64,7 +64,7 @@ public class ParallelFijiVisualizer implements PlugIn {
         /*
         ImagePlus imp = new ImagePlus();
         new Opener();
-		FileInfo[] info = Opener.getTiffFileInfo("/clusterfs/nvme/Data/GaoGroupData/20220818_tpe_mouse_brain_tissue/Image 1_Merged-Top of the gel.tif");
+		FileInfo[] info = Opener.getTiffFileInfo("/data/primary/image_merged.tif");
         FileOpener fo = new FileOpener(info[0]);
         
         ImagePlus test = fo.open(false);
