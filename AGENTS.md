@@ -59,7 +59,8 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 
 - Close the window, or quit Fiji, to stop it. Only the window needs a display: under `--headless`, the
   `run(...)` above fails with a `HeadlessException`; scripts that call the readers work.
-- Messages (an image opened as a virtual stack and why, files skipped, errors) go to ImageJ's Log window.
+- Messages (an image opened as a virtual stack and why, files skipped or ending early) go to ImageJ's Log
+  window; errors of the window's opens and saves show in a dialog.
   Settings, and learned read and write speeds (`pfv.rate2.*`), are kept in ImageJ's preferences.
 - From a clone, `ParallelFijiVisualizer`'s `main()` starts ImageJ with the plugin (from an IDE: `README.md`).
 

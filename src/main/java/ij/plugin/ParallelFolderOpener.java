@@ -236,8 +236,10 @@ public class ParallelFolderOpener implements PlugIn {
 					catch(RuntimeException e) {
 						// Matt: the next file tells the size instead (this one may
 						// be filtered out). If the loop below opens it, the folder
-						// fails on it, naming it; a virtual stack skips it, unless
-						// it is the first file the folder opens (PRT opens that one)
+						// fails on it, naming it. A virtual stack whose first file
+						// is a stack of several slices skips it, unless it is that
+						// first file (PRT opens it); one of single planes adds it
+						// as a slice, which fails when shown
 						IJ.redirectErrorMessages(false);
 						if (unopened==null) unopened = e;
 						continue;
@@ -457,8 +459,10 @@ public class ParallelFolderOpener implements PlugIn {
 					catch(RuntimeException e) {
 						// Matt: a TIFF's failure names the file (a read that fails,
 						// such as of a last plane still being written, does not)
-						String m = e.getMessage();
-						if (!PRT.isTiff(cFile) || (m!=null && m.startsWith(files[i]))) throw e;
+						// (and errors go to dialogs again, as after an open)
+						IJ.redirectErrorMessages(false);
+						String m = e.getMessage()!=null ? e.getMessage() : e.toString();
+						if (!PRT.isTiff(cFile) || m.contains(files[i])) throw e;
 						throw new RuntimeException(files[i]+": "+m, e);
 					}
 					stackSize = imp!=null?imp.getStackSize():1;

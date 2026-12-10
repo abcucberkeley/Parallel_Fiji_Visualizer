@@ -5,6 +5,7 @@ import static edu.abc.berkeley.ParallelReadNative.TIFF_IMAGEJ;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_SLICES;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -429,6 +430,7 @@ public class CraftedImageJTiffTest {
 		java.nio.file.Files.write(new File(dir, "z_writing.tif").toPath(), TiffFixture.directories(l));
 		String m = failure("a folder with a file that holds no whole slice", () -> openWritingFirst(dir, ""));
 		assertTrue(m, m.contains("z_writing.tif holds no whole slice of its 4"));
+		assertFalse("ImageJ's errors still go to the Log", IJ.redirectingErrorMessages());
 		final ImagePlus[] opened = new ImagePlus[1];
 		List<String> log = logged(() -> opened[0] = openWritingFirst(dir, "virtual"));
 		assertEquals("as a virtual stack: planes", 8, opened[0].getStackSize());
@@ -472,6 +474,38 @@ public class CraftedImageJTiffTest {
 		assertEquals("cut short: slices", 1, TiffImage.open(fixture).slices);
 		String m = failure("cut short: PRT", () -> new PRT(fixture, false));
 		assertTrue(m, m.contains("damaged"));
+		goodStackReads();
+	}
+
+	/**
+	 * An ImageJ hyperstack of 2 channels and 5 slices cut to 7 of its 10
+	 * planes: the 7 open as a plain stack (1 channel, 7 slices, 1 frame), as
+	 * ImageJ opens it; whole, it opens as 2 channels of 5 slices.
+	 */
+	@Test
+	public void hyperstackCutShort() throws Exception {
+		Layout l = new Layout(16, 1, 1).size(64, 64, 10).hyperstack(2);
+		String path = write(l);
+		ImagePlus whole = new PRT(path, false).getImp();
+		assertEquals("whole: channels", 2, whole.getNChannels());
+		assertEquals("whole: slices", 5, whole.getNSlices());
+		cut(path, TiffFixture.directories(l).length + 7 * l.sliceBytes() + 100);
+		opensHeld(l.toString(), path, l, 7, 10);
+		for (boolean virtual : new boolean[] { false, true }) {
+			if (virtual) System.setProperty(FORCE_VIRTUAL, "true");
+			ImagePlus imp;
+			try {
+				imp = new PRT(path, false).getImp();
+			}
+			finally {
+				System.clearProperty(FORCE_VIRTUAL);
+			}
+			String what = virtual ? "virtual: " : "in memory: ";
+			assertEquals(what + "channels", 1, imp.getNChannels());
+			assertEquals(what + "slices", 7, imp.getNSlices());
+			assertEquals(what + "frames", 1, imp.getNFrames());
+		}
+		goodStackReads();
 	}
 
 	/**
@@ -515,6 +549,7 @@ public class CraftedImageJTiffTest {
 		assertEquals("height", 65537, info[ParallelReadNative.TIFF_HEIGHT]);
 		String m = failure("the read", () -> new ParallelReadNative().parallelReadTiffUINT8(f.getPath(), info, 0, 1, null));
 		assertTrue(m, m.contains("more pixels in a plane, than a Java array can hold"));
+		goodStackReads();
 	}
 
 	/**
@@ -532,11 +567,13 @@ public class CraftedImageJTiffTest {
 		for (String options : new String[] { "", "virtual" }) {
 			String m = failure("a folder of files being written, " + options, () -> ParallelFolderOpener.open(writing.getPath(), options, null));
 			assertTrue(m, m.matches("[ab]_writing\\.tif holds no whole slice of its 4 .*"));
+			assertFalse(options + ": ImageJ's errors still go to the Log", IJ.redirectingErrorMessages());
 		}
 		File notTiff = tmp.newFolder("notTiff");
 		java.nio.file.Files.write(new File(notTiff, "x.tif").toPath(), "not a TIFF".getBytes("US-ASCII"));
 		String m = failure("a folder of a file that is no TIFF", () -> ParallelFolderOpener.open(notTiff.getPath(), "", null));
 		assertTrue(m, m.contains("The file cannot be opened as a TIFF"));
+		assertFalse("ImageJ's errors still go to the Log", IJ.redirectingErrorMessages());
 	}
 
 	/**
@@ -578,6 +615,7 @@ public class CraftedImageJTiffTest {
 			catch (RuntimeException e) {
 				assertEquals(readers + " reader(s)", "t2.tif: Parallel TIFF read failed (is the file damaged?)", e.getMessage());
 				assertNotNull(readers + " reader(s): the cause", e.getCause());
+				assertFalse(readers + " reader(s): ImageJ's errors still go to the Log", IJ.redirectingErrorMessages());
 			}
 			finally {
 				System.clearProperty(FolderPrefetch.READERS_PROPERTY);

@@ -179,6 +179,8 @@ final class TiffFixture {
 		int offsetType = 4;
 		/** The description's images= text (null: slices), for crafted counts; only with oneBlock (the only layout with a description). */
 		String images;
+		/** With oneBlock, an ImageJ hyperstack's channels (0: a plain stack); its slices are the images over them. */
+		int channels;
 		/** The first strip's offset, unsigned (null: right after the directories, where the slices are written), for crafted offsets. */
 		Long firstOffset;
 
@@ -219,6 +221,11 @@ final class TiffFixture {
 
 		Layout images(String images) {
 			this.images = images;
+			return this;
+		}
+
+		Layout hyperstack(int channels) {
+			this.channels = channels;
 			return this;
 		}
 
@@ -339,7 +346,8 @@ final class TiffFixture {
 		final int ifds = l.oneBlock ? 1 : l.slices;
 		if (l.images != null && !l.oneBlock) throw new IllegalArgumentException("images= is only written with oneBlock: " + l);
 		final String images = l.images != null ? l.images : String.valueOf(l.slices);
-		final String description = l.oneBlock ? "ImageJ=1.54f\nimages=" + images + "\nslices=" + images + "\nloop=false\n\0" : null;
+		final String dims = l.channels > 0 ? "channels=" + l.channels + "\nslices=" + l.slices / l.channels + "\nhyperstack=true" : "slices=" + images;
+		final String description = l.oneBlock ? "ImageJ=1.54f\nimages=" + images + "\n" + dims + "\nloop=false\n\0" : null;
 		// A directory: its entries, then the values that do not fit in an entry
 		final List<Entry> entries = new ArrayList<Entry>();
 		entries.add(new Entry(256, 4, l.width));
