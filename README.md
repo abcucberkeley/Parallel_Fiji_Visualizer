@@ -128,6 +128,8 @@ systems than one folder of them all.
 
 ## Building from Source
 
+Coding agents (and people new to the code): [AGENTS.md](AGENTS.md) has the build, test and release commands and rules in one place.
+
 Requirements:
 - JDK 16+ and Maven
 - CMake ≥ 3.18 and a C++ toolchain with OpenMP (g++ on Linux/Windows-MinGW,

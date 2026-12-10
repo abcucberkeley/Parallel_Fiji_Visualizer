@@ -1,0 +1,26 @@
+# Checks AGENTS.md against the repository (check_agents_md.py). Unlike
+# tests.yml it runs on every push, Markdown-only ones included, so a change to
+# AGENTS.md alone is checked too.
+name: AGENTS.md
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check AGENTS.md
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Check AGENTS.md
+        run: python3 .github/scripts/check_agents_md.py
