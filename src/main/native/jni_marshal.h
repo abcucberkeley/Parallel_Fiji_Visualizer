@@ -413,6 +413,12 @@ jobjectArray slicesToJavaWith(JNIEnv* env, uint64_t sliceElems, uint64_t nSlices
 	using Traits = JniArrayTraits<T>;
 	jobjectArray outer = dest;
 	if (dest == nullptr) {
+		// (a Java array holds at most 2^31 - 1 elements: a cast count wrapped,
+		// and 2^32 + 1 planes of a crafted images= count made an array of 1)
+		if (nSlices > (uint64_t)INT32_MAX || sliceElems > (uint64_t)INT32_MAX) {
+			throwRuntime(env, "The image has more planes, or more pixels in a plane, than a Java array can hold");
+			return nullptr;
+		}
 		jclass sliceCls = env->FindClass(Traits::sliceClass);
 		if (sliceCls == nullptr) return nullptr;
 		outer = env->NewObjectArray((jsize)nSlices, sliceCls, nullptr);
@@ -440,6 +446,11 @@ jobjectArray slicesToJavaWith(JNIEnv* env, uint64_t sliceElems, uint64_t nSlices
 					return nullptr;
 				}
 				env->SetObjectArrayElement(outer, (jsize)i, slice);
+				if (env->ExceptionCheck()) { // stops at the exception, which stays pending
+					env->DeleteLocalRef(slice);
+					for (auto a : arrays) env->DeleteLocalRef(a);
+					return nullptr;
+				}
 			}
 			else {
 				slice = (typename Traits::ArrayType)env->GetObjectArrayElement(dest, (jsize)i);

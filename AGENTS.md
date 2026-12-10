@@ -117,8 +117,8 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 - Saves write under a temporary name next to the chosen one and rename it when complete. Save as Zarr into
   a folder that already holds an array writes in place: a failed save leaves it partly overwritten.
 - A missing or unloadable native library raises `UnsatisfiedLinkError` with what was looked for and where.
-- An ImageJ stack whose file is shorter than its slices (`images=` in its description) does not open, in memory
-  or as a virtual stack: "ends before its image data does".
+- An ImageJ stack whose file is shorter than its slices (`images=` in its description) opens the slices the file
+  holds whole, as ImageJ does, with a line in the Log; one that holds no whole slice does not open.
 
 ## Work on it
 

@@ -174,7 +174,7 @@ final class TiffFixture {
 		int rowsPerStrip;
 		/** The strip offsets' type: 3 (SHORT), 4 (LONG), 9 (SLONG) or 16 (LONG8, BigTIFF only). */
 		int offsetType = 4;
-		/** With oneBlock, the description's images= text (null: slices), for crafted counts. */
+		/** The description's images= text (null: slices), for crafted counts; only with oneBlock (the only layout with a description). */
 		String images;
 		/** The first strip's offset, unsigned (null: right after the directories, where the slices are written), for crafted offsets. */
 		Long firstOffset;
@@ -334,6 +334,7 @@ final class TiffFixture {
 		final int strips = (l.height + rows - 1) / rows;
 		final long rowBytes = (long) l.width * l.samples * l.bits / 8;
 		final int ifds = l.oneBlock ? 1 : l.slices;
+		if (l.images != null && !l.oneBlock) throw new IllegalArgumentException("images= is only written with oneBlock: " + l);
 		final String images = l.images != null ? l.images : String.valueOf(l.slices);
 		final String description = l.oneBlock ? "ImageJ=1.54f\nimages=" + images + "\nslices=" + images + "\nloop=false\n\0" : null;
 		// A directory: its entries, then the values that do not fit in an entry

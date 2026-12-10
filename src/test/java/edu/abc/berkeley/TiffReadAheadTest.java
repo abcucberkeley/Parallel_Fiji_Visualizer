@@ -213,7 +213,10 @@ public class TiffReadAheadTest {
 		assertNoThreads("after a failed read");
 	}
 
-	/** An ImageJ stack whose block of planes is cut short: the read fails, and the threads end. */
+	/**
+	 * An ImageJ stack whose block of planes is cut short, read to the slices
+	 * it claims (it opens those it holds): the read fails, and the threads end.
+	 */
 	@Test
 	public void noThreadOutlivesAFailedRead() throws Exception {
 		String path = imageJStack("short.tif", 10, 1);
@@ -224,8 +227,9 @@ public class TiffReadAheadTest {
 		int before = TiffReadAhead.begun.get();
 		TiffImage tiff = TiffImage.open(path);
 		awaitBegun(before);
+		assertEquals("slices held", 9, tiff.slices);
 		try {
-			readWhole(tiff);
+			tiff.read(0, tiff.claimedSlices);
 			fail("read a file cut short");
 		}
 		catch (RuntimeException e) {

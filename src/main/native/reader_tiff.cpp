@@ -51,7 +51,7 @@ namespace {
 
 // TiffInfo's fields in the order of Java's long[] (ParallelReadNative.TIFF_*)
 enum { I_WIDTH, I_HEIGHT, I_SLICES, I_DIRECTORIES, I_BITS, I_SAMPLES, I_SAMPLE_FORMAT, I_STRIP_SIZE,
-	I_COMPRESSION, I_PLANAR, I_TILED, I_IMAGEJ, I_IMAGEJ_IMAGES, I_COUNT };
+	I_COMPRESSION, I_PLANAR, I_TILED, I_IMAGEJ, I_IMAGEJ_IMAGES, I_DATA_OFFSET, I_COUNT };
 
 const char* const readFailed = "Parallel TIFF read failed (is the file damaged?)";
 
@@ -178,7 +178,8 @@ jobjectArray planesFor(JNIEnv* env, const Request& r, uint64_t planes, jobjectAr
 // ---- ImageJ stacks ----
 
 // Where an ImageJ stack's slices lie: one after another from the first
-// strip's offset, in the file's byte order
+// strip's offset, in the file's byte order. Not found, the offset is 0, the
+// earliest the slices of a stack cpp-tiff reads can start (see holdsRead).
 struct ImageJStack {
 	bool found = false;
 	uint64_t offset = 0;
@@ -201,8 +202,10 @@ bool hostBigEndian() {
 
 // The first strip's offset and the byte order, from the first directory of a
 // classic TIFF or a BigTIFF (StripOffsets as SHORT, LONG or LONG8, inline or
-// at an offset). False if the directory is not as expected.
-bool readFirstDirectory(pfv::RawFile& f, ImageJStack& s) {
+// at an offset; also SLONG with slong, which libtiff takes: such files are
+// read by cpp-tiff, from the same offset). False if the directory is not as
+// expected.
+bool readFirstDirectory(pfv::RawFile& f, ImageJStack& s, bool slong = false) {
 	uint8_t h[16];
 	if (!f.readAt(h, 8, 0) || h[0] != h[1] || (h[0] != 'I' && h[0] != 'M')) return false;
 	const bool be = h[0] == 'M';
@@ -225,7 +228,7 @@ bool readFirstDirectory(pfv::RawFile& f, ImageJStack& s) {
 		const uint8_t* q = e.data() + i * entryBytes;
 		if (fromBytes(q, 2, be) != 273) continue; // StripOffsets
 		const uint64_t type = fromBytes(q + 2, 2, be), count = fromBytes(q + 4, valueBytes, be);
-		const unsigned size = type == 3 ? 2 : type == 4 ? 4 : type == 16 ? 8 : 0;
+		const unsigned size = type == 3 ? 2 : type == 4 || (type == 9 && slong) ? 4 : type == 16 ? 8 : 0;
 		if (size == 0 || count == 0) return false;
 		const uint8_t* value = q + 4 + valueBytes;
 		uint8_t first[8];
@@ -241,16 +244,27 @@ bool readFirstDirectory(pfv::RawFile& f, ImageJStack& s) {
 }
 
 // The layout of r's file if it is an ImageJ stack this code can read; found
-// is false for every other file, which cpp-tiff reads.
+// is false for every other file, which cpp-tiff reads. The size of an ImageJ
+// stack's file is found either way.
 ImageJStack imageJStack(const Request& r) {
 	ImageJStack s;
 	if (!r.info.imageJ) return s;
 	pfv::RawFile f(r.path.c_str());
-	if (f.isOpen() && readFirstDirectory(f, s)) {
-		s.found = true;
-		s.fileBytes = f.size();
-	}
+	if (!f.isOpen()) return s;
+	s.fileBytes = f.size();
+	s.found = readFirstDirectory(f, s);
 	return s;
+}
+
+// Where an ImageJ stack's slices start (its first strip's offset, from which
+// the reads take them), for Java to count the slices the file holds whole;
+// -1 when its first directory cannot be followed. An offset of 2^63 or more,
+// past the end of any file, arrives as 2^63 - 1.
+jlong imageJDataOffset(const std::string& path) {
+	pfv::RawFile f(path.c_str());
+	ImageJStack s;
+	if (!f.isOpen() || !readFirstDirectory(f, s, true)) return -1;
+	return s.offset > (uint64_t)INT64_MAX ? (jlong)INT64_MAX : (jlong)s.offset;
 }
 
 // Whether the file holds every byte of the read: a file cut short fails
@@ -573,6 +587,10 @@ bool readSlabs(JNIEnv* env, const Request& r, const ImageJStack& s, Deliver deli
 // r's slices into Java planes of D, each sample converted by conv
 template <typename S, typename D, typename Conv>
 jobjectArray readConverted(JNIEnv* env, const Request& r, const ImageJStack& s, jobjectArray dest, Conv conv) {
+	// (before the planes are allocated: a crafted images= count made as many.
+	// For a stack cpp-tiff reads, the slices could start no earlier than the
+	// file: a read past its end fails here, the rest where cpp-tiff checks.)
+	if (r.info.imageJ && !holdsRead(env, r, s)) return nullptr;
 	jobjectArray out = planesFor<D>(env, r, r.planes(), dest);
 	if (out == nullptr) return nullptr;
 	const bool ok = readSlabs(env, r, s, [&](const void* buf, uint64_t s0, uint64_t s1) {
@@ -682,9 +700,11 @@ JNIEXPORT jobjectArray JNICALL Java_edu_abc_berkeley_ParallelReadNative_parallel
 		return nullptr;
 	}
 	const pfv::ThreadCap cap(threadsFor(r.info, zStart, zEnd));
+	const ImageJStack s = imageJStack(r);
+	if (r.info.imageJ && !holdsRead(env, r, s)) return nullptr; // before the planes are allocated, as in readConverted
 	jobjectArray out = planesFor<int32_t>(env, r, r.slices, dest);
 	if (out == nullptr) return nullptr;
-	const bool ok = readSlabs(env, r, imageJStack(r), [&](const void* buf, uint64_t s0, uint64_t s1) {
+	const bool ok = readSlabs(env, r, s, [&](const void* buf, uint64_t s0, uint64_t s1) {
 		return rgbSlabToJava(env, r.info, buf, s0, s1, out);
 	});
 	return ok ? out : nullptr;
@@ -762,6 +782,7 @@ JNIEXPORT jlongArray JNICALL Java_edu_abc_berkeley_ParallelReadNative_getTiffInf
 	v[I_TILED] = info.tiled ? 1 : 0;
 	v[I_IMAGEJ] = info.imageJ ? 1 : 0;
 	v[I_IMAGEJ_IMAGES] = (jlong)info.imageJImages;
+	v[I_DATA_OFFSET] = info.imageJ ? imageJDataOffset(path.native) : -1;
 	jlongArray out = env->NewLongArray(I_COUNT);
 	if (out != nullptr) env->SetLongArrayRegion(out, 0, I_COUNT, v);
 	return out;

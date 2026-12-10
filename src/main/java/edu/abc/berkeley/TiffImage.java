@@ -1,7 +1,9 @@
 package edu.abc.berkeley;
 
 import static edu.abc.berkeley.ParallelReadNative.TIFF_BITS;
+import static edu.abc.berkeley.ParallelReadNative.TIFF_DATA_OFFSET;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_HEIGHT;
+import static edu.abc.berkeley.ParallelReadNative.TIFF_IMAGEJ;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_SAMPLES;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_SAMPLE_FORMAT;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_SLICES;
@@ -24,8 +26,18 @@ public final class TiffImage {
 	/** The file's name, for the window title. */
 	public final String title;
 	public final int width, height;
-	/** The file's slices: its directories, or the images of an ImageJ stack. */
+	/**
+	 * The file's slices: its directories, or the images of an ImageJ stack
+	 * that its file holds whole (see {@link #claimedSlices}).
+	 */
 	public final long slices;
+	/**
+	 * The slices the file claims: its directories, or an ImageJ stack's
+	 * images= count. An ImageJ stack whose file ends early (an interrupted
+	 * copy or save, a file still being written, or a crafted count) has fewer
+	 * {@link #slices}, as ImageJ opens it.
+	 */
+	public final long claimedSlices;
 	/** Bits and samples per pixel, and the sample format (1 = unsigned, 2 = signed, 3 = float). */
 	public final int bits, samples, sampleFormat;
 	private final long[] info;
@@ -64,7 +76,7 @@ public final class TiffImage {
 			throw new IllegalArgumentException(title + " is too large for ImageJ: its slices are " + w + " x " + h + " pixels");
 		this.width = (int) w;
 		this.height = (int) h;
-		this.slices = info[TIFF_SLICES];
+		this.claimedSlices = info[TIFF_SLICES];
 		this.bits = (int) info[TIFF_BITS];
 		this.samples = (int) info[TIFF_SAMPLES];
 		this.sampleFormat = (int) info[TIFF_SAMPLE_FORMAT];
@@ -72,32 +84,34 @@ public final class TiffImage {
 			throw new IllegalArgumentException(title + " has " + bits + "-bit samples, which the plugin cannot read");
 		// (an ImageJ stack's images= count can be any number: one of 2^63 or
 		// more arrives negative, and its product with the channels could wrap)
-		if (slices < 1 || slices > Integer.MAX_VALUE / Math.max(1, channels()))
-			throw new IllegalArgumentException(title + " has more planes than ImageJ can show (" + Long.toUnsignedString(slices) + " slices)");
+		if (claimedSlices < 1 || claimedSlices > Integer.MAX_VALUE / Math.max(1, channels()))
+			throw new IllegalArgumentException(title + " has more planes than ImageJ can show (" + Long.toUnsignedString(claimedSlices) + " slices)");
+		this.slices = heldSlices();
 	}
 
 	/**
-	 * Whether the file is long enough for the slices an ImageJ stack claims
-	 * (its images= count): false for a stack cut short, or one whose count is
-	 * more than the file can hold. Other files, and files whose length Java
-	 * cannot tell, are taken to hold their slices (the reads check them).
+	 * The slices the file holds whole. An ImageJ stack's lie one after another
+	 * from its data offset, and those past the end of the file are dropped, as
+	 * ImageJ drops them (FileOpener reads to the end of the file, and
+	 * FileInfoVirtualStack counts the images the file holds); one that holds
+	 * none is refused. Other files' slices are their directories, which
+	 * cpp-tiff found; so are an ImageJ stack's when Java cannot tell the
+	 * file's length (the reads check where the slices are).
 	 */
-	boolean holdsSlices() {
-		if (info[ParallelReadNative.TIFF_IMAGEJ] == 0) return true;
+	private long heldSlices() {
+		if (info[TIFF_IMAGEJ] == 0) return claimedSlices;
 		long length = new File(path).length();
-		if (length <= 0) return true;
-		try {
-			return Math.multiplyExact(slices, (long) width * height * samples * (bits / 8)) <= length;
-		}
-		catch (ArithmeticException e) {
-			return false;
-		}
-	}
-
-	/** Stops reading the file ahead, for an image that will not be read. */
-	void dropReadAhead() {
-		TiffReadAhead ahead = readAhead.getAndSet(null);
-		if (ahead != null) ahead.close();
+		if (length <= 0) return claimedSlices;
+		// (-1 if the natives could not follow the first directory: then they
+		// are counted from the start of the file, and the reads check the rest)
+		long offset = Math.max(0, info[TIFF_DATA_OFFSET]);
+		long slice = (long) width * height * samples * (bits / 8);
+		if (slice <= 0) return claimedSlices;
+		long held = offset <= length ? (length - offset) / slice : 0;
+		if (held < 1)
+			throw new IllegalArgumentException(title + " holds no whole slice of its " + claimedSlices + " (each " + slice + " bytes, from byte "
+				+ offset + "), as the file is " + length + " bytes (is it damaged?)");
+		return Math.min(held, claimedSlices);
 	}
 
 	/** 8-bit color, shown as ImageJ RGB. */

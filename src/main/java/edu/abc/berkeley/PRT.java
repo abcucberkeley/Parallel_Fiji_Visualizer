@@ -32,6 +32,11 @@ public class PRT {
 	private ImagePlus imp;
 	private static boolean showConflictMessage = true;
 	
+	/** The Log's line for a stack whose file holds held of its claimed slices. */
+	public static String endsEarly(String name, long held, long claimed) {
+		return name + ": opened " + held + " of " + claimed + " slices; the file ends early (is it damaged or still being written?)";
+	}
+
 	/** Whether a file name has a TIFF extension: .tif or .tiff, in any case. */
 	public static boolean isTiff(String name) {
 		String n = name.toLowerCase(Locale.ROOT);
@@ -44,13 +49,8 @@ public class PRT {
 		// many-slice tiff; show life before the size is known
 		ProgressEstimator.starting("Reading " + f.getName());
 		TiffImage tiff = TiffImage.open(fileName);
-		// A stack whose slices cannot all be in the file opens neither in
-		// memory (the read would fail) nor as a virtual stack, whose planes'
-		// count a crafted images= sets
-		if(!tiff.holdsSlices()) {
-			tiff.dropReadAhead();
-			throw new IllegalArgumentException(f.getName() + " ends before its image data does (is the file damaged?)");
-		}
+		// An ImageJ stack whose file ends early opens the slices it holds
+		if(tiff.slices < tiff.claimedSlices) IJ.log(endsEarly(f.getName(), tiff.slices, tiff.claimedSlices));
 		// ImageJ's description of the file (cpp-tiff's sizes are the ones the
 		// pixels are read with). ImageJ walks every directory of a plain stack
 		// (~0.1 s per 1000 slices), so it reads it on its own thread while

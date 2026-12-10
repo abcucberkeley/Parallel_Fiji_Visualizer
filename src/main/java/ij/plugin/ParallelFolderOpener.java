@@ -415,10 +415,12 @@ public class ParallelFolderOpener implements PlugIn {
 				Opener opener = new Opener();
 				opener.setSilentMode(true);
 				IJ.redirectErrorMessages(true);
+				boolean opened = false; // Matt: by PRT, PRZ or ImageJ's opener here
 				if ("RoiSet.zip".equals(files[i])) {
 					IJ.open(directory+files[i]);
 					imp = null;
 				} else if (!openAsVirtualStack||stack==null) {
+					opened = true;
 					//imp = opener.openImage(directory, list[i]);
 					String cFile = directory+File.separator+files[i]; 
 					if(prefetch!=null && prefetch.handles(i)) {
@@ -518,7 +520,7 @@ public class ParallelFolderOpener implements PlugIn {
 				if (openAsVirtualStack) { 
 					if (fileInfoStack)
 						//Matt
-						openAsFileInfoStack((FileInfoVirtualStack)stack, directory+File.separator+files[i]);
+						openAsFileInfoStack((FileInfoVirtualStack)stack, directory+File.separator+files[i], !opened);
 					else
 						((VirtualStack)stack).addSlice(files[i]);
 				} else {
@@ -704,7 +706,8 @@ public class ParallelFolderOpener implements PlugIn {
 		return info!=null && !(info.startsWith("Software")||info.startsWith("ImageDescription"));
 	 }
 	
-	private void openAsFileInfoStack(FileInfoVirtualStack stack, String path) {
+	/** Adds the file's images to stack; logs a stack whose file ends early when logShort (PRT has not). */
+	private void openAsFileInfoStack(FileInfoVirtualStack stack, String path, boolean logShort) {
 		FileInfo[] info = Opener.getTiffFileInfo(path);
 		//Matt
 		if(info == null) {
@@ -719,7 +722,19 @@ public class ParallelFolderOpener implements PlugIn {
 			return;
 		int n =info[0].nImages;
 		if (info.length==1 && n>1) {
-			long size = fi.width*fi.height*fi.getBytesPerPixel();
+			long size = (long)fi.width*fi.height*fi.getBytesPerPixel();
+			// Matt: only the images the file holds whole, as ImageJ's own
+			// FileInfoVirtualStack counts them (validateNImages): a stack whose
+			// file ends early, or whose images= count is crafted (up to 2^31 - 1
+			// from ImageJ's reading of it), adds no image past its end
+			long length = new File(path).length(), offset = info[0].getOffset(), step = size + info[0].getGap();
+			if (length > 0 && size > 0 && step > 0) {
+				long held = length < offset + size ? 0 : (length - offset - size) / step + 1;
+				if (held < n) {
+					if (logShort) IJ.log(PRT.endsEarly(info[0].fileName, held, n));
+					n = (int)held;
+				}
+			}
 			for (int i=0; i<n; i++) {
 				FileInfo fi = (FileInfo)info[0].clone();
 				fi.nImages = 1;

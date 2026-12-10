@@ -254,7 +254,10 @@ public class ImageJStackReadTest {
 		}
 	}
 
-	/** A file cut short (an interrupted copy): the slices it still holds read, the others fail, and no image opens. */
+	/**
+	 * A file cut short (an interrupted copy): the slices it holds whole read
+	 * and open, as ImageJ opens them, and reads of the others fail.
+	 */
 	@Test
 	public void fileCutShort() throws Exception {
 		for (int[] type : new int[][] { { 16, 1, 1 }, { 16, 2, 1 }, { 8, 1, 3 } }) {
@@ -265,10 +268,11 @@ public class ImageJStackReadTest {
 					raf.setLength(f.length() - 2 * l.sliceBytes() - 3);
 				}
 				TiffImage tiff = TiffImage.open(f.getPath());
-				assertEquals(l + ": slices", 5, tiff.slices);
+				assertEquals(l + ": slices claimed", 5, tiff.claimedSlices);
+				assertEquals(l + ": slices held", 2, tiff.slices);
 				final int perSlice = l.planes() / l.slices;
-				Object[] all = expected(l);
-				assertPlanesEqual(l + ", the slices left", Arrays.copyOfRange(all, 0, 2 * perSlice), tiff.read(0, 2 * perSlice));
+				Object[] held = Arrays.copyOfRange(expected(l), 0, 2 * perSlice);
+				assertPlanesEqual(l + ", the slices left", held, tiff.read(0, 2 * perSlice));
 				for (long[] range : new long[][] { { 0, l.planes() }, { 2 * perSlice, 3 * perSlice }, { 4 * perSlice, 5 * perSlice } }) {
 					try {
 						tiff.read(range[0], range[1]);
@@ -278,13 +282,10 @@ public class ImageJStackReadTest {
 						assertTrue(e.getMessage(), e.getMessage().contains("damaged"));
 					}
 				}
-				try {
-					new PRT(f.getPath(), false);
-					fail(l + ": opened a file cut short");
-				}
-				catch (RuntimeException e) {
-					assertTrue(e.getMessage(), e.getMessage().contains("damaged"));
-				}
+				ImageStack stack = new PRT(f.getPath(), false).getImp().getStack();
+				Object[] opened = new Object[stack.getSize()];
+				for (int n = 0; n < opened.length; n++) opened[n] = stack.getPixels(n + 1);
+				assertPlanesEqual(l + ", opened", held, opened);
 			}
 		}
 	}
