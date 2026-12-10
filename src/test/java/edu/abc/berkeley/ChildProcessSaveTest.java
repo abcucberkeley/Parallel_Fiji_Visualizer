@@ -3,15 +3,18 @@ package edu.abc.berkeley;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.junit.Assume.assumeTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -46,6 +49,13 @@ import ij.process.ShortProcessor;
  * cpp-zarr 1.8.1, 21 to 44 of about 1,600 saves in place failed here.)
  *
  * Windows only: elsewhere an open file stops no rename.
+ *
+ * On every system, a program started from Java once the natives have saved
+ * and read a TIFF (when cpp-tiff, from 1.9.0, has its handlers around fork()
+ * registered) runs and exits: started as Java starts processes by default,
+ * and on Linux and macOS also by fork() and exec, which runs those handlers
+ * (from a Java process of its own, since Java picks how it starts processes
+ * once).
  */
 public class ChildProcessSaveTest {
 
@@ -58,8 +68,7 @@ public class ChildProcessSaveTest {
 	public TemporaryFolder tmp = new TemporaryFolder();
 
 	@BeforeClass
-	public static void windowsWithNatives() {
-		assumeTrue("an open file stops a rename on Windows only", WINDOWS);
+	public static void nativesRequired() {
 		Natives.required();
 	}
 
@@ -118,8 +127,81 @@ public class ChildProcessSaveTest {
 		return false;
 	}
 
+	/** Saves a TIFF with the plugin and reads it back, so that the natives have written and read. */
+	private static void saveAndReadTiff(File file) {
+		ImagePlus imp = image(16, 300, 200, 1, 6, 1, 7);
+		PWT.write(imp, file.getPath());
+		assertSamePlanes(file.getName(), imp, new PRT(file.getPath(), false).getImp());
+	}
+
+	/** A program that does nothing and exits with 0, on this system. */
+	private static ProcessBuilder trivialProgram() {
+		ProcessBuilder p = WINDOWS ? new ProcessBuilder("cmd", "/c", "exit 0") : new ProcessBuilder("/bin/sh", "-c", "exit 0");
+		return p.redirectErrorStream(true).redirectOutput(new File(WINDOWS ? "NUL" : "/dev/null"));
+	}
+
+	/** Starts p and returns its exit code, failing if it has not exited within a minute. */
+	private static int run(ProcessBuilder p, String what) throws IOException, InterruptedException {
+		Process child = p.start();
+		if (!child.waitFor(60, TimeUnit.SECONDS)) {
+			child.destroyForcibly();
+			fail(what + " did not exit within a minute");
+		}
+		return child.exitValue();
+	}
+
+	@Test
+	public void programStartsAfterTiffSaveAndRead() throws Exception {
+		saveAndReadTiff(new File(tmp.getRoot(), "saved.tif"));
+		for (int i = 0; i < 3; i++)
+			assertEquals("exit code of " + trivialProgram().command(), 0, run(trivialProgram(), "" + trivialProgram().command()));
+	}
+
+	/**
+	 * A Java process that starts programs by fork() and exec (Java's
+	 * launchMechanism FORK, on Linux and macOS), so that the handlers that
+	 * cpp-tiff and cpp-zarr register around fork() run in it, saves and reads
+	 * a TIFF, then starts the trivial program (ForkLauncher).
+	 */
+	@Test
+	public void programStartsByForkAfterTiffSaveAndRead() throws Exception {
+		assumeTrue("no fork() on Windows", !WINDOWS);
+		List<String> command = new ArrayList<>();
+		command.add(new File(System.getProperty("java.home"), "bin/java").getPath());
+		command.add("-Djdk.lang.Process.launchMechanism=FORK");
+		command.add("-Djava.awt.headless=true");
+		String natives = System.getProperty("pfv.natives.dir");
+		if (natives != null) command.add("-Dpfv.natives.dir=" + natives);
+		command.add("-cp");
+		command.add(System.getProperty("java.class.path"));
+		command.add(ForkLauncher.class.getName());
+		command.add(new File(tmp.getRoot(), "forked.tif").getPath());
+		File log = new File(tmp.getRoot(), "forked.log");
+		int code = run(new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log), "the Java process starting programs by fork()");
+		String out = new String(Files.readAllBytes(log.toPath()), StandardCharsets.UTF_8);
+		assertEquals("exit code of the Java process; its output:\n" + out, 0, code);
+		assertTrue("its output:\n" + out, out.contains("started 3 programs by fork"));
+	}
+
+	/** programStartsByForkAfterTiffSaveAndRead's Java process: args[0] is the TIFF to save. */
+	public static final class ForkLauncher {
+		public static void main(String[] args) throws Exception {
+			saveAndReadTiff(new File(args[0]));
+			for (int i = 0; i < 3; i++) {
+				int code = run(trivialProgram(), "" + trivialProgram().command());
+				if (code != 0) {
+					System.out.println(trivialProgram().command() + " exited with " + code);
+					System.exit(1);
+				}
+			}
+			System.out.println("started 3 programs by fork");
+			System.exit(0);
+		}
+	}
+
 	@Test
 	public void zarrSavesSucceedWhileChildProcessesStart() throws Exception {
+		assumeTrue("an open file stops a rename on Windows only", WINDOWS);
 		List<ImagePlus> small = new ArrayList<>();
 		small.add(image(16, 300, 200, 1, 20, 1, 1));
 		small.add(image(8, 257, 131, 1, 7, 1, 2));
