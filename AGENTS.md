@@ -115,12 +115,15 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
   `MaxHeapFreeRatio` is 100 meanwhile, then what it was), so the memory of closed images serves the next one.
 - A save holds a run of planes, not a copy of the image: about 1 GB (TIFF) to 5 GB (Zarr) beside Fiji's
   memory; a Zarr save holds at least 256 planes, about 17 GB for planes of 8192 × 4096 16-bit pixels.
+  Saving a virtual stack as TIFF reads the next run while one is written: 2 GB, only if that is free beside all
+  the heap may still grow by (or else runs of half the size).
 - The native libraries are extracted from the jar to a temporary folder when first used, or on a thread of their own
   as soon as the plugin's window is open.
 
 ### Limits and pitfalls
 
-- RGB images are saved by ImageJ's own TIFF writer, and cannot be saved as Zarr. Complex Zarr arrays do not open.
+- RGB images, and images from ImageJ's TIFFs, are saved as ImageJ's own writer saves them (byte for byte;
+  `ImageJTiffWriter`, or ImageJ's `FileSaver` under 512 MB), and RGB cannot be saved as Zarr. Complex Zarr arrays do not open.
   Intel Macs are not supported. A jar built from a clone holds the natives of its own system only.
 - Saves write under a temporary name next to the chosen one and rename it when complete. Save as Zarr into
   a folder that already holds an array writes in place: a failed save leaves it partly overwritten.
@@ -173,8 +176,8 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 
 - A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the
   suite passes with `-Pnative`. There is no linter or formatter: keep the surrounding code's style.
-- The suite needs no display; unset `DISPLAY` when running it remotely (an unreachable X server fails 4 tests).
-- Without `-Pnative` the Java-only tests run and those that need the natives skip (113 run, 58 of them skipped,
+- The suite needs no display; unset `DISPLAY` when running it remotely (an unreachable X server fails 5 tests).
+- Without `-Pnative` the Java-only tests run and those that need the natives skip (131 run, 60 of them skipped,
   on Linux); `-Dpfv.requireNatives=true` makes the latter fail instead. Commits still need the `-Pnative` suite.
 - CI checks the staged natives after zipping them: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (and the other checks in `.github/scripts/`).
@@ -184,6 +187,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 | Tests | Need | Run |
 |---|---|---|
 | the plugin in Fiji: window, drag and drop, buttons, menu | a desktop, Fiji, a person | install the built jar; open and save a TIFF and a Zarr |
+| ImageJ TIFFs over 4 GB (two files of 4.6 GB at a time) | 10 GB in the temporary folder | `mvn -B -ntp package -Pnative -Dpfv.testBigFiles=true` |
 | Fiji's Java 8 at run time | Fiji with Java 8 (CI tests on Java 21) | as above; `PackagingTest` checks only class file versions |
 | a release's jar (all three systems' natives) | the GitHub release asset or the update site's jar | `python3 .github/scripts/check_macho.py --max-minos 13.0 <jar>`, `python3 .github/scripts/check_natives_zstd.py <jar>` |
 

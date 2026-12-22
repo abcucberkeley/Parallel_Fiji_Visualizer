@@ -9,7 +9,7 @@ The heavy lifting is done by the native
 bundled inside the plugin jar and loaded automatically.
 
 ## Limitations
-1. RGB images are saved with ImageJ's own tiff writer rather than the parallel one, and cannot be saved as zarr
+1. RGB images are saved as ImageJ's own tiff files rather than by the parallel writer, and cannot be saved as zarr
 2. Complex-valued zarr arrays cannot be opened. Data types ImageJ lacks are converted: float16, bfloat16, 32- and 64-bit integers and doubles open as 32-bit float images, and bool arrays as images of 0 and 1
 
 ## Quick Start Guide
@@ -95,7 +95,10 @@ to 5 GB (Zarr) of memory beside Fiji's instead of a second copy of the image,
 and virtual stacks larger than memory can be saved too: a TIFF bigger than
 memory can be saved as Zarr, for example. A Zarr save holds at least 256
 planes (all of them, if fewer) at once, which is more for large planes: about
-17 GB for planes of 8192 × 4096 16-bit pixels.
+17 GB for planes of 8192 × 4096 16-bit pixels. While a run of a virtual stack
+is written to a TIFF, the next one is read, if the computer has twice that
+memory free beside all that Fiji may still use, or else in runs of half the
+size.
 
 Save as Zarr, and Save as Tiff through the plugin's own writer, write under a
 temporary name next to the file you chose and rename it when it is complete,
@@ -120,8 +123,12 @@ write (on Windows, one marked read-only). A TIFF saved over a file keeps its
 permission bits and, where you may, its group (on Linux and macOS), but
 becomes yours and loses any ACLs. A TIFF saved to a symbolic link is written
 to the file the link leads to; a link that leads nowhere is refused. RGB
-images, and images opened from TIFFs that ImageJ saved, are saved by ImageJ's
-own writer straight to the file you chose.
+images, and images opened from TIFFs that ImageJ saved, are saved as ImageJ's
+own Save As Tiff saves them, straight to the file you chose: the same file,
+byte for byte. ImageJ's encoder writes all but the pixels, which several
+threads convert and write. ImageJ's writer does it all for images under 512 MB,
+FFTs, plots, and images ImageJ saves as 48-bit color, or if the ImageJ that
+Fiji runs is found to write a different file.
 
 ### Saving as Zarr
 **Save as Zarr** writes a Zarr v2 array in MATLAB's axis order, as PetaKit5D
@@ -159,7 +166,8 @@ the three native sets into one cross-platform jar.
 `src/test/java` holds regression tests for the JNI layer and the Java glue:
 native round trips for every data type, end-to-end reads through the plugin's
 readers, Zarr v2, v3 and OME-Zarr layouts and their axes, color and ImageJ
-TIFFs, saving stacks and hyperstacks as Zarr, folder and hyperstack opening,
+TIFFs, saving stacks and hyperstacks as Zarr, saving ImageJ's images (byte by
+byte the files of ImageJ's own writer), folder and hyperstack opening,
 the virtual stacks, reads and saves in slabs (each compared plane by plane, or
 byte by byte, with a read or save in one piece), images that do not fit in
 memory, paths with non-ASCII characters, and checks that the plugin still

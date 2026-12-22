@@ -25,7 +25,6 @@ import ij.ImageStack;
 import ij.ParallelVirtualStack;
 import ij.WindowManager;
 import ij.io.FileInfo;
-import ij.io.FileSaver;
 import ij.io.SaveDialog;
 
 public class PWT {
@@ -132,14 +131,26 @@ public class PWT {
 			// Runs of slices, each copied to native memory and written (the
 			// first as a new file, the others appended to it): the image is not
 			// held twice, and a virtual stack's planes are read as they go.
+			// Of a virtual stack, the next run is read while one is written: in
+			// memory of its own where that is free beyond doubt, or else in
+			// half of this run's. (The more runs, the longer the writing takes:
+			// each opens and closes the file. An 8.4 GB stack on network storage
+			// took 12-13 s reading and writing in turn, 10-12 s with halves and
+			// 8.3-10 s with two whole runs.)
 			int perRun = (int)Math.max(1, Math.min(z, ParallelWriteNative.tiffRunBytes() / planeBytes));
-			try (ParallelWriteNative.PlaneBuffer run = ParallelWriteNative.PlaneBuffer.allocate(planeElems, bits, perRun, 1)) {
-				perRun = run.planes;
+			boolean overlap = cImageStack.isVirtual() && z > perRun;
+			if(overlap && !RunBuffers.roomFor(2L * perRun * planeBytes)) {
+				overlap = perRun > 1;
+				if(overlap) perRun /= 2;
+			}
+			try (RunBuffers runs = RunBuffers.allocate(planeElems, bits, perRun, overlap)) {
+				perRun = runs.planes;
 				for(int first = 0; first < z; first += perRun) {
-					int n = Math.min(perRun, z - first);
-					run.put(cImageStack, first + 1, 1, n, 0, 1);
-					run.natives.writeTiffPlanes(part.getPath(), run.address(), run.capacity(), x, y, n, bits, first > 0, z);
+					final int from = first, n = Math.min(perRun, z - first);
+					runs.next(run -> run.put(cImageStack, from + 1, 1, n, 0, 1),
+						run -> run.natives.writeTiffPlanes(part.getPath(), run.address(), run.capacity(), x, y, n, bits, from > 0, z));
 				}
+				runs.finish();
 			}
 			keepPermissions(outFile, part);
 			moveIntoPlace(part, outFile);
@@ -217,15 +228,21 @@ public class PWT {
 	}
 
 	/**
-	 * Saves with ImageJ's FileSaver, which reads a virtual stack's planes one
-	 * by one. A file it could not complete is removed, unless it was there
-	 * before (ImageJ refuses to save a virtual stack over its own file).
+	 * Saves as ImageJ's FileSaver does (see ImageJTiffWriter). A file it could
+	 * not complete is removed, unless it was there before (ImageJ refuses to
+	 * save a virtual stack over its own file).
 	 */
 	private static void saveWithImageJ(ImagePlus imp, String fileName) {
 		File file = new File(fileName);
 		boolean existed = file.exists();
-		if(new FileSaver(imp).saveAsTiff(fileName)) return;
-		if(!existed && file.exists() && !file.delete()) IJ.log("Could not remove the incomplete " + file);
+		boolean saved = false;
+		try {
+			saved = ImageJTiffWriter.saveAsTiff(imp, fileName);
+		}
+		finally {
+			if(!saved && !existed && file.exists() && !file.delete()) IJ.log("Could not remove the incomplete " + file);
+		}
+		if(saved) return;
 		throw new RuntimeException("ImageJ could not save " + file.getName() + " (see its message)");
 	}
 
