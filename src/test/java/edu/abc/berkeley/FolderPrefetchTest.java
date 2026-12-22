@@ -68,6 +68,7 @@ public class FolderPrefetchTest {
 		FolderPrefetch.losesForTests = null;
 		FolderPrefetch.readsForTests = null;
 		FolderPrefetch.noThreadsForTests = false;
+		FolderPrefetch.macDiskForTests = null;
 		FolderPrefetch.lookEvery = 1000;
 		Thread.setDefaultUncaughtExceptionHandler(handler);
 	}
@@ -467,6 +468,14 @@ public class FolderPrefetchTest {
 		// pixels; the size is that of the pixels
 		assertEquals(24, FolderPrefetch.readers(16 * mb, 16 * mb, 32 * mb, many, 24, heap));
 		assertEquals(8, FolderPrefetch.readers(8 * mb, 8 * mb, 16 * mb, many, 48, 2L << 30));
+		// On a Mac's disk small files get the few readers, others as many as elsewhere
+		for (long size : new long[] { 1, mb / 8, mb }) {
+			assertEquals(5, FolderPrefetch.readers(size, size, size, many, 10, heap, true));
+			assertEquals(8, FolderPrefetch.readers(size, size, size, many, 24, heap, true));
+			assertEquals(32, FolderPrefetch.readers(size, size, size, many, 10, heap, false));
+		}
+		assertEquals(10, FolderPrefetch.readers(mb + 1, mb + 1, mb + 1, many, 10, heap, true));
+		assertEquals(10, FolderPrefetch.readers(mb / 8, 8 * mb, 8 * mb, many, 10, heap, true));
 	}
 
 	/**
@@ -476,6 +485,7 @@ public class FolderPrefetchTest {
 	 */
 	@Test
 	public void readingAheadStaysWithinItsMemory() throws Exception {
+		FolderPrefetch.macDiskForTests = false;
 		File dir = tmp.newFolder("compressed");
 		int w = 1024, h = 1024, n = 150;
 		String[] names = new String[n];
@@ -514,12 +524,57 @@ public class FolderPrefetchTest {
 		}
 	}
 
+	/** On a Mac's disk a folder and a list of small files keep the few readers they begin with. */
+	@Test
+	public void smallFilesOnAMacsDiskKeepTheFewReaders() throws Exception {
+		File dir = tmp.newFolder("mac");
+		String[] names = numbered(dir, 40);
+		TiffImage first = TiffImage.open(new File(dir, names[0]).getPath());
+		String[] paths = new String[names.length];
+		for (int i = 0; i < paths.length; i++) paths[i] = new File(dir, names[i]).getPath();
+		for (boolean mac : new boolean[] { true, false }) {
+			FolderPrefetch.macDiskForTests = mac;
+			for (boolean list : new boolean[] { false, true }) {
+				try (FolderPrefetch p = list ? FolderPrefetch.startList(paths, 10, 64L << 30) : FolderPrefetch.start(dir.getPath(), names, first, 10, 64L << 30)) {
+					for (int i = 0; i < names.length; i++) assertNotNull(p.take(i));
+					assertEquals("readers, a Mac's disk: " + mac + ", a list: " + list, mac ? 5 : 32, p.readersNow());
+				}
+			}
+		}
+		// Small files of bigger images, compressed, get more: a list shows it once its images are in
+		File compressed = tmp.newFolder("macCompressed");
+		int w = 1024, h = 1024;
+		new ParallelWriteNative().parallelWriteTiff(new File(compressed, names[0]).getPath(), new short[1][w * h], w, h, 1, 16);
+		for (int i = 0; i < names.length; i++) {
+			paths[i] = new File(compressed, names[i]).getPath();
+			if (i > 0) Files.copy(new File(paths[0]).toPath(), new File(paths[i]).toPath());
+		}
+		assertTrue("the test's files are compressed", new File(paths[0]).length() < 1 << 20);
+		first = TiffImage.open(paths[0]);
+		FolderPrefetch.macDiskForTests = true;
+		for (boolean list : new boolean[] { false, true }) {
+			try (FolderPrefetch p = list ? FolderPrefetch.startList(paths, 10, 64L << 30) : FolderPrefetch.start(compressed.getPath(), names, first, 10, 64L << 30)) {
+				for (int i = 0; i < names.length; i++) assertNotNull(p.take(i));
+				assertEquals("readers of bigger images, a list: " + list, 10, p.readersNow());
+			}
+		}
+	}
+
+	/** What the system says of its own disk and of a file that is gone. */
+	@Test
+	public void aMacsDiskIsKnown() throws Exception {
+		String os = System.getProperty("os.name"), type = Files.getFileStore(tmp.getRoot().toPath()).type();
+		assertEquals(os + ", " + type, os.startsWith("Mac") && (type.equals("apfs") || type.equals("hfs")), FolderPrefetch.onMacDisk(tmp.getRoot().getPath()));
+		assertFalse("a missing file", FolderPrefetch.onMacDisk(new File(tmp.getRoot(), "missing.tif").getPath()));
+	}
+
 	/**
 	 * A folder begins with 1.6.4's readers, gets the others once they have
 	 * read two files each, and is back at 1.6.4's when 3/4 of the heap are images.
 	 */
 	@Test
 	public void theReadersGrowAndShrink() throws Exception {
+		FolderPrefetch.macDiskForTests = false;
 		File dir = tmp.newFolder("grows");
 		String[] names = new String[150];
 		ParallelWriteNative writer = new ParallelWriteNative();
@@ -589,6 +644,8 @@ public class FolderPrefetchTest {
 	/** An open that ends early (Escape) drops the files not begun: only those being read are finished. */
 	@Test
 	public void closingStopsTheReaders() throws Exception {
+		// (on a Mac's disk and up to 3 cores nothing is read ahead of small files)
+		FolderPrefetch.macDiskForTests = false;
 		File dir = tmp.newFolder("closed");
 		String[] names = new String[400];
 		new ParallelWriteNative().parallelWriteTiff(new File(dir, "f000.tif").getPath(), shortSlices(0, 1), W, H, 1, 16);

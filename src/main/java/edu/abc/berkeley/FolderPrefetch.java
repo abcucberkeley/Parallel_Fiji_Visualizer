@@ -1,6 +1,9 @@
 package edu.abc.berkeley;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -96,6 +99,7 @@ public final class FolderPrefetch implements AutoCloseable {
 	private long imageHeap;
 	/** Files read at once, and how many of them at first and once the heap is nearly full. */
 	final int readers, few;
+	private final boolean macDisk;
 	/** The cores of each reader. */
 	private volatile int threadsEach;
 	/** The files up to this one have been handed to the readers. */
@@ -114,6 +118,8 @@ public final class FolderPrefetch implements AutoCloseable {
 	static volatile IntPredicate losesForTests = null;
 	/** For tests: called with each file's index as a reader opens it; what it throws fails the file. */
 	static volatile IntConsumer readsForTests = null;
+	/** For tests: whether the files count as being on a Mac's disk, or null to ask the system. */
+	static volatile Boolean macDiskForTests = null;
 	/** For tests: no reader thread can be made any more. */
 	static volatile boolean noThreadsForTests = false;
 
@@ -265,8 +271,13 @@ public final class FolderPrefetch implements AutoCloseable {
 		boolean tells = at >= 0 && ours[at];
 		long imageBytes = tells ? described.planeBytes() : 0;
 		long imageHeap = tells ? HeapFit.needed(described.planes(), described.bytesPerPlane()) : 0;
-		int few = fewReaders(size, cores, maxHeap), readers = readers(size, imageBytes, imageHeap, count, cores, maxHeap);
-		// (a short list's few files share all the cores)
+		String first = null;
+		for (int i = 0; first == null; i++)
+			if (ours[i]) first = paths[i];
+		boolean macDisk = onMacDisk(first);
+		int few = fewReaders(size, cores, maxHeap), readers = readers(size, imageBytes, imageHeap, count, cores, maxHeap, macDisk && !list);
+		// (what a list's images hold shows later: see manyReaders. A short
+		// list's few files share all the cores)
 		if (list) few = Math.min(few, count);
 		String forced = System.getProperty(READERS_PROPERTY);
 		if (forced != null) {
@@ -287,7 +298,42 @@ public final class FolderPrefetch implements AutoCloseable {
 		catch (Throwable e) {
 			return null;
 		}
-		return new FolderPrefetch(paths, ours, stored, described, list, size, imageHeap, readers, few, maxHeap, cores);
+		return new FolderPrefetch(paths, ours, stored, described, list, size, imageHeap, readers, few, maxHeap, cores, macDisk);
+	}
+
+	/**
+	 * Whether path is on a disk of this Mac, and not on a network drive:
+	 * disks share the upper byte of their device numbers with the system's,
+	 * and what is no disk has another. (Java's file store would say so too,
+	 * but it asks every mounted drive, and may wait for one whose server is
+	 * gone.)
+	 */
+	static boolean onMacDisk(String path) {
+		if (macDiskForTests != null) return macDiskForTests;
+		if (!System.getProperty("os.name", "").startsWith("Mac")) return false;
+		try {
+			return deviceType(path) == deviceType("/");
+		}
+		catch (IOException | RuntimeException e) {
+			return false;
+		}
+	}
+
+	private static long deviceType(String path) throws IOException {
+		return ((Number) Files.getAttribute(Paths.get(path), "unix:dev")).longValue() >> 24 & 0xff;
+	}
+
+	/**
+	 * As {@link #readers(long, long, long, int, int, long)}, but the few
+	 * readers for files of up to 1 MB on a Mac's disk. Measured on 6 fast and
+	 * 4 slow cores and the internal SSD (the files in a disk image, mounted
+	 * anew for each first open): 10,000 files of 128 KB opened the first time
+	 * in 4.5 s with 5 readers, 5.3 to 5.4 s with 6 to 64 and 4.7 s in 1.6.4.
+	 * Of 8 MB, 300 files took 3.8 s with 5 readers and 1.6 s with 8.
+	 */
+	static int readers(long size, long imageBytes, long imageHeap, int files, int cores, long maxHeap, boolean macDisk) {
+		if (macDisk && Math.max(size, imageBytes) <= 1L << 20) return fewReaders(size, cores, maxHeap);
+		return readers(size, imageBytes, imageHeap, files, cores, maxHeap);
 	}
 
 	/**
@@ -355,7 +401,7 @@ public final class FolderPrefetch implements AutoCloseable {
 	}
 
 	private FolderPrefetch(String[] paths, boolean[] ours, long[] stored, TiffImage described, boolean list, long size, long imageHeap,
-		int readers, int few, long maxHeap, int cores)
+		int readers, int few, long maxHeap, int cores, boolean macDisk)
 	{
 		this.paths = paths;
 		this.ours = ours;
@@ -367,6 +413,7 @@ public final class FolderPrefetch implements AutoCloseable {
 		this.maxHeap = maxHeap;
 		this.imageHeap = imageHeap;
 		this.readers = readers;
+		this.macDisk = macDisk;
 		this.few = Math.min(few, readers);
 		this.cores = cores;
 		this.sure = 2 * this.few;
@@ -536,7 +583,7 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * described, so there the images taken so far tell whether they are small.
 	 */
 	private int manyReaders() {
-		return list ? Math.min(readers, Math.max(few, readers(size, imageHeap, imageHeap, paths.length, cores, maxHeap))) : readers;
+		return list ? Math.min(readers, Math.max(few, readers(size, imageHeap, imageHeap, paths.length, cores, maxHeap, macDisk))) : readers;
 	}
 
 	/** How many files are read at once now. */

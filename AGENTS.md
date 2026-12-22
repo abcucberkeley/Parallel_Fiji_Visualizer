@@ -104,9 +104,9 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 - Native reads and writes use OpenMP: OpenMP's default thread count, every core unless `OMP_NUM_THREADS` was
   set when Fiji started. A TIFF read uses at most about one thread per MiB it reads, so small reads use fewer.
 - Opening a folder reads up to 8 files at once (at most half the cores). Of small files it reads more once the first
-  16 or so are in: 32 to 64 of up to 1 MB (twice the cores), 8 to 32 of up to 16 MB (one per core), fewer when what
-  is read ahead would pass 4 GiB or an eighth of the heap. Each reader thread's OpenMP count is cores ÷ readers, at
-  least 1, whatever `OMP_NUM_THREADS` says. The folder's entries are looked up 16 at a time.
+  16 or so are in: 32 to 64 of up to 1 MB (twice the cores; not on a Mac's disk), 8 to 32 of up to 16 MB (one per
+  core), fewer when what is read ahead would pass 4 GiB or an eighth of the heap. Each reader thread's OpenMP count is
+  cores ÷ readers, at least 1, whatever `OMP_NUM_THREADS` says. Entries are looked up 16 at a time.
 - A text list's files are read the same way, after the first two, and shown in the list's order; one at a time while
   they are big, once the heap is nearly full, and while ImageJ has a global calibration.
 - An image that does not fit in Fiji's memory opens as a virtual stack, read a block of planes at a time; one

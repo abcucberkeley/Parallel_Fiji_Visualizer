@@ -73,6 +73,7 @@ public class TextListTest {
 		System.clearProperty("pfv.forceVirtual");
 		System.clearProperty(FolderPrefetch.READERS_PROPERTY);
 		FolderPrefetch.readsForTests = null;
+		FolderPrefetch.macDiskForTests = null;
 		// (an import that failed leaves its readers to finish the files they are reading)
 		for (int k = 0; k < 500 && HeapFit.claimed() > 0; k++) Thread.sleep(10);
 		assertEquals("heap still claimed", 0, HeapFit.claimed());
@@ -226,6 +227,8 @@ public class TextListTest {
 	/** The import fails at the file it failed at, the images before it shown and none after; what was read ahead says nothing. */
 	@Test
 	public void aFileThatCannotBeOpened() throws Exception {
+		// (on a Mac's disk and up to 3 cores only two small files are read ahead)
+		FolderPrefetch.macDiskForTests = false;
 		for (String kind : new String[] { "missing.tif", "missing.zarr", "text.tif" }) {
 			List<String> lines = new ArrayList<String>();
 			for (int k = 0; k < 20; k++)
