@@ -111,6 +111,10 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
   they are big, once the heap is nearly full, and while ImageJ has a global calibration.
 - An image that does not fit in Fiji's memory opens as a virtual stack, read a block of planes at a time; one
   that runs out of memory while being read opens as a virtual stack instead of failing.
+- A virtual stack reads blocks along the axis its planes are asked for in (z, time, or the channels shown together)
+  and keeps the last ones: at most three blocks of 16 planes (fewer for large planes), or, for channels shown
+  together, two blocks of up to 8 channels and slice 1's, within an eighth of Fiji's memory (as it
+  counts them: large planes take up to twice their size), if that is more.
 - To make room for an image the plugin may run a Java collection. With G1 it keeps the heap at its size (the JVM flag
   `MaxHeapFreeRatio` is 100 meanwhile, then what it was), so the memory of closed images serves the next one.
 - A save holds a run of planes, not a copy of the image: about 1 GB (TIFF) to 5 GB (Zarr) beside Fiji's
@@ -178,7 +182,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the
   suite passes with `-Pnative`. There is no linter or formatter: keep the surrounding code's style.
 - The suite needs no display; unset `DISPLAY` when running it remotely (an unreachable X server fails 6 tests).
-- Without `-Pnative` the Java-only tests run and those that need the natives skip (131 run, 60 of them skipped,
+- Without `-Pnative` the Java-only tests run and those that need the natives skip (132 run, 61 of them skipped,
   on Linux); `-Dpfv.requireNatives=true` makes the latter fail instead. Commits still need the `-Pnative` suite.
 - CI checks the staged natives after zipping them: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (and the other checks in `.github/scripts/`).

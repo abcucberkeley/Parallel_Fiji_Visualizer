@@ -7,9 +7,11 @@ import java.io.*;
 import java.lang.reflect.Array;
 import java.awt.*;
 import java.awt.image.ColorModel;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Properties;
 
+import edu.abc.berkeley.HeapFit;
 import edu.abc.berkeley.TiffImage;
 import edu.abc.berkeley.ZarrImage;
 
@@ -39,49 +41,131 @@ public class ParallelVirtualStack extends VirtualStack {
 	// chunk row (256 planes deep for typical zarrs) must be decompressed either
 	// way, and each extra plane only adds its copy-out. Measured on a
 	// 11985x48696x1100 uint16 zarr with 32 cores: 20 s for 1 plane, 28.6 s for
-	// 8, 80 s for 32. So planes are fetched in aligned blocks along z (of one
-	// channel and time point) and served from memory while the user scrolls.
-	// The previous block is kept as well, so stepping back across a block
-	// boundary, or between two channels, is free. TIFFs are read the same way,
-	// in blocks of consecutive planes: one read of several slices keeps every
-	// core busy, where a slice alone often has too few strips to.
+	// 8, 80 s for 32. So planes are fetched in blocks and served from memory
+	// while the user moves on. TIFFs are read the same way, in blocks of
+	// consecutive planes: one read of several slices keeps every core busy,
+	// where a slice alone often has too few strips to.
 	//
-	// While the user scrolls (or a command walks the planes in order), one
-	// background thread reads the block after the current one (before it,
-	// scrolling back), so that crossing into it does not stall the event
-	// thread for a whole block read. Reads stay one at a time: a request
-	// outside the blocks held waits for the read under way, which is often
-	// the very block it needs.
+	// Which planes make a block follows from how the planes are asked for:
+	// - along z (scrolling, or a command): an aligned run of planes of one
+	//   channel and time point;
+	// - several channels at one place (a composite, or a command that walks the
+	//   stack in its order): from the next place on, the same run of those
+	//   channels, in one read;
+	// - along t (the time slider): one plane of a run of time points;
+	// - far away twice in a row (the slider dragged): that plane alone, and the
+	//   run around it in the background once the user stays there.
+	// The blocks used last are kept, so stepping back across a block boundary,
+	// or going back and forth between two places, is free.
+	//
+	// While planes are asked for in order, one background thread reads the
+	// block after the current one (before it, going back), so that crossing
+	// into it does not stall the event thread for a whole block read. Reads
+	// stay one at a time: a request outside the blocks held waits for the read
+	// under way, which is often the very block it needs.
 	private ZarrImage zarr;
 	private TiffImage tiff;
 	private long x0, y0, z0;          // the window's corner in the image
-	private int depth = 1, channels = 1;
+	private int depth = 1, channels = 1, frames = 1;
 	private int maxBlockPlanes = 16;   // caps the stall of a single fetch
-	private Block block, previousBlock, aheadBlock;
+	private final ArrayList<Block> used = new ArrayList<Block>();   // the blocks planes were served from, the last one used last
+	private Block aheadBlock;           // read ahead, no plane of it served yet
 	private int blockReads = 0;
 	private boolean readAhead = true;   // the user's switch
 	private boolean aheadFailed;        // a read ahead ran out of heap: no more for this stack
 	private Thread aheadThread;         // the read ahead under way, or null
-	private int lastC = -1, lastT = -1, lastZ = -1;   // the plane served last
+	private Box planned;                // read around the plane shown when the user stays there, or null
+	private Box failedAhead;            // the last box a read ahead could not read: not tried again
 
-	/** Planes [start, start + planes.length) along z of one channel and time point (0-based). */
-	private static final class Block {
-		final int c, t, start;
-		final Object[] planes;
+	// --- The direction of travel, from the planes asked for ---
+	private static final int NONE = 0, ALONG_Z = 1, ALONG_T = 2;
+	private static final int TIME_STEP = 4;   // the time points a step along t may skip, and one more
+	private int lastC = -1, lastT = -1, lastZ = -1;   // the plane served last (plane 1 out of turn left out)
+	private int axis = NONE, sign = 1;
+	private int steps;                  // in a row along axis
+	private int jumps;                  // in a row
+	private int timeRun = 1;            // time points in the next block along t
+	private boolean planeOneAsked;      // the last request was for plane 1, out of turn
+	private Channels before = new Channels(0), here = before;   // asked for at the place before, and at the current one so far
+	private boolean opening = true;     // only the plane shown on opening was asked for so far
+	private boolean apart;              // blocks of several channels ran out of heap: one channel at a time
 
-		Block(int c, int t, int start, Object[] planes) {
-			this.c = c;
-			this.t = t;
-			this.start = start;
-			this.planes = planes;
+	// --- The blocks to read and keep for the channels asked for (see plan) ---
+	private int fromC, toC = 1;         // the channels of a block
+	private int run = 1;                // its planes along z or t
+	private long usedKept;              // planes kept beside the block read ahead
+
+	/** The channels asked for at one place. */
+	private static final class Channels {
+		int first, last, count = 1;
+
+		Channels(int c) {
+			first = last = c;
 		}
 
-		boolean holds(int c, int t, int z) {
-			return this.c == c && this.t == t && z >= start && z < start + planes.length;
+		void add(int c) {
+			if (holds(c)) return;
+			first = Math.min(first, c);
+			last = Math.max(last, c);
+			count++;
+		}
+
+		boolean holds(int c) {
+			return c >= first && c <= last;
+		}
+
+		/** Whether they are side by side, with none between them left out. */
+		boolean adjacent() {
+			return count == last - first + 1;
 		}
 	}
 
-	/** Upper limit on planes fetched per block read (default 16); free memory may lower it. */
+	/** Planes [z0, z1) of channels [c0, c1) and time points [t0, t1), all 0-based. */
+	private static final class Box {
+		final int c0, c1, z0, z1, t0, t1;
+
+		Box(int c0, int c1, int z0, int z1, int t0, int t1) {
+			this.c0 = c0;
+			this.c1 = c1;
+			this.z0 = z0;
+			this.z1 = z1;
+			this.t0 = t0;
+			this.t1 = t1;
+		}
+
+		int planes() {
+			return (c1 - c0) * (z1 - z0) * (t1 - t0);
+		}
+
+		boolean holds(int c, int z, int t) {
+			return c >= c0 && c < c1 && z >= z0 && z < z1 && t >= t0 && t < t1;
+		}
+
+		boolean equals(Box b) {
+			return b != null && c0 == b.c0 && c1 == b.c1 && z0 == b.z0 && z1 == b.z1 && t0 == b.t0 && t1 == b.t1;
+		}
+	}
+
+	/** The planes of a box, in czt order. */
+	private static final class Block {
+		final Box box;
+		final Object[] planes;
+
+		Block(Box box, Object[] planes) {
+			this.box = box;
+			this.planes = planes;
+		}
+
+		int index(int c, int z, int t) {
+			return (c - box.c0) + (box.c1 - box.c0) * ((z - box.z0) + (box.z1 - box.z0) * (t - box.t0));
+		}
+
+		Object plane(int c, int z, int t) {
+			return planes[index(c, z, t)];
+		}
+	}
+
+	/** Upper limit on planes of a channel fetched per block read (default 16); free memory may lower it. */
 	public void setMaxBlockPlanes(int planes) {
 		maxBlockPlanes = Math.max(1, planes);
 	}
@@ -100,25 +184,82 @@ public class ParallelVirtualStack extends VirtualStack {
 		readAhead = on;
 	}
 
-	/** Bytes of one plane as held in the heap. */
+	/** Bytes of one plane's pixels (what they take of the heap may be twice that: HeapFit.needed). */
 	private long planeBytes() {
 		long bytesPerPixel = bitDepth == 24 ? 4 : Math.max(1, bitDepth / 8);
-		return (long) getWidth() * getHeight() * bytesPerPixel;
+		return Math.max(1, (long) getWidth() * getHeight() * bytesPerPixel);
+	}
+
+	/** How long, in ms, the user stays at a plane jumped to before the planes around it are read. Overridable for tests. */
+	protected long pauseMillis() {
+		return 100;
+	}
+
+	/** The heap's limit. Overridable for tests. */
+	protected long maxHeapBytes() {
+		return Runtime.getRuntime().maxMemory();
+	}
+
+	/** The planes whose pixels are an eighth of the heap. */
+	private long planesInAnEighth() {
+		return maxHeapBytes() / 8 / planeBytes();
 	}
 
 	/**
-	 * Planes per block: a fixed fraction of the heap, rounded down to a power
-	 * of two so aligned blocks never straddle a chunk row. Sizing from the
-	 * maximum heap (not the free heap) keeps the block size constant for the
-	 * life of the stack, so blocks keep lining up and the previous block stays
-	 * reusable. Three blocks may be held (the current, the previous and the
-	 * one read ahead, or the one being read in place of either): an eighth of
-	 * the heap each keeps them under half of it.
+	 * Planes of one channel per block: a fixed fraction of the heap, rounded
+	 * down to a power of two so aligned blocks never straddle a chunk row.
+	 * Sizing from the maximum heap (not the free heap) keeps the block size
+	 * constant for the life of the stack, so blocks keep lining up and the
+	 * blocks held stay reusable. Three blocks may be held (see planesKept):
+	 * their pixels are at most three eighths of the heap, which large planes
+	 * may take twice (HeapFit).
 	 */
 	private int planesPerBlock() {
-		long budget = Runtime.getRuntime().maxMemory() / 8;
-		long k = Math.max(1, Math.min(maxBlockPlanes, budget / Math.max(1, planeBytes())));
-		return Integer.highestOneBit((int) k);
+		return Integer.highestOneBit((int) Math.max(1, Math.min(maxBlockPlanes, planesInAnEighth())));
+	}
+
+	/**
+	 * The most planes kept when channels channels are asked for at each place,
+	 * the block read ahead included: three blocks of one channel (the current
+	 * one, the one before it and the one read ahead), or, if that is more,
+	 * enough for the current block and the one read ahead to hold up to eight
+	 * channels, and one of plane 1 beside them (see planeOne), but then no
+	 * more than take an eighth of the heap, as HeapFit counts it: what a
+	 * virtual stack keeps counts against the next image opened, which should
+	 * not open as a virtual stack for it. Where that leaves no room for the block of plane
+	 * 1, the plane alone is kept, one more than said here; when the user turns
+	 * to more channels, a few planes more may stay until the next read.
+	 */
+	private long planesKept(int channels) {
+		long k = planesPerBlock();
+		return Math.max(3 * k, Math.min(channels == 1 ? 0 : (2 * Math.min(channels, 8) + 1) * k, maxHeapBytes() / 8 / HeapFit.needed(1, planeBytes())));
+	}
+
+	/**
+	 * Chooses the channels and planes of the blocks to read for channel c, and
+	 * how many to keep, from the channels asked for at the place before.
+	 * Channels side by side are read together if two such blocks can be kept.
+	 * Where those would have to be shorter than one channel's, two channels
+	 * are read one by one: they do as well with a block each, and short blocks
+	 * decompress their chunks more often. Channels read one by one get blocks
+	 * short enough to keep one of each.
+	 */
+	private void plan(int c) {
+		int k = planesPerBlock(), count = Math.max(before.count, here.count);
+		long kept = planesKept(count);
+		long together = apart || before.count == 1 || !before.adjacent() || !before.holds(c) ? 0 : Math.min(k, kept / (2 * before.count));
+		if (together == k || (together > 0 && before.count > 2)) {
+			fromC = before.first;
+			toC = before.last + 1;
+			run = Integer.highestOneBit((int) together);
+			usedKept = kept - before.count * run + 1;
+		}
+		else {
+			fromC = c;
+			toC = c + 1;
+			run = Integer.highestOneBit((int) Math.max(1, Math.min(k, kept / (count + 1))));
+			usedKept = kept - run;
+		}
 	}
 
 	/**
@@ -132,17 +273,39 @@ public class ParallelVirtualStack extends VirtualStack {
 		return r.maxMemory() - (r.totalMemory() - r.freeMemory());
 	}
 
+	/** Whether planes may be read ahead now: an eighth of the heap stays free beside them, garbage counted as used. */
+	private boolean mayReadAhead(int planes) {
+		return readAhead && !aheadFailed && freeHeapBytes() - HeapFit.needed(planes, planeBytes()) >= maxHeapBytes() / 8;
+	}
+
 	/**
 	 * Reads planes [start, end) along z of channel c and time point t
 	 * (0-based), with a progress bar when the user waits for them.
 	 * Overridable for tests.
 	 */
 	protected Object[] readBlock(int c, int t, int start, int end, boolean showProgress) {
-		if (zarr != null) {
-			long[] from = { x0, y0, z0 + start, c, t }, to = { x0 + getWidth(), y0 + getHeight(), z0 + end, c + 1, t + 1 };
-			return showProgress ? zarr.read(from, to, "Reading " + zarr.title) : zarr.read(from, to);
-		}
-		return showProgress ? tiff.read(start, end, "Reading " + tiff.title) : tiff.read(start, end);
+		if (tiff != null) return showProgress ? tiff.read(start, end, "Reading " + tiff.title) : tiff.read(start, end);
+		return readZarr(c, c + 1, start, end, t, t + 1, showProgress);
+	}
+
+	/**
+	 * Reads planes [zStart, zEnd) of channels [cStart, cEnd) and time points
+	 * [tStart, tEnd), in czt order: every read of the stack. Those of one
+	 * channel and time point (all of a TIFF's) go through readBlock.
+	 * Overridable for tests.
+	 */
+	protected Object[] readBox(int cStart, int cEnd, int zStart, int zEnd, int tStart, int tEnd, boolean showProgress) {
+		if (cEnd - cStart == 1 && tEnd - tStart == 1) return readBlock(cStart, tStart, zStart, zEnd, showProgress);
+		return readZarr(cStart, cEnd, zStart, zEnd, tStart, tEnd, showProgress);
+	}
+
+	private Object[] readZarr(int cStart, int cEnd, int zStart, int zEnd, int tStart, int tEnd, boolean showProgress) {
+		long[] from = { x0, y0, z0 + zStart, cStart, tStart }, to = { x0 + getWidth(), y0 + getHeight(), z0 + zEnd, cEnd, tEnd };
+		return showProgress ? zarr.read(from, to, "Reading " + zarr.title) : zarr.read(from, to);
+	}
+
+	private Block read(Box b, boolean showProgress) {
+		return new Block(b, readBox(b.c0, b.c1, b.z0, b.z1, b.t0, b.t1, showProgress));
 	}
 
 	/** The pixels of plane n (1-based, in czt order), reading its block if needed. Called holding this stack's lock. */
@@ -150,56 +313,231 @@ public class ParallelVirtualStack extends VirtualStack {
 		if (zarr == null && tiff == null) throw new IllegalStateException("This virtual stack has no image to read");
 		int i = n - 1;
 		int c = i % channels, z = (i / channels) % depth, t = i / (channels * depth);
-		Object pixels = cachedPixels(c, t, z);
-		if (pixels == null && aheadThread != null) {
-			// One read at a time: wait for the one under way, then look again
-			awaitReadAhead();
-			pixels = cachedPixels(c, t, z);
-		}
-		if (pixels == null) pixels = readOnRequest(c, t, z);
-		readAheadFrom(c, t, z);
+		// One read at a time: wait for the one under way, then look again
+		if (!isHeld(c, z, t)) awaitReadAhead();
+		if (i == 0 && lastC >= 0) return planeOne();
+		moveTo(c, z, t);
+		plan(c);
+		Object pixels = heldPixels(c, z, t);
+		if (pixels == null) pixels = readOnRequest(c, z, t);
+		lookAhead(c, z, t);
 		return pixels;
 	}
 
-	/** Plane z of channel c and time point t from the blocks held, its block becoming the current one; null if none holds it. */
-	private Object cachedPixels(int c, int t, int z) {
-		if (block != null && block.holds(c, t, z))
-			return block.planes[z - block.start];
-		if (previousBlock != null && previousBlock.holds(c, t, z)) {
-			Block b = previousBlock;
-			previousBlock = block;
-			block = b;
-			return block.planes[z - block.start];
-		}
-		if (aheadBlock != null && aheadBlock.holds(c, t, z)) {
-			previousBlock = block;
-			block = aheadBlock;
-			aheadBlock = null;
-			return block.planes[z - block.start];
-		}
-		return null;
+	/**
+	 * Plane 1 when it is not the first plane asked for. ImageJ's commands ask
+	 * for it again and again, wherever they are (a projection for every
+	 * channel and time point, to learn the type), so it is no move. It is
+	 * read alone where its block would push out one of several channels.
+	 */
+	private Object planeOne() {
+		planeOneAsked = true;
+		opening = false;
+		plan(lastC);
+		Object pixels = heldPixels(0, 0, 0);
+		if (pixels != null) return pixels;
+		int k = planesPerBlock();
+		boolean room = toC - fromC == 1 || usedKept - (toC - fromC) * run >= k;
+		return readOnRequest(0, 0, 0, runAlongZ(0, 1, 0, 0, room ? k : 1));
 	}
 
+	// --- The blocks held ---
+
+	/** Plane z of channel c and time point t from the blocks held, its block becoming the one used last; null if none holds it. */
+	private Object heldPixels(int c, int z, int t) {
+		// Any block holding it will do: blocks that overlap share their arrays (see add)
+		for (int i = 0; i < used.size(); i++) {
+			Block b = used.get(i);
+			if (b.box.holds(c, z, t)) {
+				used.remove(i);
+				used.add(b);
+				return b.plane(c, z, t);
+			}
+		}
+		if (aheadBlock == null || !aheadBlock.box.holds(c, z, t)) return null;
+		Block b = aheadBlock;
+		aheadBlock = null;
+		makeRoom(b.box.planes());
+		add(b);
+		return b.plane(c, z, t);
+	}
+
+	/**
+	 * Keeps a block as the one used last. Planes of it that are held already
+	 * keep their arrays, which ImageJ may be showing, with the user's changes.
+	 */
+	private void add(Block b) {
+		Box n = b.box;
+		for (Block h : used)
+			for (int t = Math.max(n.t0, h.box.t0); t < Math.min(n.t1, h.box.t1); t++)
+				for (int z = Math.max(n.z0, h.box.z0); z < Math.min(n.z1, h.box.z1); z++)
+					for (int c = Math.max(n.c0, h.box.c0); c < Math.min(n.c1, h.box.c1); c++)
+						b.planes[b.index(c, z, t)] = h.plane(c, z, t);
+		used.add(b);
+	}
+
+	/** Drops the blocks used longest ago until planes more may be kept, and a block read ahead that is larger than those read now. */
+	private void makeRoom(int planes) {
+		long kept = planes;
+		for (Block b : used) kept += b.box.planes();
+		while (kept > usedKept && !used.isEmpty()) kept -= used.remove(0).box.planes();
+		if (aheadBlock != null && aheadBlock.box.planes() > (toC - fromC) * run) aheadBlock = null;
+	}
+
+	private boolean isHeld(int c, int z, int t) {
+		for (int i = 0; i < used.size(); i++)
+			if (used.get(i).box.holds(c, z, t)) return true;
+		return aheadBlock != null && aheadBlock.box.holds(c, z, t);
+	}
+
+	/** Whether every plane of the box is held, for the one channel c. */
+	private boolean isHeld(int c, Box b) {
+		for (int t = b.t0; t < b.t1; t++)
+			for (int z = b.z0; z < b.z1; z++)
+				if (!isHeld(c, z, t)) return false;
+		return true;
+	}
+
+	/** The box without the first and last channels held already; null if all are. */
+	private Box missing(Box b) {
+		int c0 = b.c0, c1 = b.c1;
+		while (c0 < c1 && isHeld(c0, b)) c0++;
+		while (c1 > c0 && isHeld(c1 - 1, b)) c1--;
+		return c0 == c1 ? null : c0 == b.c0 && c1 == b.c1 ? b : new Box(c0, c1, b.z0, b.z1, b.t0, b.t1);
+	}
+
+	/** Whether a plane of channel c and time point t within a block of z is held. */
+	private boolean isHeldNear(int c, int z, int t) {
+		for (int i = Math.max(0, z - run); i <= Math.min(depth - 1, z + run); i++)
+			if (isHeld(c, i, t)) return true;
+		return false;
+	}
+
+	// --- The direction of travel ---
+
+	/** Notes the step from the plane served last to this one. */
+	private void moveTo(int c, int z, int t) {
+		if (z != lastZ || t != lastT) cancelPlanned();
+		if (lastC < 0) {
+			here = new Channels(c);
+			noteLast(c, z, t);
+			return;
+		}
+		// From plane 1 on: that was a move after all
+		if (planeOneAsked && c == 0 && z == 1 && t == 0) {
+			here = new Channels(0);
+			noteLast(0, 0, 0);
+		}
+		planeOneAsked = false;
+		int dz = z - lastZ, dt = t - lastT;
+		if (dz == 0 && dt == 0) {
+			// The channel shown on opening counts once it is asked for again
+			if (opening) here = new Channels(c);
+			else here.add(c);
+			opening = false;
+			lastC = c;
+			return;
+		}
+		opening = false;
+		before = here;
+		here = new Channels(c);
+		boolean sameChannels = before.holds(c);
+		if (sameChannels && dt == 0 && Math.abs(dz) <= run) step(ALONG_Z, dz);
+		else if (sameChannels && dz == 0 && Math.abs(dt) <= TIME_STEP) step(ALONG_T, dt);
+		else if (sameChannels && dt == 1 && z == 0 && lastZ == depth - 1) step(ALONG_Z, 1);   // on into the next time point
+		else {
+			axis = NONE;
+			steps = 0;
+			jumps++;
+		}
+		noteLast(c, z, t);
+	}
+
+	private void noteLast(int c, int z, int t) {
+		lastC = c;
+		lastZ = z;
+		lastT = t;
+	}
+
+	private void step(int along, int by) {
+		if (axis != along) {
+			steps = 0;
+			// One plane of a time point takes its chunks whole: a first step
+			// reads no other's, and the blocks grow with the travel
+			timeRun = 1;
+		}
+		axis = along;
+		sign = by > 0 ? 1 : -1;
+		steps++;
+		jumps = 0;
+	}
+
+	/** The aligned run of k planes around plane z. */
+	private Box runAlongZ(int c0, int c1, int z, int t, int k) {
+		int start = (z / k) * k;
+		return new Box(c0, c1, start, Math.min(start + k, depth), t, t + 1);
+	}
+
+	/** Time points from t on, in the direction of travel, to the end of its aligned run; the next run is longer. */
+	private Box runAlongT(int c0, int c1, int z, int t) {
+		int k = Math.min(timeRun, run), start = (t / k) * k;
+		timeRun = 2 * k;
+		return sign > 0 ? new Box(c0, c1, z, z + 1, t, Math.min(start + k, frames)) : new Box(c0, c1, z, z + 1, start, t + 1);
+	}
+
+	/** The box to read now that plane z of channel c and time point t, which is not held, is asked for. */
+	private Box boxFor(int c, int z, int t) {
+		// Near a plane held it is travel along z, whatever came between (two
+		// places compared, or asked for by two threads)
+		boolean near = isHeldNear(c, z, t);
+		Box b;
+		if (axis == ALONG_T && !near) b = runAlongT(fromC, toC, z, t);
+		else if (jumps > 1 && !near && mayReadAhead((toC - fromC) * run)) b = new Box(fromC, toC, z, z + 1, t, t + 1);
+		else b = runAlongZ(fromC, toC, z, t, run);
+		return missing(b);   // plane z of c is not held, so there is some
+	}
+
+	// --- Reading ---
+
 	/** Reads the block of plane z of channel c and time point t while the caller waits. */
-	private Object readOnRequest(int c, int t, int z) {
-		previousBlock = block;   // the block evicted here becomes garbage before the read allocates
-		block = null;
+	private Object readOnRequest(int c, int z, int t) {
+		Box b = boxFor(c, z, t);
+		try {
+			return readOnRequest(c, z, t, b);
+		}
+		catch (RuntimeException e) {
+			// A chunk of another channel or time point may be the one that cannot be read
+			if (b.c1 - b.c0 == 1 && b.t1 - b.t0 == 1) throw e;
+			return readOnRequest(c, z, t, runAlongZ(c, c + 1, z, t, run));
+		}
+	}
+
+	private Object readOnRequest(int c, int z, int t, Box b) {
+		cancelPlanned();
 		blockReads++;
 		for (;;) {
-			int k = planesPerBlock();
-			int start = (z / k) * k;
-			int end = Math.min(start + k, depth);
+			makeRoom(b.planes());   // the blocks dropped here become garbage before the read allocates
 			try {
-				block = new Block(c, t, start, readBlock(c, t, start, end, true));
-				return block.planes[z - start];
+				Block block = read(b, true);
+				add(block);
+				return block.plane(c, z, t);
 			}
 			catch (OutOfMemoryError e) {
-				if (k == 1) throw e;
-				// Not enough heap for blocks this size: halve it for the rest
-				// of the session and try again.
-				maxBlockPlanes = k / 2;
-				previousBlock = null;
+				// Not enough heap for blocks this size: halve them for the rest
+				// of the session and try again, with nothing else kept.
+				boolean kept = !used.isEmpty() || aheadBlock != null;
+				used.clear();
 				aheadBlock = null;
+				int run = Math.max(b.z1 - b.z0, b.t1 - b.t0);
+				if (run > 1) {
+					maxBlockPlanes = Integer.highestOneBit(run - 1);
+					b = runAlongZ(b.c0, b.c1, z, t, maxBlockPlanes);
+				}
+				else if (b.c1 - b.c0 > 1) {
+					apart = true;
+					b = new Box(c, c + 1, z, z + 1, t, t + 1);
+				}
+				else if (!kept) throw e;
 				System.gc();
 			}
 		}
@@ -221,52 +559,138 @@ public class ParallelVirtualStack extends VirtualStack {
 	}
 
 	/**
-	 * After plane z of channel c and time point t was served: if it is a step
-	 * of at most a block from the plane served before it, of the same channel
-	 * and time point, reads the block beyond the current one in that direction
-	 * in the background, unless it is held already or the heap is short.
-	 * Jumps (a plane picked far away) and channels shown together, which
-	 * alternate between channels, read nothing ahead.
+	 * After plane z of channel c and time point t was served: reads the block
+	 * beyond the current one in the direction of travel in the background,
+	 * unless it is held already or the heap is short. After a jump there is no
+	 * direction, and nothing is read ahead; after several, which read single
+	 * planes, the block around the plane is, once the user stays there.
+	 * Channels read one by one read nothing ahead either, and those read
+	 * together only once as many are asked for here as at the place before:
+	 * the user may have turned to fewer.
 	 */
-	private void readAheadFrom(int c, int t, int z) {
-		int step = c == lastC && t == lastT ? z - lastZ : 0;
-		lastC = c;
-		lastT = t;
-		lastZ = z;
-		if (!readAhead || aheadFailed || step == 0 || aheadThread != null || block == null) return;
-		final int k = planesPerBlock();
-		if (Math.abs(step) > k) return;
-		int beyond = step > 0 ? block.start + block.planes.length : block.start - 1;
-		if (beyond < 0 || beyond >= depth) return;
-		if ((previousBlock != null && previousBlock.holds(c, t, beyond)) || (aheadBlock != null && aheadBlock.holds(c, t, beyond))) return;
-		final int start = (beyond / k) * k, end = Math.min(start + k, depth);
-		// Leave an eighth of the heap free beside the block, garbage counted as used
-		if (freeHeapBytes() - (end - start) * planeBytes() < Runtime.getRuntime().maxMemory() / 8) return;
-		final int ac = c, at = t;
-		Thread reader = new Thread(new Runnable() {
+	private void lookAhead(int c, int z, int t) {
+		if (!readAhead || aheadFailed || aheadThread != null || (toC - fromC == 1 && (before.count > 1 || here.count > 1))) return;
+		if (here.count < before.count) return;
+		if (axis == NONE) {
+			if (jumps < 2 || planned != null) return;
+			final Box around = missing(runAlongZ(fromC, toC, z, t, run));
+			if (around == null || around.equals(failedAhead) || !mayReadAhead(around.planes())) return;
+			planned = around;
+			Thread waiting = startReader(new Runnable() {
+				public void run() {
+					readWhenStayed(around);
+				}
+			});
+			if (waiting == null) planned = null;
+			return;
+		}
+		// A step in time may be the only one; two are travel
+		if (axis == ALONG_T && steps < 2) return;
+		Box next = axis == ALONG_Z ? nextAlongZ(z, t) : nextAlongT(z, t);
+		final Box b = next == null ? null : missing(next);
+		if (b == null || b.equals(failedAhead) || !mayReadAhead(b.planes())) return;
+		cancelPlanned();
+		// (not in place of the block in use, read for more channels than now)
+		if (used.get(used.size() - 1).box.planes() > usedKept) return;
+		Thread reader = startReader(new Runnable() {
 			public void run() {
-				readBlockAhead(ac, at, start, end);
+				readBoxAhead(b);
 			}
-		}, "PFV block read-ahead");   // not TiffReadAhead's "PFV read-ahead"
+		});
+		if (reader != null) beginReadAhead(reader);
+	}
+
+	/** The run holding the first plane not held in the next run planes of travel along z; null if none, or a block read ahead comes before it. */
+	private Box nextAlongZ(int z, int t) {
+		for (int i = 1; i <= run; i++) {
+			int p = z + sign * i, pt = t;
+			if (p < 0) return null;
+			if (p >= depth) {
+				// On into the next time point, as commands that walk the stack go
+				// (a single step may be anything)
+				if (steps < 2 || toC - fromC < channels || t + 1 >= frames) return null;
+				p = 0;
+				pt = t + 1;
+			}
+			Box place = new Box(fromC, toC, p, p + 1, pt, pt + 1);
+			if (isReadAhead(place)) return null;
+			if (missing(place) != null) return runAlongZ(fromC, toC, p, pt, run);
+			if (pt > t) return null;
+		}
+		return null;
+	}
+
+	/** The same along t. */
+	private Box nextAlongT(int z, int t) {
+		for (int i = 1; i <= run; i++) {
+			int p = t + sign * i;
+			if (p < 0 || p >= frames) return null;
+			Box place = new Box(fromC, toC, z, z + 1, p, p + 1);
+			if (isReadAhead(place)) return null;
+			if (missing(place) != null) return runAlongT(fromC, toC, z, p);
+		}
+		return null;
+	}
+
+	/** Whether the block read ahead holds a channel of this place (a box of one z and t). */
+	private boolean isReadAhead(Box place) {
+		if (aheadBlock == null) return false;
+		Box a = aheadBlock.box;
+		return a.c0 < place.c1 && place.c0 < a.c1 && a.holds(a.c0, place.z0, place.t0);
+	}
+
+	/** A thread doing work, started; null with none to spare: planes are then read when asked for. */
+	private static Thread startReader(Runnable work) {
+		Thread reader = new Thread(work, "PFV block read-ahead");   // not TiffReadAhead's "PFV read-ahead"
 		reader.setDaemon(true);
 		try {
 			reader.start();
+			return reader;
 		}
 		catch (Throwable e) {
-			return;   // no thread to spare: read it when asked for
+			return null;
 		}
-		// Read with the current and the previous block held: the one read ahead earlier gives way
+	}
+
+	/** Marks reader's read as the one under way, the block read ahead earlier giving way to it. This stack's lock held. */
+	private void beginReadAhead(Thread reader) {
 		aheadBlock = null;
+		makeRoom(0);
 		aheadThread = reader;
 		blockReads++;
 	}
 
-	/** The background thread's work: reads the block and offers it to the requests. */
-	private void readBlockAhead(int c, int t, int start, int end) {
-		Object[] planes = null;
-		boolean outOfMemory = false;
+	/** The background thread's work after jumps: reads the box if it is still planned when the user has stayed a while. */
+	private void readWhenStayed(Box b) {
+		synchronized (this) {
+			long pause = pauseMillis(), end = System.nanoTime() + pause * 1000000;
+			try {
+				for (long left = pause; planned == b && left > 0; left = (end - System.nanoTime()) / 1000000) wait(left);
+			}
+			catch (InterruptedException e) {
+				// nobody interrupts it; read now
+			}
+			if (planned != b) return;
+			planned = null;
+			if (aheadThread != null || !mayReadAhead(b.planes())) return;
+			beginReadAhead(Thread.currentThread());
+		}
+		readBoxAhead(b);
+	}
+
+	/** Forgets the box planned around a plane jumped to. */
+	private void cancelPlanned() {
+		if (planned == null) return;
+		planned = null;
+		notifyAll();   // its thread ends
+	}
+
+	/** The background thread's work: reads the box and offers it to the requests. */
+	private void readBoxAhead(Box b) {
+		Block block = null;
+		boolean outOfMemory = false, failed = false;
 		try {
-			planes = readBlock(c, t, start, end, false);
+			block = read(b, false);
 		}
 		catch (OutOfMemoryError e) {
 			// The planes read so far are dropped with the error
@@ -274,10 +698,12 @@ public class ParallelVirtualStack extends VirtualStack {
 		}
 		catch (Throwable e) {
 			// The read on request will report it
+			failed = true;
 		}
 		synchronized (this) {
 			if (outOfMemory) aheadFailed = true;
-			if (planes != null) aheadBlock = new Block(c, t, start, planes);
+			if (failed) failedAhead = b;
+			if (block != null) aheadBlock = block;
 			aheadThread = null;
 			notifyAll();
 		}
@@ -330,9 +756,10 @@ public class ParallelVirtualStack extends VirtualStack {
 		this.height = height;
 		this.depth = depth;
 		this.channels = (int) zarr.channels();
+		this.frames = (int) zarr.frames();
 		this.path = IJ.addSeparator(zarr.path);
 		this.bitDepth = zarr.displayBits();
-		nSlices = channels * depth * (int) zarr.frames();
+		nSlices = channels * depth * frames;
 		names = new String[Math.max(1, nSlices)];
 		labels = new String[Math.max(1, nSlices)];
 		Arrays.fill(names, "");

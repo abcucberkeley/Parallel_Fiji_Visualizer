@@ -4,6 +4,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
@@ -24,6 +25,7 @@ import org.junit.rules.TemporaryFolder;
 
 import ij.ImagePlus;
 import ij.ParallelVirtualStack;
+import ij.plugin.Duplicator;
 
 /**
  * The virtual stack reads the block after the current one (before it, when
@@ -85,8 +87,8 @@ public class VirtualStackReadAheadTest {
 		ParallelVirtualStack stack(ZarrImage zarr) {
 			return new ParallelVirtualStack(zarr, 0, 0, 0, W, H, (int) SHAPE[2]) {
 				@Override
-				protected Object[] readBlock(int c, int t, int start, int end, boolean showProgress) {
-					return probe(showProgress, () -> super.readBlock(c, t, start, end, showProgress));
+				protected Object[] readBox(int c0, int c1, int z0, int z1, int t0, int t1, boolean showProgress) {
+					return probe(showProgress, () -> super.readBox(c0, c1, z0, z1, t0, t1, showProgress));
 				}
 
 				@Override
@@ -100,8 +102,8 @@ public class VirtualStackReadAheadTest {
 		ParallelVirtualStack stack(TiffImage tiff) {
 			return new ParallelVirtualStack(tiff) {
 				@Override
-				protected Object[] readBlock(int c, int t, int start, int end, boolean showProgress) {
-					return probe(showProgress, () -> super.readBlock(c, t, start, end, showProgress));
+				protected Object[] readBox(int c0, int c1, int z0, int z1, int t0, int t1, boolean showProgress) {
+					return probe(showProgress, () -> super.readBox(c0, c1, z0, z1, t0, t1, showProgress));
 				}
 
 				@Override
@@ -402,5 +404,417 @@ public class VirtualStackReadAheadTest {
 		assertEquals("reads ahead", 0, probe.ahead.get());
 		assertEquals("block reads", 7, stack.getBlockReads());
 		assertFalse("a read-ahead thread was started", !readersAlive().isEmpty());
+	}
+
+	// --- The boxes read, on images described but not stored ---
+
+	/**
+	 * A stack of c channels, z slices and t time points of w x w 16-bit
+	 * planes whose reads are listed and give planes marked with their number,
+	 * in a heap of any size; reads of more than most planes run out of it.
+	 */
+	private final class Boxes {
+		final int w, c, z;
+		final List<int[]> boxes = Collections.synchronizedList(new ArrayList<int[]>());   // c0, c1, z0, z1, t0, t1, on request
+		final List<WeakReference<Object>> planes = Collections.synchronizedList(new ArrayList<WeakReference<Object>>());
+		final ParallelVirtualStack stack;
+		volatile int most = Integer.MAX_VALUE, broken = -1;   // the planes that fit in the heap; a plane that cannot be read
+		volatile long pause = 100;
+
+		Boxes(int w, final int c, final int z, int t, final long heap) throws Exception {
+			this.w = w;
+			this.c = c;
+			this.z = z;
+			File dir = tmp.newFolder();
+			ZarrFixture.writeV2ZstdMetadata(dir, new long[] { t, c, z, w, w }, new long[] { 1, 1, z, w, w }, "{\"_ARRAY_DIMENSIONS\": [\"t\", \"c\", \"z\", \"y\", \"x\"]}");
+			final int n = w * w;
+			stack = new ParallelVirtualStack(ZarrImage.open(dir), 0, 0, 0, w, w, z) {
+				@Override
+				protected Object[] readBox(int c0, int c1, int z0, int z1, int t0, int t1, boolean showProgress) {
+					boxes.add(new int[] { c0, c1, z0, z1, t0, t1, showProgress ? 1 : 0 });
+					Object[] p = new Object[(c1 - c0) * (z1 - z0) * (t1 - t0)];
+					if (p.length > most) throw new OutOfMemoryError("test");
+					int bc = broken % c, bz = broken / c % z, bt = broken / c / z;
+					if (broken >= 0 && bc >= c0 && bc < c1 && bz >= z0 && bz < z1 && bt >= t0 && bt < t1) throw new IllegalStateException("a chunk that cannot be read");
+					int i = 0;
+					for (int ti = t0; ti < t1; ti++)
+						for (int zi = z0; zi < z1; zi++)
+							for (int ci = c0; ci < c1; ci++) {
+								short[] plane = new short[n];
+								plane[0] = (short) (ci + c * (zi + z * ti));
+								planes.add(new WeakReference<Object>(plane));
+								p[i++] = plane;
+							}
+					return p;
+				}
+
+				@Override
+				protected long pauseMillis() {
+					return pause;
+				}
+
+				@Override
+				protected long maxHeapBytes() {
+					return heap;
+				}
+
+				@Override
+				protected long freeHeapBytes() {
+					return Long.MAX_VALUE / 4;
+				}
+			};
+			ask(0, 0, 0);
+		}
+
+		void ask(int ci, int zi, int ti) {
+			int i = ci + c * (zi + z * ti);
+			assertEquals("c" + ci + " z" + zi + " t" + ti, (short) i, pixels(stack, i + 1)[0]);
+		}
+
+		/** The boxes read since the last call, as text. */
+		String read() {
+			StringBuilder s = new StringBuilder();
+			synchronized (boxes) {
+				for (int[] b : boxes) s.append(b[6] == 1 ? "" : "ahead ").append("c").append(b[0]).append("-").append(b[1] - 1)
+					.append(" z").append(b[2]).append("-").append(b[3] - 1).append(" t").append(b[4]).append("-").append(b[5] - 1).append("; ");
+				boxes.clear();
+			}
+			return s.toString();
+		}
+
+		int alive() throws InterruptedException {
+			int alive = Integer.MAX_VALUE;
+			for (int i = 0; i < 5; i++) {
+				System.gc();
+				Thread.sleep(10);
+				int now = 0;
+				synchronized (planes) {
+					for (WeakReference<Object> p : planes) if (p.get() != null) now++;
+				}
+				alive = Math.min(alive, now);
+			}
+			return alive;
+		}
+	}
+
+	/** The first jump reads a block, as the start of a scroll does; more in a row a plane each, and its block once the user stays. */
+	@Test
+	public void jumpsInARowReadSinglePlanes() throws Exception {
+		Boxes b = new Boxes(4, 1, 256, 1, 1L << 30);
+		assertEquals("c0-0 z0-15 t0-0; ", b.read());
+		b.ask(0, 100, 0);
+		assertEquals("c0-0 z96-111 t0-0; ", b.read());
+		b.ask(0, 200, 0);
+		assertTrue("read-ahead threads still running", readersEnd());
+		assertEquals("c0-0 z200-200 t0-0; ahead c0-0 z192-207 t0-0; ", b.read());
+		b.ask(0, 201, 0);   // held; scrolling on reads ahead at once
+		assertTrue("read-ahead threads still running", readersEnd());
+		assertEquals("ahead c0-0 z208-223 t0-0; ", b.read());
+
+		// With nothing read ahead no block would follow: blocks as before
+		b = new Boxes(4, 1, 256, 1, 1L << 30);
+		b.stack.setReadAhead(false);
+		b.read();
+		b.ask(0, 100, 0);
+		b.ask(0, 200, 0);
+		b.ask(0, 50, 0);
+		assertEquals("c0-0 z96-111 t0-0; c0-0 z192-207 t0-0; c0-0 z48-63 t0-0; ", b.read());
+	}
+
+	/** One plane of a time point takes its chunks whole: a step in time reads that one, and the runs grow with the travel. */
+	@Test
+	public void stepsInTimeStartSmall() throws Exception {
+		Boxes b = new Boxes(4, 1, 256, 40, 1L << 30);
+		b.ask(0, 100, 0);
+		b.read();
+		b.ask(0, 100, 1);
+		assertTrue("read-ahead threads still running", readersEnd());
+		assertEquals("c0-0 z100-100 t1-1; ", b.read());
+		for (int t = 2; t < 20; t++) {
+			b.ask(0, 100, t);
+			assertTrue("read-ahead threads still running", readersEnd());
+		}
+		assertEquals("c0-0 z100-100 t2-3; ahead c0-0 z100-100 t4-7; ahead c0-0 z100-100 t8-15; ahead c0-0 z100-100 t16-31; ahead c0-0 z100-100 t32-39; ", b.read());
+	}
+
+	/** However small the heap, no more is kept than the rule says: three blocks, or two of every channel within an eighth of the heap. */
+	@Test
+	public void keepsWithinItsShareOfTheHeap() throws Exception {
+		final int w = 32;
+		final long eighth = w * w * 2;   // a heap whose eighth holds one plane, times:
+		//            channels, planes in an eighth of the heap, planes kept at most
+		for (int[] s : new int[][] { { 3, 1, 3 }, { 3, 2, 6 }, { 2, 4, 12 }, { 3, 24, 48 }, { 40, 24, 48 }, { 7, 100, 100 }, { 4, 1000, 144 }, { 40, 1000, 272 }, { 1, 1000, 48 } }) {
+			Boxes b = new Boxes(w, s[0], 64, 2, 8 * eighth * s[1]);
+			String what = s[0] + " channels, " + s[1] + " planes in an eighth of the heap: ";
+			// One channel with its block read ahead, then all of them
+			for (int z = 0; z < 20; z++) b.ask(0, z, 1);
+			assertTrue("read-ahead threads still running", readersEnd());
+			for (int c = 0; c < s[0]; c++) b.ask(c, 19, 1);
+			assertTrue("read-ahead threads still running", readersEnd());
+			int first = b.alive();
+			for (int c = 0; c < s[0]; c++) b.ask(c, 20, 1);
+			first = Math.max(first, b.alive());
+			assertTrue(what + first + " planes kept after one channel, then all", first <= s[2] + 1);
+			for (int z = 0; z < 64; z++) {
+				for (int c = 0; c < s[0]; c++) b.ask(c, z, 0);
+				b.ask(0, 0, 0);
+				if (z % 21 != 20) continue;
+				assertTrue("read-ahead threads still running", readersEnd());
+				int alive = b.alive();
+				assertTrue(what + alive + " planes kept after slice " + z, alive <= s[2] + 1);   // and plane 1
+			}
+		}
+	}
+
+	/** Planes that take whole regions of the heap (G1's, for arrays of more than half a one) are counted by those. */
+	@Test
+	public void largePlanesAreCountedAsTheHeapTheyTake() throws Exception {
+		int w = (int) Math.sqrt((HeapFit.REGION > 0 ? HeapFit.REGION : 1 << 21) / 4) + 2;   // 16-bit planes of just over half a region
+		long need = HeapFit.needed(1, 2L * w * w);
+		Boxes b = new Boxes(w, 8, 64, 1, 8 * 64 * need);
+		for (int z = 0; z < 24; z++) {
+			for (int c = 0; c < 8; c++) b.ask(c, z, 0);
+			settled();
+		}
+		int alive = b.alive();
+		assertTrue(alive + " planes kept, of 64 an eighth of the heap takes", alive <= 64 + 1);   // and plane 1
+		assertTrue("the channels were not read together: " + b.boxes.size() + " reads", b.boxes.size() < 24);
+	}
+
+	/** A plane held is one array however often it is asked for, though two blocks hold it, and keeps the user's changes. */
+	@Test
+	public void aPlaneHeldTwiceIsOneArray() throws Exception {
+		// Read alone after jumps or steps in time, then with the block around it (after a stay, or for the slice beside it)
+		int[][][] ways = { { { 60, 0 }, { 120, 0 }, { 200, 0 } }, { { 200, 0 }, { 200, 1 }, { 200, 2 } } };
+		for (int[][] way : ways) {
+			Boxes b = new Boxes(4, 1, 256, 8, 1L << 30);
+			for (int[] zt : way) {
+				b.ask(0, zt[0], zt[1]);
+				if (zt != way[2]) continue;
+				int n = 1 + zt[0] + 256 * zt[1];
+				Object shown = b.stack.getPixels(n);
+				((short[]) shown)[5] = 77;
+				settled();
+				b.ask(0, zt[0] + 1, zt[1]);
+				settled();
+				for (int i = 0; i < 6; i++) {
+					assertSame("request " + i + " for the plane", shown, b.stack.getPixels(n));
+					settled();
+				}
+				b.ask(0, zt[0] + 2, zt[1]);
+				settled();
+				ImagePlus imp = new ImagePlus("held", b.stack);
+				for (int i = 0; i < 4; i++) {
+					ImagePlus copy = new Duplicator().run(imp, n, n);
+					assertEquals("the change in duplicate " + i, 77, ((short[]) copy.getProcessor().getPixels())[5]);
+					settled();
+				}
+			}
+		}
+	}
+
+	/** Blocks that do not fit in the heap are halved for good, down to one plane; one plane that does not fit is an error. */
+	@Test
+	public void requestsOutOfMemoryReadSmallerBlocks() throws Exception {
+		for (int most : new int[] { 20, 6, 3, 1 }) {
+			Boxes b = new Boxes(4, 3, 64, 1, 1L << 30);
+			b.stack.setReadAhead(false);
+			b.most = most;
+			for (int z = 0; z < 64; z++)
+				for (int c = 0; c < 3; c++) b.ask(c, z, 0);
+			b.read();
+			b.ask(1, 10, 0);
+			for (int c = 0; c < 3; c++) b.ask(c, 40, 0);
+			assertFalse("nothing was read", b.boxes.isEmpty());
+			for (int[] box : b.boxes) assertTrue("a read of more than the " + most + " planes that fit", (box[1] - box[0]) * (box[3] - box[2]) <= most);
+			b.most = 0;
+			try {
+				b.ask(1, 25, 0);
+			}
+			catch (OutOfMemoryError e) {
+				b.most = most;
+				b.ask(1, 25, 0);
+				continue;
+			}
+			throw new AssertionError("a plane that does not fit was read");
+		}
+	}
+
+	private static void settled() throws InterruptedException {
+		assertTrue("read-ahead threads still running", readersEnd());
+	}
+
+	/** Only the channels asked for are read: two of four in one read, two far apart one by one. */
+	@Test
+	public void onlyTheChannelsAskedForAreRead() throws Exception {
+		Boxes b = new Boxes(4, 4, 64, 1, 1L << 30);
+		b.read();
+		for (int z = 32; z < 64; z++)
+			for (int c = 1; c < 3; c++) {
+				b.ask(c, z, 0);
+				settled();
+			}
+		assertEquals("c1-1 z32-47 t0-0; c2-2 z32-47 t0-0; ahead c1-2 z48-63 t0-0; ", b.read());
+
+		// From the slice first shown on: channel 0, asked for on opening, is not read ahead with them
+		b = new Boxes(4, 4, 64, 1, 1L << 30);
+		b.read();
+		for (int z = 0; z < 32; z++)
+			for (int c = 1; c < 3; c++) {
+				b.ask(c, z, 0);
+				settled();
+			}
+		assertEquals("c1-1 z0-15 t0-0; c2-2 z0-15 t0-0; ahead c1-2 z16-31 t0-0; ahead c1-2 z32-47 t0-0; ", b.read());
+
+		b = new Boxes(4, 40, 64, 1, 1L << 30);
+		b.read();
+		for (int z = 32; z < 64; z++)
+			for (int c = 0; c < 40; c += 39) {
+				b.ask(c, z, 0);
+				settled();
+			}
+		assertEquals("c0-0 z32-47 t0-0; c39-39 z32-47 t0-0; c0-0 z48-63 t0-0; c39-39 z48-63 t0-0; ", b.read());
+	}
+
+	/** Two channels of planes too large to keep two whole blocks of both: a whole block of each, no slice read twice. */
+	@Test
+	public void twoChannelsOfLargePlanesReadWholeBlocks() throws Exception {
+		final int w = 32;
+		Boxes b = new Boxes(w, 2, 64, 1, 8L * 24 * w * w * 2);
+		for (int z = 0; z < 64; z++)
+			for (int c = 0; c < 2; c++) {
+				b.ask(c, z, 0);
+				settled();
+			}
+		// Two of four, from the slice first shown on
+		Boxes f = new Boxes(w, 4, 64, 1, 8L * 24 * w * w * 2);
+		f.read();
+		for (int z = 0; z < 64; z++)
+			for (int c = 1; c < 3; c++) {
+				f.ask(c, z, 0);
+				settled();
+			}
+		assertEquals("reads of two channels of four", 8, f.boxes.size());
+		StringBuilder expected = new StringBuilder();
+		for (int z = 0; z < 64; z += 16)
+			for (int c = 0; c < 2; c++) expected.append("c" + c + "-" + c + " z" + z + "-" + (z + 15) + " t0-0; ");
+		assertEquals(expected.toString(), b.read());
+	}
+
+	/** Pixels changed in slice 1 go when its block does, as any other slice's, however often it was asked for. */
+	@Test
+	public void sliceOneIsDroppedLikeTheOthers() throws Exception {
+		Boxes b = new Boxes(4, 1, 256, 1, 1L << 30);
+		for (int i = 0; i < 4; i++) {
+			for (int z = 90; z < 200; z++) b.ask(0, z, 0);
+			settled();
+			b.ask(0, 0, 0);
+		}
+		pixels(b.stack, 1)[5] = 77;
+		assertEquals("a change was lost at once", 77, pixels(b.stack, 1)[5]);
+		for (int z = 90; z < 200; z++) b.ask(0, z, 0);
+		settled();
+		assertEquals("a change stayed", 0, pixels(b.stack, 1)[5]);
+	}
+
+	/** A block that cannot be read ahead is not tried again before a plane of it is asked for. */
+	@Test
+	public void aBlockThatCannotBeReadIsTriedAheadOnce() throws Exception {
+		for (int c : new int[] { 1, 3 }) {
+			Boxes b = new Boxes(4, c, 64, 1, 1L << 30);
+			b.broken = c * 40;
+			for (int z = 0; z < 32; z++)
+				for (int ci = 0; ci < c; ci++) {
+					b.ask(ci, z, 0);
+					settled();
+				}
+			String all = " c0-" + (c - 1);
+			assertEquals((c == 1 ? "c0-0 z0-15 t0-0; " : "c0-0 z0-15 t0-0; c1-1 z0-15 t0-0; c2-2 z0-15 t0-0; ")
+				+ "ahead" + all + " z16-31 t0-0; ahead" + all + " z32-47 t0-0; ", b.read());
+		}
+	}
+
+	/** Channels held already are not read again with the others. */
+	@Test
+	public void channelsHeldAreNotReadAgain() throws Exception {
+		Boxes b = new Boxes(4, 3, 64, 1, 1L << 30);
+		for (int z = 0; z < 15; z++) {
+			b.ask(0, z, 0);
+			settled();
+		}
+		for (int c = 0; c < 3; c++) b.ask(c, 15, 0);
+		settled();
+		b.read();
+		b.stack.setReadAhead(false);
+		b.ask(0, 16, 0);
+		assertEquals("", b.read());
+		b.ask(1, 16, 0);
+		b.ask(2, 16, 0);
+		assertEquals("c1-2 z16-31 t0-0; ", b.read());
+	}
+
+	/** The block planned around a plane jumped to is not read once the user has moved on. */
+	@Test
+	public void movingOnCancelsThePlannedRead() throws Exception {
+		Boxes b = new Boxes(4, 1, 256, 1, 1L << 30);
+		b.pause = 60000;   // longer than readersEnd() waits: the thread ends in time only if it is told to
+		b.ask(0, 100, 0);
+		b.ask(0, 200, 0);
+		assertFalse("nothing was planned", readersAlive().isEmpty());
+		b.read();
+		b.pause = 0;
+		b.ask(0, 104, 0);   // held
+		settled();
+		assertFalse("the block around the plane left was read", b.read().contains("z192-207"));
+	}
+
+	/** At the last z the first block of the next time point is read ahead, for commands that walk the stack. */
+	@Test
+	public void walkingReadsOnIntoTheNextTimePoint() throws Exception {
+		for (int c : new int[] { 1, 3 }) {
+			Boxes b = new Boxes(4, c, 24, 4, 1L << 30);
+			for (int t = 0; t < 4; t++)
+				for (int z = 0; z < 24; z++)
+					for (int ci = 0; ci < c; ci++) {
+						b.ask(ci, z, t);
+						settled();
+					}
+			int onRequest = 0;
+			for (int[] box : b.boxes) onRequest += box[6];
+			assertEquals(c + " channels: reads on request: " + b.read(), c, onRequest);
+		}
+	}
+
+	/** Two threads asking at once, a composite's walk and a time slider or the same walk elsewhere: the planes of the file, one read at a time. */
+	@Test
+	public void twoThreadsAtOnce() throws Exception {
+		final Probe probe = new Probe();
+		final ParallelVirtualStack stack = probe.stack(zarr());
+		stack.setMaxBlockPlanes(4);
+		final AtomicReference<Throwable> error = new AtomicReference<Throwable>();
+		Thread[] threads = new Thread[2];
+		for (int i = 0; i < 2; i++) {
+			final int who = i;
+			threads[i] = new Thread(() -> {
+				try {
+					for (int round = 0; round < 30; round++)
+						for (int k = 1; k <= 28; k++) {
+							int n = who == 0 ? k : round % 2 == 0 ? 29 - k : 1 + (k * 14 + k / 2) % 28;
+							assertArrayEquals("plane " + n, expected(true, n), pixels(stack, n));
+						}
+				}
+				catch (Throwable e) {
+					error.set(e);
+				}
+			});
+			threads[i].start();
+		}
+		for (Thread t : threads) {
+			t.join(120000);
+			assertFalse("a request did not end", t.isAlive());
+		}
+		if (error.get() != null) throw new AssertionError(error.get());
+		assertTrue("read-ahead threads still running", readersEnd());
+		assertEquals("reads that overlapped", 0, probe.overlaps.get());
 	}
 }

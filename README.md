@@ -70,7 +70,8 @@ axes, so give one per number of axes, separated by commas: `yxz, tzyxc`.
 TIFF and Zarr images that do not fit in Fiji's memory (**Edit › Options ›
 Memory & Threads**) open as virtual stacks, which read a block of planes at a
 time as they are shown, and read the next block ahead while you scroll or play
-them. The plugin counts what an image really needs in Java's memory (large
+them. For a Zarr the block follows what you do: along z, along time, or the
+channels shown together for a composite. The plugin counts what an image really needs in Java's memory (large
 planes can take up to twice their size) beside the images already open, and a
 line in the **Log** window says when an image opens as a virtual stack, and
 why. If memory runs short while an image is being read, it opens as a virtual

@@ -58,7 +58,7 @@ import ij.WindowManager;
  * every plane and throws {@link DoesNotFit}, and the image opens as a virtual
  * stack.
  */
-final class HeapFit {
+public final class HeapFit {
 
 	/** G1's region size, or 0 for other collectors (whose arrays take their own size). */
 	static final long REGION = region();
@@ -180,7 +180,7 @@ final class HeapFit {
 	// --- Size ---
 
 	/** The heap that planes of planeBytes each take in this JVM. */
-	static long needed(long planes, long planeBytes) {
+	public static long needed(long planes, long planeBytes) {
 		return needed(planes, planeBytes, REGION, HEADER);
 	}
 
