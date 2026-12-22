@@ -172,7 +172,9 @@ public class PRT {
 		}
 		else {
 			FileInfo fileInfo = new FileInfo();
-			fileInfo.directory = f.getParent();
+			// (with a separator at its end, as ImageJ writes it: it tells
+			// by this path that a virtual stack is saved over its own file)
+			fileInfo.directory = IJ.addSeparator(f.getAbsoluteFile().getParent());
 			fileInfo.fileName = f.getName();
 			imp.setFileInfo(fileInfo);
 			if(tiff.isSigned() && tiff.bits == 16) imp.getLocalCalibration().setSigned16BitCalibration();
@@ -214,9 +216,9 @@ public class PRT {
 		}
 	}
 
-	/** The Log's line for an image whose description could not be read for want of memory. */
+	/** The Log's line for an image whose description could not be read for want of memory (a damaged file can ask for any amount). */
 	static String withoutMetadata(String name) {
-		return name + ": opened without its metadata (channels, calibration, labels, Info), which Fiji's memory was too short to read";
+		return name + ": opened without its metadata (channels, calibration, labels, Info): Fiji's memory was too short to read it, or the file is damaged";
 	}
 
 	/** The pixels, or null when they do not fit any more. */

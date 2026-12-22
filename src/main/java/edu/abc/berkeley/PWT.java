@@ -23,6 +23,7 @@ import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
 import ij.ParallelVirtualStack;
+import ij.VirtualStack;
 import ij.WindowManager;
 import ij.io.FileInfo;
 import ij.io.SaveDialog;
@@ -228,12 +229,68 @@ public class PWT {
 	}
 
 	/**
+	 * Refuses to save a virtual stack over what its planes are read from, for
+	 * a save that writes into target itself rather than beside it: that would
+	 * be emptied or overwritten while planes of it are still to be read, and
+	 * lost. (ImageJ refuses its own way of writing the file's path only, not
+	 * one with other capitals or through a link.) A Zarr array is also refused
+	 * a folder it is in, such as its OME-Zarr group's.
+	 */
+	static void refuseOwnSource(ImagePlus imp, File target) {
+		ImageStack stack = imp.getStack();
+		if(!stack.isVirtual() || !target.exists()) return;
+		boolean own = false;
+		if(stack instanceof ParallelVirtualStack && ((ParallelVirtualStack) stack).source() != null)
+			own = isOrIsIn(new File(((ParallelVirtualStack) stack).source()), target);
+		else {
+			FileInfo info = imp.getOriginalFileInfo();
+			own = info != null && info.directory != null && !info.directory.isEmpty() && info.fileName != null && !info.fileName.isEmpty()
+				&& isOrIsIn(new File(info.directory, info.fileName), target);
+			if(!own && stack instanceof VirtualStack) own = isFileOf((VirtualStack) stack, target);
+		}
+		if(own) throw new RuntimeException("Could not save " + target.getName() + ": the image is a virtual stack that is read\n"
+			+ "from there as it is shown and saved, and would be lost; choose another name");
+	}
+
+	/** Whether target is one of the files of a folder that the stack shows. */
+	private static boolean isFileOf(VirtualStack stack, File target) {
+		try {
+			String folder = stack.getDirectory(), last = null;
+			for(int i = 1, n = stack.getSize(); folder != null && i <= n; i++) {
+				String name = stack.getFileName(i);
+				// (the slices of one file have one name: looked at once)
+				if(name == null || name.equals(last)) continue;
+				last = name;
+				if(name.equalsIgnoreCase(target.getName()) && isOrIsIn(new File(folder, name), target)) return true;
+			}
+		}
+		catch(RuntimeException e) {
+			// (a stack of no files has no names to give)
+		}
+		return false;
+	}
+
+	/** Whether target, which exists, is source or a folder that source is in, whatever way either is spelled. */
+	private static boolean isOrIsIn(File source, File target) {
+		try {
+			if(Files.isSameFile(source.toPath(), target.toPath())) return true;
+			for(Path p = source.toPath().toRealPath(); p != null; p = p.getParent())
+				if(Files.isSameFile(p, target.toPath())) return true;
+			return false;
+		}
+		catch(IOException | RuntimeException e) {
+			// (gone, or it cannot be looked at)
+			return source.getAbsoluteFile().equals(target.getAbsoluteFile());
+		}
+	}
+
+	/**
 	 * Saves as ImageJ's FileSaver does (see ImageJTiffWriter). A file it could
-	 * not complete is removed, unless it was there before (ImageJ refuses to
-	 * save a virtual stack over its own file).
+	 * not complete is removed, unless it was there before.
 	 */
 	private static void saveWithImageJ(ImagePlus imp, String fileName) {
 		File file = new File(fileName);
+		refuseOwnSource(imp, file);
 		boolean existed = file.exists();
 		boolean saved = false;
 		try {

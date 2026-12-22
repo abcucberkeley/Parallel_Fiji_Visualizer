@@ -1052,6 +1052,11 @@ public class ParallelVirtualStack extends VirtualStack {
 	public void trim() {
 	}
 	
+	/** The TIFF file or the Zarr array's folder that the planes are read from, or null for the files of a folder (see getFileName). */
+	public String source() {
+		return tiff != null ? tiff.path : zarr != null ? zarr.path : null;
+	}
+
 	/** Returns the path to the directory containing the images. */
 	@Override
 	public String getDirectory() {

@@ -131,7 +131,7 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
   Intel Macs are not supported. A jar built from a clone holds the natives of its own system only.
 - Saves write under a temporary name next to the chosen one and rename it when complete, except these: ImageJ's
   format (above) goes straight to the chosen file, and Save as Zarr into a folder that already holds an array
-  writes in place, so a failed save leaves it partly overwritten.
+  writes in place, so a failed save leaves it partly overwritten. Both refuse a virtual stack's own source.
 - A missing or unloadable native library raises `UnsatisfiedLinkError` with what was looked for and where.
 - An ImageJ stack whose file is shorter than its slices (`images=` in its description) opens the slices the file
   holds whole, as ImageJ does, with a line in the Log; one that holds no whole slice does not open.
@@ -165,8 +165,8 @@ mvn -B -ntp clean package        # Java only: a jar without natives; tests that 
 mvn process-classes -Pnative     # natives only, for IDE runs (after mvn clean, run it again)
 ```
 
-- Costs on 24 cores: the first `-Pnative` build 80 to 87 s (empty Maven repository), a repeat 22 to 27 s, the
-  Java-only build 6 to 21 s; largest process 1.2 to 1.4 GB; `target` about 200 MB, the Maven repository 70 MB.
+- Costs on 24 cores: the first `-Pnative` build 155 s (empty Maven repository), a repeat 106 s (tests: 80 s), the
+  Java-only build 20 s; largest process 1.5 to 1.6 GB; `target` about 200 MB, the Maven repository 70 MB.
 - `mvn clean` also deletes the native build tree (`target/native-build`): the next `-Pnative` build fetches
   and builds the dependencies again. Without `clean`, a Java-only `package` reuses natives staged before.
 - The native build is an unlimited parallel build (`cmake --build --parallel`): it takes every core it can.
@@ -182,7 +182,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the
   suite passes with `-Pnative`. There is no linter or formatter: keep the surrounding code's style.
 - The suite needs no display; unset `DISPLAY` when running it remotely (an unreachable X server fails 6 tests).
-- Without `-Pnative` the Java-only tests run and those that need the natives skip (142 run, 65 of them skipped,
+- Without `-Pnative` the Java-only tests run and those that need the natives skip (143 run, 66 of them skipped,
   on Linux); `-Dpfv.requireNatives=true` makes the latter fail instead. Commits still need the `-Pnative` suite.
 - CI checks the staged natives after zipping them: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (and the other checks in `.github/scripts/`).

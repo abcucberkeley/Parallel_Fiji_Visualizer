@@ -219,7 +219,7 @@ public class TiffReadTest {
 		ImagePlus imp = new PRT(big, false).getImp();
 		FileInfo fi = imp.getOriginalFileInfo();
 		assertEquals("big.tif", fi.fileName);
-		assertEquals(tmp.getRoot().getPath(), fi.directory);
+		assertEquals(tmp.getRoot().getAbsolutePath() + File.separator, fi.directory);
 		assertEquals(3, imp.getStackSize());
 		assertArrayEquals(TiffFixture.plane(W, H, 2, 0), (short[]) imp.getStack().getPixels(3));
 

@@ -204,7 +204,7 @@ public class PathCharactersTest {
 	/** A path holding a NUL character names no file (C would end it there, at another file). */
 	@Test
 	public void pathsWithNulAreRefused() throws Exception {
-		File f = TiffFixture.write(new File(folder(), "nul.tif"), new Layout(16, 1, 1).oneBlock(false));
+		File f = TiffFixture.write(new File(folder(), "one.tif"), new Layout(16, 1, 1).oneBlock(false));
 		try {
 			new ParallelReadNative().getTiffInfo(f.getPath() + "\u0000.ignored");
 			fail("read a path holding a NUL character");

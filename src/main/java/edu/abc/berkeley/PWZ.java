@@ -123,6 +123,7 @@ public class PWZ {
 		// folder, as Windows renames: refused before anything is written)
 		if(dir.exists() && !dir.isDirectory()) throw new RuntimeException("Could not save " + dir.getName()
 			+ ": a file of that name is in the way; choose another name");
+		PWT.refuseOwnSource(imp, dir);
 		boolean hyperstack = c > 1 || t > 1;
 		long plane = (long)w*h, planeBytes = plane*(bits/8);
 		long[] shape, chunks;

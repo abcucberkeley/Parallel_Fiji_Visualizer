@@ -137,6 +137,12 @@ threads convert and write. ImageJ's writer does it all for images under 512 MB,
 FFTs, plots, and images ImageJ saves as 48-bit color, or if the ImageJ that
 Fiji runs is found to write a different file.
 
+A virtual stack is read while it is saved. So the saves that write straight to
+the file or folder you chose (as ImageJ's own, and Save as Zarr into a folder
+that already holds something) refuse the one the stack is read from, and the
+folder of its OME-Zarr image. Up to 1.6.4 such a save could destroy the
+original.
+
 ### Saving as Zarr
 **Save as Zarr** writes a Zarr v2 array in MATLAB's axis order, as PetaKit5D
 does: (y, x, z), or (y, x, z, c, t) for a hyperstack, with the axis names
