@@ -20,12 +20,15 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.stream.IntStream;
+import java.util.zip.Deflater;
 
 import org.junit.After;
 import org.junit.Before;
@@ -61,6 +64,7 @@ public class MemoryFallbackTest {
 	private static final int W = 16, H = 12;
 	private static final String FORCE_VIRTUAL = "pfv.forceVirtual";
 	private static final long MB = 1 << 20;
+	private static final int MB_ARRAY = 1 << 20;
 
 	@Rule
 	public TemporaryFolder tmp = new TemporaryFolder();
@@ -84,6 +88,7 @@ public class MemoryFallbackTest {
 		HeapFit.heapForTests = -1;
 		HeapFit.failAtForTests = -1;
 		HeapFit.allocatedForTests = null;
+		HeapFit.refusedForTests = null;
 		System.clearProperty(FORCE_VIRTUAL);
 		Thread.setDefaultUncaughtExceptionHandler(handler);
 		assertEquals("threads died", new ArrayList<String>(), new ArrayList<String>(deaths));
@@ -495,6 +500,308 @@ public class MemoryFallbackTest {
 		assertFalse("did not open into memory once the others were dropped", again.getStack().isVirtual());
 	}
 
+	/** Opening many small images, all kept, looks at none of those opened before for each. */
+	@Test
+	public void manySmallImagesAreCountedWithoutLookingAtEach() throws Exception {
+		collectAll();
+		HeapFit.collect();
+		int files = 3000;
+		long before = HeapFit.tracked(), each = HeapFit.needed(1, 2000), looked;
+		synchronized (HeapFit.class) {
+			looked = HeapFit.lookedAtForTests;
+		}
+		Object[] kept = new Object[files];
+		for (int i = 0; i < files; i++) {
+			HeapFit.Claim c = HeapFit.claim(1, 2000);
+			assertNotNull(c);
+			kept[i] = HeapFit.shortPlanes(1, 1000);
+			c.release();
+		}
+		synchronized (HeapFit.class) {
+			assertEquals("allocations looked at", 0, HeapFit.lookedAtForTests - looked);
+		}
+		assertEquals("heap counted", files * each, HeapFit.tracked() - before);
+		assertEquals(files, kept.length);
+		kept = null;
+		HeapFit.collect();
+		assertTrue("still counted: " + (HeapFit.tracked() - before), HeapFit.tracked() <= before);
+	}
+
+	/** An image that fits only once another's planes, just dropped, are collected fits every time. */
+	@Test
+	public void imageThatFitsOnlyAfterACollectionOpensIntoMemory() throws Exception {
+		long bytes = 64 << 10, need = HeapFit.needed(400, bytes), headroom = HeapFit.headroom(400, bytes);
+		collectAll();
+		HeapFit.collect();
+		long before = HeapFit.tracked();
+		HeapFit.heapForTests = HeapFit.held() + before + need + need / 2 + headroom;
+		for (int i = 0; i < 25; i++) {
+			// An image in 400 allocations, as many as its planes, closed when the next is opened
+			Object[] image = new Object[400];
+			for (int k = 0; k < image.length; k++) image[k] = HeapFit.shortPlanes(1, bytes / 2);
+			assertFalse("fits beside the one open", HeapFit.fits(400, bytes));
+			assertNull("claimed beside the one open", HeapFit.claim(400, bytes));
+			assertEquals(400, image.length);
+			image = null;
+			HeapFit.Claim c = HeapFit.claim(400, bytes);
+			assertNotNull("time " + i + ": does not fit once the other is dropped", c);
+			c.release();
+			assertTrue("time " + i + ": still counted", HeapFit.tracked() <= before);
+		}
+	}
+
+	/**
+	 * Allocations dropped count no longer when the plugin's collection returns,
+	 * though the JVM is still queueing their references then (many here, so
+	 * that it takes a while).
+	 */
+	@Test
+	public void droppedPlanesCountNoLongerRightAfterACollection() throws Exception {
+		collectAll();
+		HeapFit.collect();
+		long before = HeapFit.tracked();
+		for (int i = 0; i < 5; i++) {
+			Object[] many = new Object[50_000];
+			for (int k = 0; k < many.length; k++) many[k] = HeapFit.bytePlanes(1, 1);
+			assertEquals(50_000 * HeapFit.needed(1, 1), HeapFit.tracked() - before);
+			assertEquals(50_000, many.length);
+			many = null;
+			HeapFit.collect();
+			long left = HeapFit.tracked() - before;
+			assertTrue("time " + i + ": still counted: " + left, left <= 0);
+		}
+	}
+
+	/**
+	 * Whichever way threads' collections overlap, each finds its own garbage
+	 * gone when its call returns; also while other threads are in JNI critical
+	 * sections most of the time (as a read of planes is; here Deflater is),
+	 * when the JVM does not run a System.gc() it is asked for. There it may be
+	 * left only if none ran for the quarter of a second that a call waits.
+	 */
+	@Test
+	public void eachThreadsGarbageIsGoneAfterItsCollection() throws Exception {
+		org.junit.Assume.assumeTrue("full collections are not counted", HeapFit.FULL != null);
+		for (int pinning : new int[] { 0, 2 }) {
+			AtomicBoolean done = new AtomicBoolean();
+			AtomicInteger left = new AtomicInteger(), asked = new AtomicInteger(), notRun = new AtomicInteger();
+			List<Throwable> failed = Collections.synchronizedList(new ArrayList<Throwable>());
+			List<Thread> threads = new ArrayList<Thread>();
+			for (int t = 0; t < pinning; t++) {
+				threads.add(new Thread(() -> {
+					byte[] in = new byte[MB_ARRAY], out = new byte[2 * MB_ARRAY];
+					new java.util.Random(1).nextBytes(in);
+					while (!done.get()) {
+						Deflater d = new Deflater(1);
+						d.setInput(in);
+						d.finish();
+						d.deflate(out);
+						d.end();
+					}
+				}));
+			}
+			CountDownLatch collecting = new CountDownLatch(6);
+			for (int t = 0; t < 6; t++) {
+				final int seed = t;
+				threads.add(new Thread(() -> {
+					java.util.Random random = new java.util.Random(seed);
+					try {
+						for (int i = 0; i < 30; i++) {
+							WeakReference<Object> mine = new WeakReference<Object>(new byte[100_000]);
+							if (random.nextBoolean()) LockSupport.parkNanos(random.nextInt(6_000_000));
+							long before = HeapFit.FULL.getCollectionCount(), start = System.nanoTime();
+							HeapFit.collect();
+							asked.incrementAndGet();
+							// Only when the JVM ran no collection for the whole wait may it still be there
+							boolean none = HeapFit.FULL.getCollectionCount() == before && System.nanoTime() - start > 250_000_000L;
+							if (mine.get() != null && !none) left.incrementAndGet();
+							if (none) notRun.incrementAndGet();
+						}
+					}
+					catch (Throwable e) {
+						failed.add(e);
+					}
+					collecting.countDown();
+				}));
+			}
+			for (Thread t : threads) t.start();
+			assertTrue("the threads did not end in 120 s", collecting.await(120, TimeUnit.SECONDS));
+			done.set(true);
+			for (Thread t : threads) t.join(10_000);
+			assertEquals(new ArrayList<Throwable>(), failed);
+			assertEquals("own garbage left after " + asked + " collections beside " + pinning + " threads in critical sections", 0, left.get());
+			if (pinning == 0) assertEquals("collections the JVM did not run", 0, notRun.get());
+		}
+	}
+
+	/**
+	 * The plugin's collection leaves the JVM's flag as the user had it, whatever happens meanwhile
+	 * (that it leaves the heap its size shows in {@link #heapThatRunsShortForRealLeavesFijiRunning}:
+	 * the heap of the tests' own JVM does not change).
+	 */
+	@Test
+	public void collectionLeavesTheFlagAsItWas() throws Exception {
+		org.junit.Assume.assumeTrue("full collections are not counted", HeapFit.FULL != null);
+		String flag = "MaxHeapFreeRatio", user = HeapFit.vmOption(flag);
+		org.junit.Assume.assumeTrue("the flag is not known", user != null);
+		assertFalse("the flag is 100 before", user.equals("100"));
+		// The user's own value comes back, not the JVM's default
+		Object diagnostic = java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class);
+		((com.sun.management.HotSpotDiagnosticMXBean) diagnostic).setVMOption(flag, "83");
+		try {
+			HeapFit.collect();
+			assertEquals("83", HeapFit.vmOption(flag));
+			// The JVM does not let it be set: it collects all the same
+			List<WeakReference<Object>> dropped = new ArrayList<WeakReference<Object>>();
+			dropped.add(new WeakReference<Object>(new byte[100]));
+			HeapFit.refusedForTests = value -> value.equals("100");
+			HeapFit.collect();
+			assertNull("nothing collected", dropped.get(0).get());
+			assertEquals("83", HeapFit.vmOption(flag));
+			// Setting it back fails at first, as with the heap full
+			AtomicInteger failures = new AtomicInteger(3);
+			HeapFit.refusedForTests = value -> value.equals("83") && failures.getAndDecrement() > 0;
+			HeapFit.collect();
+			assertTrue("never set back", failures.get() < 0);
+			assertEquals("83", HeapFit.vmOption(flag));
+			// It cannot be set back at all: the next collection does it
+			HeapFit.refusedForTests = value -> value.equals("83");
+			HeapFit.collect();
+			assertEquals("100", HeapFit.vmOption(flag));
+			HeapFit.refusedForTests = null;
+			HeapFit.collect();
+			assertEquals("83", HeapFit.vmOption(flag));
+			// Nor does it when the user has set the flag since: that value stays
+			HeapFit.refusedForTests = value -> value.equals("83");
+			HeapFit.collect();
+			assertEquals("100", HeapFit.vmOption(flag));
+			HeapFit.refusedForTests = null;
+			((com.sun.management.HotSpotDiagnosticMXBean) diagnostic).setVMOption(flag, "91");
+			HeapFit.collect();
+			assertEquals("91", HeapFit.vmOption(flag));
+			((com.sun.management.HotSpotDiagnosticMXBean) diagnostic).setVMOption(flag, "83");
+			// Interrupted meanwhile: the flag comes back, and the interrupt stays
+			failures.set(3);
+			HeapFit.refusedForTests = value -> value.equals("83") && failures.getAndDecrement() > 0;
+			Thread.currentThread().interrupt();
+			HeapFit.collect();
+			assertTrue("the interrupt was lost", Thread.interrupted());
+			assertEquals("83", HeapFit.vmOption(flag));
+			HeapFit.refusedForTests = null;
+			// From several threads at once
+			List<Throwable> failed = Collections.synchronizedList(new ArrayList<Throwable>());
+			Thread[] threads = new Thread[4];
+			for (int t = 0; t < threads.length; t++) {
+				threads[t] = new Thread(() -> {
+					try {
+						for (int i = 0; i < 10; i++) HeapFit.collect();
+					}
+					catch (Throwable e) {
+						failed.add(e);
+					}
+				});
+				threads[t].start();
+			}
+			for (Thread t : threads) t.join(60_000);
+			assertEquals(new ArrayList<Throwable>(), failed);
+			assertEquals("83", HeapFit.vmOption(flag));
+		}
+		finally {
+			((com.sun.management.HotSpotDiagnosticMXBean) diagnostic).setVMOption(flag, user);
+		}
+	}
+
+	/**
+	 * With the heap full the JVM can end a compiled method without running its finally blocks. A collection cut
+	 * short so costs the session nothing: other threads take over (at once when its thread has ended, else after
+	 * a while; until then they do not touch the flag), and the flag gets the user's value back, not the plugin's 100.
+	 */
+	@Test
+	public void collectionCutShortIsTakenOver() throws Exception {
+		org.junit.Assume.assumeTrue("full collections are not counted", HeapFit.FULL != null);
+		String flag = "MaxHeapFreeRatio", user = HeapFit.vmOption(flag);
+		org.junit.Assume.assumeTrue("the flag is not known", user != null);
+		com.sun.management.HotSpotDiagnosticMXBean diagnostic =
+			java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class);
+		diagnostic.setVMOption(flag, "83");
+		long takeOver = HeapFit.takeOverNanos;
+		CountDownLatch end = new CountDownLatch(1);
+		try {
+			// By the same thread
+			cutShort();
+			assertEquals("100", HeapFit.vmOption(flag));
+			HeapFit.collect();
+			assertEquals("83", HeapFit.vmOption(flag));
+			// Its thread has ended
+			Thread ended = new Thread(() -> cutShort());
+			ended.start();
+			ended.join(60_000);
+			assertEquals("100", HeapFit.vmOption(flag));
+			HeapFit.collect();
+			assertEquals("83", HeapFit.vmOption(flag));
+			// Its thread lives on (a reader of a folder, say)
+			CountDownLatch cut = new CountDownLatch(1);
+			Thread alive = new Thread(() -> {
+				cutShort();
+				cut.countDown();
+				try {
+					end.await(120, TimeUnit.SECONDS);
+				}
+				catch (InterruptedException e) {
+					// the test is over
+				}
+			});
+			alive.setDaemon(true);
+			alive.start();
+			assertTrue("not cut short in 60 s", cut.await(60, TimeUnit.SECONDS));
+			WeakReference<Object> dropped = new WeakReference<Object>(new byte[100]);
+			HeapFit.collect();
+			assertNull("nothing collected beside a collection cut short", dropped.get());
+			assertEquals("taken over too early", "100", HeapFit.vmOption(flag));
+			HeapFit.takeOverNanos = 0;
+			HeapFit.collect();
+			assertEquals("83", HeapFit.vmOption(flag));
+		}
+		finally {
+			end.countDown();
+			HeapFit.finallySkippedForTests = false;
+			HeapFit.takeOverNanos = takeOver;
+			diagnostic.setVMOption(flag, user);
+		}
+	}
+
+	private static void cutShort() {
+		HeapFit.finallySkippedForTests = true;
+		HeapFit.collect();
+		HeapFit.finallySkippedForTests = false;
+	}
+
+	/** An open cut short without its finally block does not hold its heap for the session once its thread has ended. */
+	@Test
+	public void claimOfAThreadThatEndedIsGivenBack() throws Exception {
+		long before = HeapFit.claimed();
+		AtomicReference<HeapFit.Claim> lost = new AtomicReference<HeapFit.Claim>();
+		CountDownLatch end = new CountDownLatch(1);
+		Thread t = new Thread(() -> {
+			lost.set(HeapFit.claim(10, 2000));
+			try {
+				end.await(60, TimeUnit.SECONDS);
+			}
+			catch (InterruptedException e) {
+				// ends
+			}
+		});
+		t.start();
+		for (int i = 0; i < 6000 && lost.get() == null; i++) Thread.sleep(10);
+		assertNotNull("not claimed", lost.get());
+		assertEquals("not counted while its thread lives", before + HeapFit.needed(10, 2000), HeapFit.claimed());
+		end.countDown();
+		t.join(60_000);
+		assertEquals("still counted", before, HeapFit.claimed());
+		lost.get().release();
+		assertEquals("given back twice", before, HeapFit.claimed());
+	}
+
 	/** Collects until the plugin's planes that are garbage are gone. */
 	static void collectAll() throws InterruptedException {
 		for (int i = 0; i < 3; i++) {
@@ -511,7 +818,8 @@ public class MemoryFallbackTest {
 	 * try to open into memory beside it, the second runs the heap short for
 	 * real and its allocation stops before the end; decided by the heap, the
 	 * third opens virtual at once; once the others are dropped, the fourth
-	 * opens into memory. Fiji's other threads live on all along: a Swing
+	 * opens into memory; two more open at once. The JVM's MaxHeapFreeRatio, set
+	 * by the user, is what it was after all of it. Fiji's other threads live on all along: a Swing
 	 * timer, a thread that keeps allocating, the pool's workers.
 	 */
 	@Test
@@ -520,7 +828,7 @@ public class MemoryFallbackTest {
 		File bin = new File(System.getProperty("java.home"), "bin");
 		File java = new File(bin, "java.exe").isFile() ? new File(bin, "java.exe") : new File(bin, "java");
 		List<String> command = new ArrayList<String>(Arrays.asList(java.getPath(), "-Xmx96m", "-XX:+IgnoreUnrecognizedVMOptions",
-			"-XX:+UseG1GC", "-Djava.awt.headless=true"));
+			"-XX:+UseG1GC", "-XX:MaxHeapFreeRatio=77", "-Djava.awt.headless=true"));
 		for (String p : new String[] { "pfv.natives.dir", "pfv.requireNatives" })
 			if (System.getProperty(p) != null) command.add("-D" + p + "=" + System.getProperty(p));
 		command.addAll(Arrays.asList("-cp", System.getProperty("java.class.path"), MemoryFallbackTest.class.getName(), path));
@@ -551,7 +859,7 @@ public class MemoryFallbackTest {
 
 	/**
 	 * The child JVM of {@link #heapThatRunsShortForRealLeavesFijiRunning}:
-	 * opens the TIFF args[0] four times and checks each image and the other
+	 * opens the TIFF args[0] six times and checks each image and the other
 	 * threads; prints "RESULT ok" and exits 0 when all is well.
 	 */
 	public static void main(String[] args) throws Exception {
@@ -605,6 +913,43 @@ public class MemoryFallbackTest {
 		for (int n = 1; n <= hashes.length; n++)
 			if (hashes[n - 1] != Arrays.hashCode((short[]) fourth.getStack().getPixels(n))) problems.add("the fourth, plane " + n);
 		alive(problems, "after the fourth", ticks, busy, died);
+
+		// Two at once, neither fitting beside the other: each opens, in memory or not
+		fourth = null;
+		final ImagePlus[] both = new ImagePlus[2];
+		Thread[] opens = new Thread[2];
+		for (int i = 0; i < 2; i++) {
+			final int k = i;
+			opens[i] = new Thread(() -> both[k] = new PRT(path, false).getImp());
+			opens[i].start();
+		}
+		for (int i = 0; i < 2; i++) {
+			opens[i].join(60_000);
+			if (both[i] == null) problems.add("open " + i + " of two at once gave no image");
+			else for (int n = 1; n <= hashes.length; n++)
+				if (hashes[n - 1] != Arrays.hashCode((short[]) both[i].getStack().getPixels(n))) problems.add("open " + i + " of two at once, plane " + n);
+		}
+		alive(problems, "after two at once", ticks, busy, died);
+		String flag = HeapFit.vmOption("MaxHeapFreeRatio");
+		if (flag != null && !flag.equals("77")) problems.add("MaxHeapFreeRatio is left at " + flag);
+
+		// With every image dropped, the plugin's collection leaves the heap its size, where the JVM's would shrink
+		// it. A collection the JVM runs by itself between the two readings shrinks it too: the heap is grown and
+		// looked at again then
+		both[0] = both[1] = null;
+		if (HeapFit.FULL != null) {
+			String sizes = "";
+			boolean kept = false;
+			for (int i = 0; i < 5 && !kept; i++) {
+				HeapFit.bytePlanes(40, MB / 2);
+				long grown = Runtime.getRuntime().totalMemory();
+				HeapFit.collect();
+				long after = Runtime.getRuntime().totalMemory(), used = after - Runtime.getRuntime().freeMemory();
+				kept = grown >= 40 * MB && after >= grown && used < grown / 2;
+				sizes += " " + grown / MB + " MB became " + after / MB + " MB with " + used / MB + " MB used;";
+			}
+			if (!kept) problems.add("the heap was not kept at its size:" + sizes);
+		}
 
 		done.set(true);
 		timer.stop();

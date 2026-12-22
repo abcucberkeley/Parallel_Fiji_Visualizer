@@ -74,8 +74,12 @@ them. The plugin counts what an image really needs in Java's memory (large
 planes can take up to twice their size) beside the images already open, and a
 line in the **Log** window says when an image opens as a virtual stack, and
 why. If memory runs short while an image is being read, it opens as a virtual
-stack instead of failing. Virtual stacks are ordinary ImageJ images: macros,
-Duplicate, ImageJ's own Save As and its tools work on them.
+stack instead of failing. When the plugin has to free the memory of closed
+images first, Fiji keeps that memory for the next image instead of giving it
+back to the system, which makes opening one big image after another faster.
+To give it back, close the images and click the status bar of ImageJ's window.
+Virtual stacks are ordinary ImageJ images: macros, Duplicate, ImageJ's own
+Save As and its tools work on them.
 
 8-bit color TIFFs open as RGB images, and 16-bit or float color as one channel
 per color, as ImageJ shows them.

@@ -1,21 +1,28 @@
 package edu.abc.berkeley;
 
+import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.lang.management.PlatformManagedObject;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
 import java.lang.ref.SoftReference;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
+import java.util.function.Predicate;
 import java.util.stream.IntStream;
 
 import ij.ImagePlus;
@@ -65,17 +72,31 @@ final class HeapFit {
 
 	// For tests: the heap to decide by (negative: the JVM's maximum); the
 	// plane allocation that fails, counted from 0 in the order they start,
-	// once (negative: none); and a list that is given every plane allocated
+	// once (negative: none); a list that is given every plane allocated; the
+	// values a JVM flag is not let be set to; and how many of the plugin's
+	// allocations were looked at one by one (guarded by HeapFit.class)
 	static volatile long heapForTests = -1;
 	static volatile int failAtForTests = -1;
 	static volatile List<WeakReference<Object>> allocatedForTests = null;
+	static volatile Predicate<String> refusedForTests = null;
+	static long lookedAtForTests = 0;
+	/** For tests: the plugin's collections end as if their finally blocks did not run (see collectorSince). */
+	static volatile boolean finallySkippedForTests = false;
 
-	/** The heap claimed by images being opened (guarded by HeapFit.class). */
-	private static long claimed = 0;
+	/** The claims of images being opened, not given back yet (guarded by HeapFit.class). */
+	private static final List<Claim> claims = new ArrayList<Claim>();
 	/** The claim of the image the calling thread opens, which its allocation of planes takes over. */
 	private static final ThreadLocal<Claim> CLAIM = new ThreadLocal<Claim>();
 	/** The plugin's allocations of planes not collected yet (guarded by HeapFit.class). */
-	private static final List<Allocation> allocations = new ArrayList<Allocation>();
+	private static final Set<Allocation> allocations = new HashSet<Allocation>();
+	/**
+	 * The sums of their need and unseen, so that a folder of many small files
+	 * does not walk them all for each (guarded by HeapFit.class). They may
+	 * still count planes collected a moment ago: see settle().
+	 */
+	private static long allocatedNeed = 0, allocatedUnseen = 0;
+	/** Where the JVM puts the allocations whose planes it collected. */
+	private static final ReferenceQueue<Object> COLLECTED = new ReferenceQueue<Object>();
 	/**
 	 * Memory held only softly, which the JVM frees before it lets any thread's
 	 * allocation fail: an allocation of planes that finds it gone stops
@@ -100,16 +121,60 @@ final class HeapFit {
 	}
 
 	/** Planes the plugin allocated, known by the first of them while it lives. */
-	private static final class Allocation {
-		final WeakReference<Object> first;
+	private static final class Allocation extends WeakReference<Object> {
 		/** Their heap, and the part of it Java 8 leaves out of the heap's use. */
 		final long need, unseen;
 
 		Allocation(Object first, long need, long unseen) {
-			this.first = new WeakReference<Object>(first);
+			super(first, COLLECTED);
 			this.need = need;
 			this.unseen = unseen;
 		}
+	}
+
+	/**
+	 * Counts an allocation. HeapFit.class held. The sums come first: should
+	 * the heap be full and the set not grow, they are too high rather than too
+	 * low, until settle() sums what is there.
+	 */
+	private static void add(Allocation a) {
+		allocatedNeed += a.need;
+		allocatedUnseen += a.unseen;
+		allocations.add(a);
+	}
+
+	/** Counts an allocation no longer (again: nothing). HeapFit.class held. */
+	private static void remove(Allocation a) {
+		if (!allocations.remove(a)) return;
+		allocatedNeed -= a.need;
+		allocatedUnseen -= a.unseen;
+	}
+
+	/** Takes the allocations the JVM has said were collected off the sums. HeapFit.class held. */
+	private static void drain() {
+		for (Reference<?> r; (r = COLLECTED.poll()) != null;) remove((Allocation) r);
+	}
+
+	/**
+	 * Sums the allocations not collected anew, by looking at each: after a
+	 * collection the references are cleared at once, but a thread of the JVM's
+	 * puts them in the queue some time later, and an image that fits would
+	 * open as a virtual stack meanwhile.
+	 */
+	private static synchronized void settle() {
+		drain();
+		lookedAtForTests += allocations.size();
+		long need = 0, unseen = 0;
+		for (Iterator<Allocation> it = allocations.iterator(); it.hasNext();) {
+			Allocation a = it.next();
+			if (a.get() == null) it.remove();
+			else {
+				need += a.need;
+				unseen += a.unseen;
+			}
+		}
+		allocatedNeed = need;
+		allocatedUnseen = unseen;
 	}
 
 	// --- Size ---
@@ -166,17 +231,18 @@ final class HeapFit {
 	}
 
 	/**
-	 * Of the plugin's allocations not collected yet, the heap of those that
-	 * are not planes of an image in images (which held() counts); all of them
-	 * when images is null. HeapFit.class held.
+	 * Of the plugin's allocations not collected yet, the heap of those whose
+	 * first plane is not in imagePlanes (which held() counts); all of them
+	 * when it is null. HeapFit.class held.
 	 */
 	private static long tracked(Map<Object, Boolean> imagePlanes) {
+		drain();
+		if (imagePlanes == null) return allocatedNeed;
+		lookedAtForTests += allocations.size();
 		long sum = 0;
-		for (Iterator<Allocation> it = allocations.iterator(); it.hasNext();) {
-			Allocation a = it.next();
-			Object first = a.first.get();
-			if (first == null) it.remove();
-			else if (imagePlanes == null || !imagePlanes.containsKey(first)) sum += a.need;
+		for (Allocation a : allocations) {
+			Object first = a.get();
+			if (first != null && !imagePlanes.containsKey(first)) sum += a.need;
 		}
 		return sum;
 	}
@@ -185,8 +251,9 @@ final class HeapFit {
 	private static Map<Object, Boolean> planesOfImages() {
 		Map<Object, Boolean> firsts = new IdentityHashMap<Object, Boolean>();
 		synchronized (HeapFit.class) {
+			lookedAtForTests += allocations.size();
 			for (Allocation a : allocations) {
-				Object first = a.first.get();
+				Object first = a.get();
 				if (first != null) firsts.put(first, Boolean.FALSE);
 			}
 		}
@@ -237,16 +304,18 @@ final class HeapFit {
 		// First with every plane the plugin allocated counted, then those of
 		// ImageJ's images counted once, then after a collection
 		for (int step = 0; step < (collect ? 3 : 2); step++) {
-			if (step == 2) System.gc();
+			if (step == 2) collect();
 			long held = held();
 			Map<Object, Boolean> imagePlanes = step == 0 ? null : planesOfImages();
 			synchronized (HeapFit.class) {
-				long free = heap() - held - claimed;
+				long free = heap() - held - claimed();
 				if (room > free) return null;
 				if (room <= free - tracked(imagePlanes)) {
 					Claim c = new Claim(claim ? need : 0);
-					claimed += c.bytes;
-					if (claim) CLAIM.set(c);
+					if (claim) {
+						claims.add(c);
+						CLAIM.set(c);
+					}
 					return c;
 				}
 			}
@@ -257,6 +326,8 @@ final class HeapFit {
 	/** Heap claimed for an image being opened. */
 	static final class Claim {
 		private long bytes;
+		/** The thread that opens the image, and gives the claim back. */
+		private final Thread opener = Thread.currentThread();
 
 		private Claim(long bytes) {
 			this.bytes = bytes;
@@ -265,16 +336,25 @@ final class HeapFit {
 		/** Gives the heap back (again: nothing). */
 		void release() {
 			synchronized (HeapFit.class) {
-				claimed -= bytes;
 				bytes = 0;
+				claims.remove(this);
 			}
 			if (CLAIM.get() == this) CLAIM.remove();
 		}
 	}
 
-	/** The heap claimed by images being opened. */
+	/**
+	 * The heap claimed by images being opened. A claim whose thread has ended
+	 * without giving it back (see collectorSince) is dropped.
+	 */
 	static synchronized long claimed() {
-		return claimed;
+		long sum = 0;
+		for (Iterator<Claim> it = claims.iterator(); it.hasNext();) {
+			Claim c = it.next();
+			if (c.opener.isAlive()) sum += c.bytes;
+			else it.remove();
+		}
+		return sum;
 	}
 
 	/** The heap of the plugin's allocations not collected yet. */
@@ -293,7 +373,7 @@ final class HeapFit {
 		long held = held(), free;
 		Map<Object, Boolean> imagePlanes = planesOfImages();
 		synchronized (HeapFit.class) {
-			free = Math.max(0, heap() - held - claimed - tracked(imagePlanes));
+			free = Math.max(0, heap() - held - claimed() - tracked(imagePlanes));
 		}
 		return virtual + "its " + size(planes * planeBytes) + " need " + size(needed(planes, planeBytes) + headroom(planes, planeBytes))
 			+ " of Fiji's memory, which has " + size(free) + " free";
@@ -321,6 +401,134 @@ final class HeapFit {
 	/** Tens of MB: 32 MB, or a 64th of a small heap (at least 1 MB). */
 	private static long reserveBytes() {
 		return Math.max(1L << 20, Math.min(32L << 20, Runtime.getRuntime().maxMemory() / 64));
+	}
+
+	// --- Collections ---
+
+	/** Guards collector and collectorSince. */
+	private static final Object RATIO = new Object();
+	/** The thread that runs collectKeepingTheHeap (the flag MaxHeapFreeRatio may not be the user's then), or null. */
+	private static Thread collector = null;
+	/**
+	 * Since when (System.nanoTime()). With the heap full the JVM can end
+	 * compiled methods without running their finally blocks
+	 * ("OutOfMemoryError: failed reallocation of scalar replaced objects"), so
+	 * a collector may never say that it is done: another thread takes over
+	 * when it has ended, or after takeOverNanos, far longer than a collection
+	 * takes (two threads must not handle the flag at once).
+	 */
+	private static long collectorSince = 0;
+	static volatile long takeOverNanos = 60_000_000_000L;
+	private static final String MAX_FREE = "MaxHeapFreeRatio";
+	/**
+	 * The user's value of the flag from before the plugin sets it until it is
+	 * back: when it could not be set back, the next collection does it.
+	 */
+	private static volatile String notSetBack = null;
+	/** Counts G1's full collections; null where System.gc() does not run one, or that cannot be told. */
+	static final GarbageCollectorMXBean FULL = fullCollections();
+	/** How long a call waits for a collection, its own or another thread's, that the JVM does not run; and between its tries. */
+	private static final long ASK_NANOS = 250_000_000L, PARK_NANOS = 500_000L;
+
+	/**
+	 * A collection that leaves the heap its size. By its flag
+	 * MaxHeapFreeRatio (70 by default) G1 would give most of a freed image's
+	 * memory back to the system, only to grow the heap again, plane by plane
+	 * and under one lock, for the image this collection is for. The flag is
+	 * 100 meanwhile, and then what it was. A JVM that does not let it be set
+	 * collects as it always does.
+	 * <p>
+	 * System.gc() returns without having collected while a thread is in a JNI
+	 * critical section (up to Java 21), which another image's read is most of
+	 * the time: it is asked for again until the JVM has counted a full
+	 * collection, for a quarter of a second at most. Threads that ask at once
+	 * share a collection: any that ran since a thread asked has seen its
+	 * garbage. None waits longer than that for the others either; it then asks
+	 * once itself.
+	 */
+	static void collect() {
+		if (FULL == null) System.gc();
+		else {
+			long asked = System.nanoTime(), before = FULL.getCollectionCount();
+			Thread me = Thread.currentThread();
+			boolean mine = false, interrupted = false;
+			// Not a java.util.concurrent lock: waiting for one allocates, and the heap may be full
+			synchronized (RATIO) {
+				while (othersCollect(me) && FULL.getCollectionCount() == before && System.nanoTime() - asked < ASK_NANOS) {
+					try {
+						RATIO.wait(10);
+					}
+					catch (InterruptedException e) {
+						interrupted = true;
+					}
+				}
+				if (FULL.getCollectionCount() == before && !othersCollect(me)) {
+					collector = me;
+					collectorSince = System.nanoTime();
+					mine = true;
+				}
+			}
+			if (mine) {
+				try {
+					collectKeepingTheHeap(asked, before);
+				}
+				finally {
+					if (!finallySkippedForTests) {
+						synchronized (RATIO) {
+							// Unless another thread took over
+							if (collector == me) collector = null;
+							RATIO.notifyAll();
+						}
+					}
+				}
+			}
+			else if (FULL.getCollectionCount() == before) System.gc();
+			if (interrupted) me.interrupt();
+		}
+		settle();
+	}
+
+	/** Whether another thread than me runs collectKeepingTheHeap, as far as can be told (see collectorSince). RATIO held. */
+	private static boolean othersCollect(Thread me) {
+		return collector != null && collector != me && collector.isAlive() && System.nanoTime() - collectorSince < takeOverNanos;
+	}
+
+	/** Until a full collection has run (more than before are counted), or ASK_NANOS after asked. By the collecting thread only. */
+	private static void collectKeepingTheHeap(long asked, long before) {
+		String now = vmOption(MAX_FREE);
+		// No longer 100: it has been set since by someone else, whose value stands
+		if (now != null && !now.equals("100")) notSetBack = null;
+		String max = notSetBack != null ? notSetBack : now;
+		boolean change = max != null && !max.equals("100");
+		try {
+			if (change) {
+				notSetBack = max;
+				setVmOption(MAX_FREE, "100");
+			}
+			for (;;) {
+				System.gc();
+				if (FULL.getCollectionCount() != before || System.nanoTime() - asked > ASK_NANOS) break;
+				LockSupport.parkNanos(PARK_NANOS);
+			}
+		}
+		finally {
+			// Whether it was set is read from the JVM: the call may fail after it did
+			if (!finallySkippedForTests && (!change || max.equals(vmOption(MAX_FREE)) || setBack(max))) notSetBack = null;
+		}
+	}
+
+	/**
+	 * Gives the flag its value back. Setting it allocates a little, which can
+	 * fail while the heap is full: it is tried for a second, and otherwise
+	 * left to the next collection (false). By the collecting thread only.
+	 */
+	private static boolean setBack(String max) {
+		long until = System.nanoTime() + 1_000_000_000L;
+		while (!setVmOption(MAX_FREE, max)) {
+			if (System.nanoTime() - until > 0) return false;
+			LockSupport.parkNanos(10_000_000L);
+		}
+		return true;
 	}
 
 	// --- Allocation ---
@@ -440,7 +648,7 @@ final class HeapFit {
 								goOn = room >= how.margin + want;
 								if (!goOn && collections[0] < 2) {
 									collections[0]++;
-									System.gc();
+									collect();
 									unseenBefore[0] = unseen();
 									at = Math.min(n, next.get());
 									room = room(unseenBefore[0] + unseenEach * at);
@@ -490,16 +698,11 @@ final class HeapFit {
 		if (n > 0) {
 			long need = needed(n, planeBytes);
 			synchronized (HeapFit.class) {
-				for (Iterator<Allocation> it = allocations.iterator(); it.hasNext();)
-					if (it.next().first.get() == null) it.remove();
-				allocations.add(new Allocation(p[0], need, unseenEach * n));
+				drain();
+				add(new Allocation(p[0], need, unseenEach * n));
 				// The image's claim, if this thread opens one, becomes these planes
 				Claim c = CLAIM.get();
-				if (c != null) {
-					long k = Math.min(c.bytes, need);
-					c.bytes -= k;
-					claimed -= k;
-				}
+				if (c != null) c.bytes -= Math.min(c.bytes, need);
 			}
 		}
 		return p;
@@ -520,11 +723,8 @@ final class HeapFit {
 
 	/** What Java 8 leaves out of the heap's use for the plugin's planes not collected yet. */
 	private static synchronized long unseen() {
-		if (!SIZES_ONLY) return 0;
-		long sum = 0;
-		for (Allocation a : allocations)
-			if (a.first.get() != null) sum += a.unseen;
-		return sum;
+		drain();
+		return allocatedUnseen;
 	}
 
 	/** The reserve, allocated anew if the JVM freed it (made a little short of whole regions). */
@@ -545,16 +745,44 @@ final class HeapFit {
 		}
 	}
 
-	/** A HotSpot flag's value, or null from JVMs that do not tell. */
-	private static String vmOption(String name) {
+	private static GarbageCollectorMXBean fullCollections() {
+		// System.gc() does nothing, or starts a concurrent collection and waits for it
+		if (REGION == 0 || "true".equals(vmOption("DisableExplicitGC")) || "true".equals(vmOption("ExplicitGCInvokesConcurrent"))) return null;
+		try {
+			for (GarbageCollectorMXBean b : ManagementFactory.getGarbageCollectorMXBeans())
+				if (b.getName().equals("G1 Old Generation") && b.getCollectionCount() >= 0) return b;
+		}
+		catch (RuntimeException | LinkageError e) {
+			// not told: System.gc() is called once
+		}
+		return null;
+	}
+
+	/** A HotSpot flag's value, or null from JVMs that do not tell (or with the heap full). */
+	static String vmOption(String name) {
 		try {
 			Class<?> bean = Class.forName("com.sun.management.HotSpotDiagnosticMXBean");
 			Object diagnostic = ManagementFactory.getPlatformMXBean(bean.asSubclass(PlatformManagedObject.class));
 			Object option = bean.getMethod("getVMOption", String.class).invoke(diagnostic, name);
 			return (String) option.getClass().getMethod("getValue").invoke(option);
 		}
-		catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+		catch (ReflectiveOperationException | RuntimeException | LinkageError | OutOfMemoryError e) {
 			return null;
+		}
+	}
+
+	/** Sets a HotSpot flag that can be set while the JVM runs; false when it was not set. */
+	private static boolean setVmOption(String name, String value) {
+		Predicate<String> refused = refusedForTests;
+		if (refused != null && refused.test(value)) return false;
+		try {
+			Class<?> bean = Class.forName("com.sun.management.HotSpotDiagnosticMXBean");
+			Object diagnostic = ManagementFactory.getPlatformMXBean(bean.asSubclass(PlatformManagedObject.class));
+			bean.getMethod("setVMOption", String.class, String.class).invoke(diagnostic, name, value);
+			return true;
+		}
+		catch (ReflectiveOperationException | RuntimeException | LinkageError | OutOfMemoryError e) {
+			return false;
 		}
 	}
 }

@@ -111,6 +111,8 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
   they are big, once the heap is nearly full, and while ImageJ has a global calibration.
 - An image that does not fit in Fiji's memory opens as a virtual stack, read a block of planes at a time; one
   that runs out of memory while being read opens as a virtual stack instead of failing.
+- To make room for an image the plugin may run a Java collection. With G1 it keeps the heap at its size (the JVM flag
+  `MaxHeapFreeRatio` is 100 meanwhile, then what it was), so the memory of closed images serves the next one.
 - A save holds a run of planes, not a copy of the image: about 1 GB (TIFF) to 5 GB (Zarr) beside Fiji's
   memory; a Zarr save holds at least 256 planes, about 17 GB for planes of 8192 × 4096 16-bit pixels.
 - The native libraries are extracted from the jar to a temporary folder when first used, or on a thread of their own
