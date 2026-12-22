@@ -63,6 +63,13 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * fast, and 500 files open sooner too.
 	 */
 	private static final int ALONE = 2;
+	/**
+	 * A folder of files of up to 1 MB gets at most one reader for this many
+	 * of its files, but never fewer than the few it begins with: in a Java
+	 * just started, 48 readers for the last 44 of 60 files took 15 ms longer
+	 * than the first 8 going on.
+	 */
+	private static final int FILES_EACH = 8;
 	private static final long SMALL = 16L << 20;
 
 	/** The files, in the order they are taken. */
@@ -276,6 +283,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			if (ours[i]) first = paths[i];
 		boolean macDisk = onMacDisk(first);
 		int few = fewReaders(size, cores, maxHeap), readers = readers(size, imageBytes, imageHeap, count, cores, maxHeap, macDisk && !list);
+		if (!list && Math.max(size, imageBytes) <= 1L << 20) readers = Math.max(few, Math.min(readers, count / FILES_EACH));
 		// (what a list's images hold shows later: see manyReaders. A short
 		// list's few files share all the cores)
 		if (list) few = Math.min(few, count);
@@ -340,7 +348,8 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * How many files to read at once, from their typical size, what an image
 	 * holds and the heap it takes (0: not known) and their count. Small files wait for round trips
 	 * to the storage more than for cores: up to 1 MB twice as many as cores,
-	 * and 32 to 64; up to 16 MB one per core, and 8 to 32 (on 24 cores and
+	 * and 32 to 64 (a folder of few files gets fewer, see {@link
+	 * #FILES_EACH}); up to 16 MB one per core, and 8 to 32 (on 24 cores and
 	 * network storage, 10,000 files of 128 KB opened 1.6 to 4 times faster
 	 * than in 1.6.4, 300 of 8 MB 1.1 to 1.4). Bigger files, compressed ones whose
 	 * images are bigger included, go by {@link #fewReaders}; so does the

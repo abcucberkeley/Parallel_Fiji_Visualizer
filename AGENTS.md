@@ -93,7 +93,7 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 | `pfv.zarrAxisOrder` | ImageJ preference: axis orders for unnamed Zarr arrays, e.g. `yxz, tzyxc`; default `Auto` (guess) |
 | `-Dpfv.tiffReadAhead=false` | Java system property: no reading ahead of large TIFFs (default: on) |
 | `-Dpfv.forceVirtual=true` | Java system property: every image opens as a virtual stack (the tests use it) |
-| `-Dpfv.folderReaders=<n>` | Java system property: files of a folder read at once (default: by size, 1 to 64; 1: none ahead) |
+| `-Dpfv.folderReaders=<n>` | Java system property: files of a folder read at once (default: by size and count; 1: none ahead) |
 | `-Dpfv.natives.dir=<folder>` | Java system property: load the native libraries from that folder instead of the jar |
 | `-Dpfv.requireNatives=true` | tests: a test that needs the natives fails instead of skipping when they cannot load; `-Pnative` sets it |
 | `-Dnative.build.dir=<folder>` | Maven property: where the CMake build tree goes (default `target/native-build`) |
@@ -103,12 +103,12 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 
 - Native reads and writes use OpenMP: OpenMP's default thread count, every core unless `OMP_NUM_THREADS` was
   set when Fiji started. A TIFF read uses at most about one thread per MiB it reads, so small reads use fewer.
-- Opening a folder reads up to 8 files at once (at most half the cores). Of small files it reads more once the first
-  16 or so are in: 32 to 64 of up to 1 MB (twice the cores; not on a Mac's disk), 8 to 32 of up to 16 MB (one per
-  core), fewer when what is read ahead would pass 4 GiB or an eighth of the heap. Each reader thread's OpenMP count is
-  cores ÷ readers, at least 1, whatever `OMP_NUM_THREADS` says. Entries are looked up 16 at a time.
-- A text list's files are read the same way, after the first two, and shown in the list's order; one at a time while
-  they are big, once the heap is nearly full, and while ImageJ has a global calibration.
+- Opening a folder reads up to 8 files at once (at most half the cores). Of small files it reads more after about 16:
+  up to 64 of up to 1 MB (twice the cores, at most one for 8 files; not on a Mac's disk), 8 to 32 of up to 16 MB (one
+  per core), fewer when those read ahead would pass 4 GiB or an eighth of the heap. Each reader thread's OpenMP count
+  is cores ÷ readers, at least 1, whatever `OMP_NUM_THREADS` says. Entries are looked up 16 at a time.
+- A text list's files are read so too (no limit by 8), after the first two, and shown in the list's order; one at a
+  time while they are big, once the heap is nearly full, and while ImageJ has a global calibration.
 - An image that does not fit in Fiji's memory opens as a virtual stack, read a block of planes at a time; one
   that runs out of memory while being read opens as a virtual stack instead of failing.
 - A virtual stack reads blocks along the axis its planes are asked for in (z, time, or the channels shown together)

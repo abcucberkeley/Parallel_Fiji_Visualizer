@@ -515,7 +515,7 @@ public class FolderPrefetchTest {
 		// Not described: the images taken tell
 		FolderPrefetch p = FolderPrefetch.start(dir.getPath(), names, null, 24, 8 * 32 * image);
 		try {
-			assertEquals(48, p.readers);
+			assertEquals("one for 8 files", 18, p.readers);
 			for (int i = 0; i <= 16; i++) p.take(i);
 			assertEquals(31, p.submitted - 1 - 16);
 		}
@@ -528,7 +528,8 @@ public class FolderPrefetchTest {
 	@Test
 	public void smallFilesOnAMacsDiskKeepTheFewReaders() throws Exception {
 		File dir = tmp.newFolder("mac");
-		String[] names = numbered(dir, 40);
+		// (as many as 32 readers have 8 each of)
+		String[] names = numbered(dir, 256);
 		TiffImage first = TiffImage.open(new File(dir, names[0]).getPath());
 		String[] paths = new String[names.length];
 		for (int i = 0; i < paths.length; i++) paths[i] = new File(dir, names[i]).getPath();
@@ -557,6 +558,32 @@ public class FolderPrefetchTest {
 				for (int i = 0; i < names.length; i++) assertNotNull(p.take(i));
 				assertEquals("readers of bigger images, a list: " + list, 10, p.readersNow());
 			}
+		}
+	}
+
+	/** A folder of few small files gets one reader for 8 of them, and never fewer than it begins with; a list, and bigger files, as many as ever. */
+	@Test
+	public void fewSmallFilesGetFewReaders() throws Exception {
+		FolderPrefetch.macDiskForTests = false;
+		File dir = tmp.newFolder("few");
+		String[] names = numbered(dir, 200), paths = new String[60];
+		for (int i = 0; i < paths.length; i++) paths[i] = new File(dir, names[i]).getPath();
+		for (int[] c : new int[][] { { 60, 8 }, { 71, 8 }, { 80, 10 }, { 200, 25 } }) {
+			try (FolderPrefetch p = FolderPrefetch.start(dir.getPath(), java.util.Arrays.copyOf(names, c[0]), null, 24, 64L << 30)) {
+				assertEquals(c[0] + " files", c[1], p.readers);
+			}
+		}
+		try (FolderPrefetch p = FolderPrefetch.startList(paths, 24, 64L << 30)) {
+			assertEquals("a list", 48, p.readers);
+		}
+		File bigger = tmp.newFolder("bigger");
+		try (RandomAccessFile f = new RandomAccessFile(new File(bigger, "a.tif"), "rw")) {
+			f.setLength((1 << 20) + 1);
+		}
+		String[] same = new String[60];
+		java.util.Arrays.fill(same, "a.tif");
+		try (FolderPrefetch p = FolderPrefetch.start(bigger.getPath(), same, null, 24, 64L << 30)) {
+			assertEquals("files over 1 MB", 24, p.readers);
 		}
 	}
 
@@ -606,11 +633,11 @@ public class FolderPrefetchTest {
 		File big = tmp.newFolder("fillsEarly");
 		Files.copy(new File(dir, names[0]).toPath(), new File(big, names[0]).toPath());
 		writer.parallelWriteTiff(new File(big, names[1]).getPath(), new short[1][2048 * 4096], 2048, 4096, 1, 16);
-		for (int f = 2; f < 40; f++) Files.copy(new File(big, names[1]).toPath(), new File(big, names[f]).toPath());
-		p = FolderPrefetch.start(big.getPath(), java.util.Arrays.copyOf(names, 40), first, 24, 16 * 12 * image);
+		for (int f = 2; f < 100; f++) Files.copy(new File(big, names[1]).toPath(), new File(big, names[f]).toPath());
+		p = FolderPrefetch.start(big.getPath(), java.util.Arrays.copyOf(names, 100), first, 24, 16 * 12 * image);
 		try {
 			assertEquals(12, p.readers);
-			for (int i = 0; i < 40; i++) {
+			for (int i = 0; i < 100; i++) {
 				assertNotNull(p.take(i));
 				assertEquals("readers at file " + i, 8, p.readersNow());
 			}
