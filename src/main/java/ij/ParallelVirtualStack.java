@@ -1,6 +1,7 @@
 package ij;
 import ij.process.*;
 import ij.io.*;
+import ij.plugin.FileInfoVirtualStack;
 import ij.gui.ImageCanvas;
 import ij.util.Tools;
 import java.io.*;
@@ -715,6 +716,23 @@ public class ParallelVirtualStack extends VirtualStack {
 			aheadThread = null;
 			notifyAll();
 		}
+	}
+
+	/**
+	 * Whether the stack is known to give every plane an array of its own, so
+	 * that a plane may still be held when the next is asked for: ImageJ's
+	 * plain stack, whose planes are in memory, its virtual stack of a TIFF or
+	 * raw file, which reads each plane from the file into a new array, and
+	 * this one, which reads every block of planes into new arrays. Any other
+	 * class may give one array for every plane, filled anew each time, or
+	 * take turns with a few, as nothing in ImageJ forbids: also a subclass of
+	 * these three, and one that says it is not virtual. A plane of such a
+	 * stack is copied before the next is asked for, or it becomes another
+	 * plane.
+	 */
+	public static boolean givesOwnArrays(ImageStack stack) {
+		Class<?> c = stack.getClass();
+		return c == ImageStack.class || c == ParallelVirtualStack.class || c == FileInfoVirtualStack.class;
 	}
 
 	/** Default constructor. */

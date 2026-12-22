@@ -4,6 +4,7 @@ import java.lang.reflect.Array;
 import java.util.Arrays;
 
 import ij.ImageStack;
+import ij.ParallelVirtualStack;
 
 /**
  * JNI bindings for the parallel TIFF and Zarr writers (libParallelWriteC,
@@ -183,8 +184,12 @@ public class ParallelWriteNative {
 			long planeBytes = planeElems * (bits / 8);
 			// An image in memory is copied a run at a time (the copy pins it in
 			// batches itself), a virtual stack's planes a batch at a time, as
-			// they are read, so that few of them are in the heap at once
-			long batchBytes = stack.isVirtual() ? Math.min(VIRTUAL_BATCH_BYTES, Runtime.getRuntime().maxMemory() / 16) : Long.MAX_VALUE;
+			// they are read, so that few of them are in the heap at once.
+			// A stack that may fill the same array for the next plane is copied
+			// plane by plane: planes fetched together would all be the last one
+			// (see givesOwnArrays; until 1.6.4 they were saved so)
+			long batchBytes = !ParallelVirtualStack.givesOwnArrays(stack) ? 0
+				: stack.isVirtual() ? Math.min(VIRTUAL_BATCH_BYTES, Runtime.getRuntime().maxMemory() / 16) : Long.MAX_VALUE;
 			int batch = (int) Math.max(1, Math.min(count, batchBytes / Math.max(1, planeBytes)));
 			Object[] fetched = new Object[batch];
 			for (int done = 0; done < count;) {

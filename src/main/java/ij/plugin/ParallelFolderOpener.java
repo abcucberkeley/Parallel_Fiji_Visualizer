@@ -590,6 +590,10 @@ public class ParallelFolderOpener implements PlugIn {
 							ip = ip.resize((int)(width*this.scale/100.0), (int)(height*this.scale/100.0));
 						if (ip.getMin()<min) min = ip.getMin();
 						if (ip.getMax()>max) max = ip.getMax();
+						// PFV: the stack keeps the array, which the image may fill
+						// with its next plane (an image of another plugin's reader)
+						if (stackSize>1 && !ParallelVirtualStack.givesOwnArrays(inputStack))
+							ip = ip.duplicate();
 						stack.addSlice(label2, ip);
 					}
 				}

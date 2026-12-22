@@ -345,11 +345,9 @@ final class ImageJTiffWriter {
 			width = fi.width;
 			height = fi.height;
 			virtual = pixels instanceof VirtualStack ? (VirtualStack) pixels : null;
-			// A virtual stack may give the same array for every plane, filled
-			// anew each time, or take turns with a few: what waits to be written
-			// while the next is read must be a copy. Not of the plugin's own
-			// stack, which reads every block of planes into new arrays.
-			reuses = virtual != null && !(virtual instanceof ParallelVirtualStack);
+			// What waits to be written while the next plane is read must be a
+			// copy if the stack may fill the same array for it
+			reuses = virtual != null && !ParallelVirtualStack.givesOwnArrays(virtual);
 			planes = virtual == null ? (Object[]) pixels : null;
 			nothing = processor(1, 1, null);
 		}
