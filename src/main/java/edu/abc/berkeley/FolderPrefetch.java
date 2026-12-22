@@ -11,8 +11,11 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntConsumer;
+import java.util.function.Supplier;
 
+import ij.IJ;
 import ij.ImagePlus;
+import ij.ImageStack;
 
 /**
  * Opens a folder's TIFFs and Zarrs several at a time, ahead of the folder
@@ -26,6 +29,10 @@ import ij.ImagePlus;
  * whichever thread opens it, and the opener takes them in its own order, so
  * the folder opens exactly as it does one file at a time. A file that cannot
  * be opened throws when the opener takes it, as it would have then.
+ * <p>
+ * The files of a text list ({@link #startList}) are read the same way. Their
+ * images stay open, each by itself, and may be of any size, so where memory
+ * runs short they go back to one at a time (see {@link #take}).
  */
 public final class FolderPrefetch implements AutoCloseable {
 
@@ -40,9 +47,27 @@ public final class FolderPrefetch implements AutoCloseable {
 	/** The most the images read ahead may hold together, beside an eighth of the heap. */
 	private static final long MOST_AHEAD = 4L << 30;
 
-	private final String directory;
-	private final String[] files;
+	/**
+	 * A list of files of up to {@link #SMALL} begins with this many opened one
+	 * after another: in a Java just started nothing is loaded or compiled yet,
+	 * and eight readers at that together took the first list, of 20 small
+	 * files, 1.4 times as long as one after another; after two files it is as
+	 * fast, and 500 files open sooner too.
+	 */
+	private static final int ALONE = 2;
+	private static final long SMALL = 16L << 20;
+
+	/** The files, in the order they are taken. */
+	private final String[] paths;
 	private final boolean[] ours;
+	/** A TIFF of them that the opener has described, or null. */
+	private final TiffImage described;
+	/** The files of a text list, not of a folder. */
+	private final boolean list;
+	/** Of a list: the Log's lines from opening each file, until it is taken. */
+	private final List<List<String>> lines;
+	/** Of a list: the last image fit in memory (while they do not, none is read ahead). */
+	private boolean roomy = true;
 	/** The bytes of the TIFFs opened here (0: a Zarr folder). */
 	private final long[] stored;
 	private final ThreadPoolExecutor pool;
@@ -50,6 +75,8 @@ public final class FolderPrefetch implements AutoCloseable {
 	/** Files read ahead whatever they hold: two for each of the few readers. */
 	private final int sure;
 	private final int cores;
+	/** The files' typical size, and the most heap there is. */
+	private final long size, maxHeap;
 	/** What the images read ahead may hold together, for the files past the sure ones. */
 	private final long budget;
 	/** Past this much heap in images, only the sure files are read ahead (3/4 of it). */
@@ -151,22 +178,54 @@ public final class FolderPrefetch implements AutoCloseable {
 	}
 
 	static FolderPrefetch start(String directory, String[] files, TiffImage described, int cores, long maxHeap) {
+		final String[] paths = new String[files.length];
 		final boolean[] ours = new boolean[files.length];
 		final long[] stored = new long[files.length];
 		lookUp(files.length, i -> {
-			File f = new File(directory + File.separator + files[i]);
+			paths[i] = directory + File.separator + files[i];
+			File f = new File(paths[i]);
 			ours[i] = !"RoiSet.zip".equals(files[i]) && (PRT.isTiff(files[i]) || ZarrMetadata.isZarr(f));
 			if (ours[i] && !f.isDirectory()) stored[i] = f.length();
 		});
+		return start(paths, ours, stored, described, described != null ? Arrays.asList(files).indexOf(described.title) : -1, false, cores, maxHeap);
+	}
+
+	/**
+	 * Reads ahead for the TIFFs and Zarr folders of a text list (their paths,
+	 * in the list's order), or returns null when one at a time is as fast (up
+	 * to two files, or big ones) or needed: while ImageJ has a global
+	 * calibration, an image of another one asks the user about it, and the
+	 * answer counts for the images after it.
+	 */
+	static FolderPrefetch startList(String[] paths) {
+		return startList(paths, Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory());
+	}
+
+	static FolderPrefetch startList(String[] paths, int cores, long maxHeap) {
+		if (paths.length < 3 || ImagePlus.getStaticGlobalCalibration() != null) return null;
+		final boolean[] ours = new boolean[paths.length];
+		final long[] stored = new long[paths.length];
+		lookUp(paths.length, i -> {
+			File f = new File(paths[i]);
+			ours[i] = true;
+			if (!f.isDirectory()) stored[i] = f.length();
+		});
+		return start(paths, ours, stored, null, -1, true, cores, maxHeap);
+	}
+
+	/** described is the file at index at (-1: of none, and it tells nothing). */
+	private static FolderPrefetch start(String[] paths, boolean[] ours, long[] stored, TiffImage described, int at, boolean list, int cores,
+		long maxHeap)
+	{
 		int count = 0;
 		for (boolean o : ours)
 			if (o) count++;
 		if (count < 2) return null;
-		long size = typicalSize(directory, files, ours);
-		// A TIFF much bigger than the folder's typical file is read by the
+		long size = typicalSize(paths, ours);
+		// A TIFF much bigger than the typical file is read by the
 		// opener itself, with every core, rather than by a reader given a few
 		long biggest = Math.max(4 * size, 64L << 20);
-		for (int i = 0; i < files.length; i++) {
+		for (int i = 0; i < paths.length; i++) {
 			if (ours[i] && stored[i] > biggest) {
 				ours[i] = false;
 				count--;
@@ -174,11 +233,12 @@ public final class FolderPrefetch implements AutoCloseable {
 		}
 		if (count < 2) return null;
 		// (a file that is filtered out, or read by the opener, tells nothing)
-		int at = described != null ? Arrays.asList(files).indexOf(described.title) : -1;
 		boolean tells = at >= 0 && ours[at];
 		long imageBytes = tells ? described.planeBytes() : 0;
 		long imageHeap = tells ? HeapFit.needed(described.planes(), described.bytesPerPlane()) : 0;
 		int few = fewReaders(size, cores, maxHeap), readers = readers(size, imageBytes, imageHeap, count, cores, maxHeap);
+		// (a short list's few files share all the cores)
+		if (list) few = Math.min(few, count);
 		String forced = System.getProperty(READERS_PROPERTY);
 		if (forced != null) {
 			try {
@@ -198,7 +258,7 @@ public final class FolderPrefetch implements AutoCloseable {
 		catch (Throwable e) {
 			return null;
 		}
-		return new FolderPrefetch(directory, files, ours, stored, imageHeap, readers, few, maxHeap, cores);
+		return new FolderPrefetch(paths, ours, stored, described, list, size, imageHeap, readers, few, maxHeap, cores);
 	}
 
 	/**
@@ -243,11 +303,11 @@ public final class FolderPrefetch implements AutoCloseable {
 	}
 
 	/** The median size of the first 16 files the plugin opens (a Zarr's from its metadata). */
-	static long typicalSize(String directory, String[] files, boolean[] ours) {
+	static long typicalSize(String[] paths, boolean[] ours) {
 		List<Long> sizes = new ArrayList<Long>();
-		for (int i = 0; i < files.length && sizes.size() < 16; i++) {
+		for (int i = 0; i < paths.length && sizes.size() < 16; i++) {
 			if (!ours[i]) continue;
-			File f = new File(directory, files[i]);
+			File f = new File(paths[i]);
 			if (f.isDirectory()) {
 				try {
 					ZarrMetadata m = ZarrMetadata.read(f);
@@ -265,13 +325,17 @@ public final class FolderPrefetch implements AutoCloseable {
 		return s[s.length / 2];
 	}
 
-	private FolderPrefetch(String directory, String[] files, boolean[] ours, long[] stored, long imageHeap, int readers, int few,
-		long maxHeap, int cores)
+	private FolderPrefetch(String[] paths, boolean[] ours, long[] stored, TiffImage described, boolean list, long size, long imageHeap,
+		int readers, int few, long maxHeap, int cores)
 	{
-		this.directory = directory;
-		this.files = files;
+		this.paths = paths;
 		this.ours = ours;
+		this.described = described;
+		this.list = list;
+		this.lines = list ? new ArrayList<List<String>>(java.util.Collections.<List<String>>nCopies(paths.length, null)) : null;
 		this.stored = stored;
+		this.size = size;
+		this.maxHeap = maxHeap;
 		this.imageHeap = imageHeap;
 		this.readers = readers;
 		this.few = Math.min(few, readers);
@@ -281,7 +345,7 @@ public final class FolderPrefetch implements AutoCloseable {
 		this.nearlyFull = maxHeap / 4 * 3;
 		this.held = HeapFit.held();
 		this.threadsEach = Math.max(1, cores / this.few);
-		this.pending = new ArrayList<Future<ImagePlus>>(java.util.Collections.<Future<ImagePlus>>nCopies(files.length, null));
+		this.pending = new ArrayList<Future<ImagePlus>>(java.util.Collections.<Future<ImagePlus>>nCopies(paths.length, null));
 		final AtomicInteger n = new AtomicInteger();
 		this.pool = new ThreadPoolExecutor(this.few, this.few, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<Runnable>(), r -> {
 			Thread t = new Thread(r, "PFV folder reader " + n.incrementAndGet());
@@ -303,13 +367,17 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * file does not tell), and the heap has room. Once it is nearly full,
 	 * only the few readers go on: of a folder that does not fit, every file
 	 * being read would have the whole heap collected, one after another.
+	 * <p>
+	 * Of a list, any file may be taken, also one not read ahead for its size,
+	 * and an image is what it would be with the files opened one at a time:
+	 * nothing is read ahead once the heap is nearly full, and an image that did
+	 * not fit in memory beside those read ahead is opened again without them.
 	 *
 	 * @throws RuntimeException or Error what opening the file threw
 	 */
 	public ImagePlus take(int i) {
 		readAhead(i);
-		Future<ImagePlus> f = pending.set(i, null);
-		ImagePlus imp = f == null ? open(i) : opened(i, f);
+		ImagePlus imp = list ? takeOfList(i) : takeOfFolder(i);
 		taken++;
 		if (imp != null) {
 			long heap = HeapFit.heldBy(imp);
@@ -319,18 +387,93 @@ public final class FolderPrefetch implements AutoCloseable {
 		return imp;
 	}
 
+	private ImagePlus takeOfFolder(int i) {
+		Future<ImagePlus> f = pending.set(i, null);
+		return f == null ? open(i) : opened(i, f);
+	}
+
+	/** The list's file at index i, its Log lines shown now, in the list's order. */
+	private ImagePlus takeOfList(int i) {
+		Future<ImagePlus> f = pending.set(i, null);
+		ImagePlus imp = null;
+		boolean shortOfMemory = false;
+		Throwable failure = null;
+		try {
+			imp = f != null ? opened(i, f) : keepingLines(i);
+			shortOfMemory = isVirtual(imp);
+		}
+		catch (OutOfMemoryError e) {
+			shortOfMemory = true;
+			failure = e;
+		}
+		catch (RuntimeException | Error e) {
+			failure = e;
+		}
+		// (what the readers have read or are reading took part of the memory)
+		if (shortOfMemory && dropAhead(i)) {
+			imp = null;
+			f = null;
+			lines.set(i, null);
+			// (HeapFit counts what was dropped until it is collected)
+			System.gc();
+			imp = open(i);
+		}
+		else {
+			List<String> said = lines.set(i, null);
+			if (said != null) for (String line : said) IJ.log(line);
+			if (failure instanceof Error) throw (Error) failure;
+			if (failure != null) throw (RuntimeException) failure;
+		}
+		roomy = !isVirtual(imp);
+		return imp;
+	}
+
+	/** Whether the image opened as a virtual stack for want of memory. */
+	private static boolean isVirtual(ImagePlus imp) {
+		return imp.getStack().isVirtual() && !Boolean.getBoolean("pfv.forceVirtual");
+	}
+
+	/**
+	 * Drops the files read ahead of the one at index i, once those being read
+	 * are done, to be read again later; false if none held memory beside it.
+	 */
+	private boolean dropAhead(int i) {
+		boolean dropped = false;
+		for (int j = i + 1; j < submitted; j++) {
+			Future<ImagePlus> f = pending.set(j, null);
+			if (f == null) continue;
+			dropped = true;
+			if (!pool.remove((Runnable) f)) {
+				try {
+					opened(j, f);
+				}
+				catch (RuntimeException | Error e) {
+					// it is thrown when the file is opened again
+				}
+			}
+			lines.set(j, null);
+		}
+		submitted = Math.min(submitted, i + 1);
+		return dropped;
+	}
+
 	/** Hands the readers the files from i on, as many as may be read ahead. */
 	private void readAhead(int i) {
+		if (!roomy || list && taken < ALONE && size <= SMALL) {
+			submitted = Math.max(submitted, i + 1);
+			return;
+		}
 		if (held > nearlyFull) resize(few);
-		else if (taken >= sure) resize(readers);
+		else if (taken >= sure) resize(manyReaders());
 		int window = 2 * pool.getMaximumPoolSize();
 		long ahead = 0;
 		for (int j = i; j < submitted; j++)
 			if (pending.get(j) != null) ahead += Math.max(stored[j], imageHeap);
-		for (; submitted < files.length && submitted <= i + window; submitted++) {
+		for (; submitted < paths.length && submitted <= i + window; submitted++) {
 			final int j = submitted;
 			if (!ours[j]) continue;
 			ahead += Math.max(stored[j], imageHeap);
+			if (list && j > i && (ahead > budget || held + ahead > nearlyFull)) return;
 			if (j > i + sure && (imageHeap == 0 || ahead > budget || held + ahead > nearlyFull)) return;
 			pending.set(j, pool.submit(() -> read(j)));
 		}
@@ -355,6 +498,14 @@ public final class FolderPrefetch implements AutoCloseable {
 		threadsEach = Math.max(1, cores / n);
 	}
 
+	/**
+	 * The files read at once after the first ones. No file of a list was
+	 * described, so there the images taken so far tell whether they are small.
+	 */
+	private int manyReaders() {
+		return list ? Math.min(readers, Math.max(few, readers(size, imageHeap, imageHeap, paths.length, cores, maxHeap))) : readers;
+	}
+
 	/** How many files are read at once now. */
 	int readersNow() {
 		return pool.getMaximumPoolSize();
@@ -373,7 +524,7 @@ public final class FolderPrefetch implements AutoCloseable {
 		}
 		catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
-			throw new RuntimeException("Interrupted while opening " + files[i], e);
+			throw new RuntimeException("Interrupted while opening " + new File(paths[i]).getName(), e);
 		}
 	}
 
@@ -387,7 +538,7 @@ public final class FolderPrefetch implements AutoCloseable {
 	private ImagePlus read(int i) {
 		ProgressEstimator.quietInThisThread();
 		ParallelReadNative.limitThreads(threadsEach);
-		ImagePlus imp = open(i);
+		ImagePlus imp = list ? keepingLines(i) : open(i);
 		// The opener asks each image for its stack, which finds the display
 		// range of its current plane (a pass over it); asked here, the reader
 		// makes that pass and the opener's one thread finds it done. The same
@@ -398,9 +549,57 @@ public final class FolderPrefetch implements AutoCloseable {
 
 	/** Exactly how the folder opener opens a TIFF or Zarr. */
 	private ImagePlus open(int i) {
-		String path = directory + File.separator + files[i];
-		if (PRT.isTiff(path)) return new PRT(path, false).getImp();
-		return new PRZ(path, false).getImp();
+		if (PRT.isTiff(paths[i])) return new PRT(paths[i], false, described).getImp();
+		return new PRZ(paths[i], false).getImp();
+	}
+
+	/** The Log's lines of a list's file being opened on this thread, or null when they go to the Log at once. */
+	private static final ThreadLocal<List<String>> LINES = new ThreadLocal<List<String>>();
+
+	/** {@link #open}, its lines for the Log kept until the file is taken. */
+	private ImagePlus keepingLines(int i) {
+		List<String> said = new ArrayList<String>();
+		LINES.set(said);
+		try {
+			return open(i);
+		}
+		finally {
+			LINES.remove();
+			lines.set(i, said);
+		}
+	}
+
+	/**
+	 * ImageJ numbers its images (ImagePlus.getID) by a count it changes without
+	 * a lock: of images made by several threads at once, two could get the same
+	 * number, and ImageJ then took one window for the other. So the readers
+	 * and the folder opener make theirs in turn.
+	 */
+	private static final Object NUMBERS = new Object();
+
+	/** new ImagePlus(title, stack), numbered in turn. */
+	public static ImagePlus newImage(String title, ImageStack stack) {
+		ImagePlus imp;
+		synchronized (NUMBERS) {
+			imp = new ImagePlus();
+		}
+		// (a virtual stack reads its first plane here)
+		imp.setStack(title, stack);
+		return imp;
+	}
+
+	/** The image that make makes of one it was given, a composite say, numbered in turn. */
+	public static ImagePlus newImage(Supplier<ImagePlus> make) {
+		synchronized (NUMBERS) {
+			return make.get();
+		}
+	}
+
+	/** Shows a line about the file the calling thread opens in ImageJ's Log: a list's files' in the list's order. */
+	static void log(String line) {
+		List<String> said = LINES.get();
+		if (said != null) said.add(line);
+		else IJ.log(line);
 	}
 
 	/** Stops reading ahead: files being read are finished and dropped. */

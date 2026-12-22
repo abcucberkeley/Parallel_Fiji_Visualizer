@@ -11,6 +11,7 @@ import static edu.abc.berkeley.ParallelReadNative.TIFF_WIDTH;
 
 import java.io.File;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -67,7 +68,11 @@ public final class TiffImage {
 		}
 	}
 
+	/** For tests: how many files have been described. */
+	static final AtomicInteger described = new AtomicInteger();
+
 	private TiffImage(String path) {
+		described.incrementAndGet();
 		this.path = path;
 		this.title = new File(path).getName();
 		this.info = new ParallelReadNative().getTiffInfo(path);
@@ -112,6 +117,11 @@ public final class TiffImage {
 			throw new IllegalArgumentException(title + " holds no whole slice of its " + claimedSlices + " (each " + slice + " bytes, from byte "
 				+ offset + "), as the file is " + length + " bytes (is it damaged?)");
 		return Math.min(held, claimedSlices);
+	}
+
+	/** The directories ImageJ reads to describe the file: an ImageJ stack's first tells it all, others' every one. */
+	long directories() {
+		return info[TIFF_IMAGEJ] != 0 ? 1 : slices;
 	}
 
 	/** 8-bit color, shown as ImageJ RGB. */

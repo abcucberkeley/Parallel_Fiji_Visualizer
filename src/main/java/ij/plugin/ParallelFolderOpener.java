@@ -314,7 +314,7 @@ public class ParallelFolderOpener implements PlugIn {
 				for (int i=this.start-1; i<list.length; i++) {
 					String cFile = directory+File.separator+list[i]; 
 					if(PRT.isTiff(cFile)) {
-						PRT prt = new PRT(cFile);
+						PRT prt = new PRT(cFile, true, described); // PFV: described once
 					}
 					else if(ZarrMetadata.isZarr(new File(cFile))) {
 						PRZ prz = new PRZ(cFile);
@@ -444,7 +444,7 @@ public class ParallelFolderOpener implements PlugIn {
 							imp = prefetch.take(i);
 						}
 						else if(PRT.isTiff(cFile)) {
-							PRT prt = new PRT(cFile,false);
+							PRT prt = new PRT(cFile, false, described); // PFV: described once
 							imp = prt.getImp();
 						}
 						else if(ZarrMetadata.isZarr(new File(cFile))) {
@@ -506,7 +506,7 @@ public class ParallelFolderOpener implements PlugIn {
 					continue;
 				if (imp.getWidth()!=width || imp.getHeight()!=height) {
 					if (stackWidth>0 && stackHeight>0) {
-						ImagePlus imp2 = imp.createImagePlus();
+						ImagePlus imp2 = FolderPrefetch.newImage(imp::createImagePlus);
 						ImageProcessor ip = imp.getProcessor();
 						ImageProcessor ip2 = ip.createProcessor(width,height);
 						ip2.insert(ip, 0, 0);
@@ -622,7 +622,7 @@ public class ParallelFolderOpener implements PlugIn {
 			else imp2 = new ImagePlus(title, stack);
 			*/
 			
-			ImagePlus imp2 = new ImagePlus(title, stack);
+			ImagePlus imp2 = FolderPrefetch.newImage(title, stack);
 			
 			if (imp2.getType()==ImagePlus.GRAY16 || imp2.getType()==ImagePlus.GRAY32)
 				imp2.getProcessor().setMinAndMax(min, max);
@@ -677,7 +677,9 @@ public class ParallelFolderOpener implements PlugIn {
 				int zSlices = layout.filesPerCell*firstZ;
 				if (!stack.isVirtual() && stack.size()==layout.channels*zSlices*layout.frames) {
 					String mode = layout.channels<=7 ? "Composite" : "Color";
-					imp2 = HyperStackConverter.toHyperStack(imp2, layout.channels, zSlices, layout.frames, "xyzct", mode);
+					final ImagePlus planar = imp2;
+					final int channels = layout.channels, frames = layout.frames;
+					imp2 = FolderPrefetch.newImage(() -> HyperStackConverter.toHyperStack(planar, channels, zSlices, frames, "xyzct", mode));
 					imp2.setTitle(title);
 				} else if (stack.isVirtual() && firstZ==1 && layout.filesPerCell==1 && stack.size()==layout.channels*layout.frames) {
 					imp2.setDimensions(layout.channels, 1, layout.frames);

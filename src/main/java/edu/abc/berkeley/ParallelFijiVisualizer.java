@@ -34,8 +34,43 @@ public class ParallelFijiVisualizer implements PlugIn {
     public void run(final String args ) {
     	
     	// Create a drag and drop frame that will open dropped files
-    	new DragDropFrame();
+		start(() -> new DragDropFrame());
     }
+
+	/** Opens the window, then prepares the first open; returns the thread that does. */
+	static Thread start(Runnable window) {
+		window.run();
+		return prepare();
+	}
+
+	/**
+	 * Loads what the first open needs on a thread of its own while the user
+	 * looks for a file: the native libraries, which are unpacked from the jar
+	 * first, and the classes that read (a small image then opens in 0.01 s
+	 * instead of 0.1). An open that starts meanwhile waits for the libraries.
+	 * What fails here is not said: the first open tries again and explains it,
+	 * as without this thread. So the libraries are loaded by themselves, not by
+	 * a class that needs them, which Java would not initialize a second time.
+	 */
+	static Thread prepare() {
+		Thread t = new Thread(() -> {
+			try {
+				NativeLibraries.load();
+				ParallelReadNative.threadLimit();
+				HeapFit.fits(1, 1);
+				HeapFit.shortPlanes(1, 1);
+				ImageJDescription.read("", 1); // (of no file: null)
+				for (Class<?> c : new Class<?>[] { PRT.class, TiffImage.class, TiffReadAhead.class, ProgressEstimator.class, PRZ.class, ZarrImage.class,
+					ZarrMetadata.class, Json.class }) Class.forName(c.getName());
+			}
+			catch (Throwable e) {
+				// the first open's to explain
+			}
+		}, "PFV start-up");
+		t.setDaemon(true);
+		t.start();
+		return t;
+	}
 
     /**
      * This main function serves for development purposes.

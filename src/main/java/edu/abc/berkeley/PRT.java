@@ -17,7 +17,6 @@ import ij.Prefs;
 import ij.WindowManager;
 import ij.gui.GenericDialog;
 import ij.io.FileInfo;
-import ij.io.Opener;
 import ij.measure.Calibration;
 import ij.process.ImageProcessor;
 import ij.io.FileOpener;
@@ -31,6 +30,8 @@ import ij.io.FileOpener;
 public class PRT {
 	private ImagePlus imp;
 	private static boolean showConflictMessage = true;
+	/** ImageJ's description of a file of up to this many directories is read after the pixels, not beside them. */
+	static final int DIRECTORIES_AT_ONCE = 256;
 	
 	/** The Log's line for a stack whose file holds held of its claimed slices. */
 	public static String endsEarly(String name, long held, long claimed) {
@@ -44,23 +45,29 @@ public class PRT {
 	}
 
 	public PRT(String fileName, boolean showImage){
+		this(fileName, showImage, null);
+	}
+
+	/**
+	 * Opens the file with described, what TiffImage.open said of it a moment
+	 * ago (null, or another file's: it is asked here).
+	 */
+	public PRT(String fileName, boolean showImage, TiffImage described){
 		File f = new File(fileName);
 		// Metadata (ImageJ's IFD scan and cpp-tiff's) can take seconds on a
 		// many-slice tiff; show life before the size is known
 		ProgressEstimator.starting("Reading " + f.getName());
-		TiffImage tiff = TiffImage.open(fileName);
+		TiffImage tiff = described != null && described.path.equals(fileName) ? described : TiffImage.open(fileName);
 		// An ImageJ stack whose file ends early opens the slices it holds
-		if(tiff.slices < tiff.claimedSlices) IJ.log(endsEarly(f.getName(), tiff.slices, tiff.claimedSlices));
+		if(tiff.slices < tiff.claimedSlices) FolderPrefetch.log(endsEarly(f.getName(), tiff.slices, tiff.claimedSlices));
 		// ImageJ's description of the file (cpp-tiff's sizes are the ones the
-		// pixels are read with). ImageJ walks every directory of a plain stack
-		// (~0.1 s per 1000 slices), so it reads it on its own thread while
-		// cpp-tiff reads the pixels. It cannot read BigTIFFs (cpp-tiff writes
-		// nothing else): 1.54f misreads them into nonsense, for some files
-		// taking half a minute, and later versions refuse them, so they go
-		// without.
-		FutureTask<FileInfo[]> imageJInfo = null;
-		if(!isBigTiff(fileName)) {
-			imageJInfo = new FutureTask<FileInfo[]>(() -> Opener.getTiffFileInfo(fileName));
+		// pixels are read with). ImageJ reads every directory of a plain stack
+		// (~3 ms per 1000 slices), so for a deep one, and for the first file, it does on
+		// its own thread while cpp-tiff reads the pixels; for others a thread costs
+		// more, and it does after them: a file they cannot be read of fails at once
+		FutureTask<FileInfo[]> imageJInfo = new FutureTask<FileInfo[]>(() -> ImageJDescription.read(fileName, tiff.directories()));
+		boolean beside = tiff.directories() > DIRECTORIES_AT_ONCE || ImageJDescription.asked.get() == 0;
+		if(beside) {
 			Thread metadata = new Thread(imageJInfo, "PFV TIFF metadata");
 			metadata.setDaemon(true);
 			metadata.start();
@@ -84,7 +91,8 @@ public class PRT {
 					heap.release();
 				}
 			}
-			if(pixels == null && !forced) IJ.log(HeapFit.virtualMessage(f.getName(), planes, tiff.bytesPerPlane(), heap != null));
+			if(pixels == null && !forced) FolderPrefetch.log(HeapFit.virtualMessage(f.getName(), planes, tiff.bytesPerPlane(), heap != null));
+			if(!beside) imageJInfo.run();
 			ImagePlus imp = image(f, tiff, imageJInfo, pixels);
 			this.imp = imp;
 			if(showImage) imp.show();
@@ -97,7 +105,7 @@ public class PRT {
 	/** The image of tiff: its planes pixels, or a virtual stack when they are null. */
 	private ImagePlus image(File f, TiffImage tiff, FutureTask<FileInfo[]> imageJInfo, Object[] pixels) {
 		boolean isVirtual = pixels == null;
-		FileInfo fi = imageJInfo != null ? firstInfo(imageJInfo) : null;
+		FileInfo fi = firstInfo(imageJInfo);
 		FileOpener fo = new FileOpener(null);
 		ColorModel cm = fi != null ? fo.createColorModel(fi) : null;
 		ImageStack stack;
@@ -105,7 +113,7 @@ public class PRT {
 		if(!isVirtual) {
 			stack = new ImageStack(tiff.width, tiff.height, cm);
 			for(Object p : pixels) stack.addSlice(null, p);
-			imp = new ImagePlus(f.getName(), stack);
+			imp = FolderPrefetch.newImage(f.getName(), stack);
 		}
 		else {
 			// Planes are read in blocks as they are shown, each with its own progress
@@ -113,7 +121,7 @@ public class PRT {
 			ParallelVirtualStack pVStack = new ParallelVirtualStack(tiff);
 			if(cm != null) pVStack.setColorModel(cm);
 			stack = pVStack;
-			imp = new ImagePlus(f.getName(), pVStack);
+			imp = FolderPrefetch.newImage(f.getName(), pVStack);
 		}
 
 		if(fi != null) {
@@ -157,8 +165,8 @@ public class PRT {
 		// Composites draw every channel at once; virtual stacks stay hyperstacks
 		// that show one channel at a time, like zarrs too large for memory
 		if(!isVirtual) {
-			if(samplesAsChannels && tiff.channels() <= CompositeImage.MAX_CHANNELS) imp = new CompositeImage(imp, IJ.COMPOSITE);
-			else if(fi != null) imp = makeComposite(imp, fi);
+			if(samplesAsChannels && tiff.channels() <= CompositeImage.MAX_CHANNELS) return FolderPrefetch.newImage(() -> new CompositeImage(imp, IJ.COMPOSITE));
+			if(fi != null) return makeComposite(imp, fi);
 		}
 		return imp;
 	}
@@ -209,7 +217,8 @@ public class PRT {
 				else if (fi.description.indexOf("mode=gray")!=-1)
 					mode = IJ.GRAYSCALE;
 			}
-			imp = new CompositeImage(imp, mode);
+			int shown = mode;
+			return FolderPrefetch.newImage(() -> new CompositeImage(imp, shown));
 		}
 		return imp;
 	}

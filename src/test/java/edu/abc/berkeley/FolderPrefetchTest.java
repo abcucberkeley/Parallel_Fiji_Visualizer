@@ -13,6 +13,7 @@ import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -628,6 +629,20 @@ public class FolderPrefetchTest {
 		assertTrue("the interruption was lost", Thread.interrupted());
 	}
 
+	/** The first file is described when the folder is looked at, and not again when it is read, however that is. */
+	@Test
+	public void everyFileIsDescribedOnce() throws Exception {
+		File dir = tmp.newFolder("described");
+		ParallelWriteNative writer = new ParallelWriteNative();
+		for (int f = 0; f < 20; f++)
+			writer.parallelWriteTiff(new File(dir, String.format("img_%02d.tif", f)).getPath(), shortSlices(f, 2), W, H, 2, 16);
+		for (int readers : new int[] { 1, 6 }) {
+			int before = TiffImage.described.get();
+			assertEquals(40, open(dir, readers).getStackSize());
+			assertEquals(readers + " readers", 20, TiffImage.described.get() - before);
+		}
+	}
+
 	/** What a folder's entries are taken for: subfolders are left out, Zarr images and all else kept in order. */
 	@Test
 	public void subfoldersAreLeftOut() throws Exception {
@@ -692,8 +707,9 @@ public class FolderPrefetchTest {
 	}
 
 	/**
-	 * 1.6.4 asked for one entry after another, and had ImageJ read the first
-	 * TIFF's description once more than the others'.
+	 * 1.6.4 asked for one entry after another, had ImageJ read the first
+	 * TIFF's description once more than the others', and opened each once more
+	 * to look for a BigTIFF.
 	 */
 	@Test
 	@SuppressWarnings({ "removal", "deprecation" })
@@ -723,6 +739,6 @@ public class FolderPrefetchTest {
 		assertEquals(3, imp.getStackSize());
 		assertTrue("entries asked for at once: " + requests.most, requests.most >= 8);
 		assertEquals(requests.opens.toString(), 3, requests.opens.size());
-		assertEquals("opens of each TIFF by Java: " + requests.opens, 1, new HashSet<Integer>(requests.opens.values()).size());
+		assertEquals("opens of each TIFF by Java: " + requests.opens, new HashSet<Integer>(Collections.singleton(1)), new HashSet<Integer>(requests.opens.values()));
 	}
 }

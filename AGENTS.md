@@ -107,11 +107,14 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
   16 or so are in: 32 to 64 of up to 1 MB (twice the cores), 8 to 32 of up to 16 MB (one per core), fewer when what
   is read ahead would pass 4 GiB or an eighth of the heap. Each reader thread's OpenMP count is cores ÷ readers, at
   least 1, whatever `OMP_NUM_THREADS` says. The folder's entries are looked up 16 at a time.
+- A text list's files are read the same way, after the first two, and shown in the list's order; one at a time while
+  they are big, once the heap is nearly full, and while ImageJ has a global calibration.
 - An image that does not fit in Fiji's memory opens as a virtual stack, read a block of planes at a time; one
   that runs out of memory while being read opens as a virtual stack instead of failing.
 - A save holds a run of planes, not a copy of the image: about 1 GB (TIFF) to 5 GB (Zarr) beside Fiji's
   memory; a Zarr save holds at least 256 planes, about 17 GB for planes of 8192 × 4096 16-bit pixels.
-- The native libraries are extracted from the jar to a temporary folder when first used.
+- The native libraries are extracted from the jar to a temporary folder when first used, or on a thread of their own
+  as soon as the plugin's window is open.
 
 ### Limits and pitfalls
 
@@ -169,7 +172,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the
   suite passes with `-Pnative`. There is no linter or formatter: keep the surrounding code's style.
 - The suite needs no display; unset `DISPLAY` when running it remotely (an unreachable X server fails 4 tests).
-- Without `-Pnative` the Java-only tests run and those that need the natives skip (98 run, 56 of them skipped,
+- Without `-Pnative` the Java-only tests run and those that need the natives skip (113 run, 58 of them skipped,
   on Linux); `-Dpfv.requireNatives=true` makes the latter fail instead. Commits still need the `-Pnative` suite.
 - CI checks the staged natives after zipping them: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (and the other checks in `.github/scripts/`).

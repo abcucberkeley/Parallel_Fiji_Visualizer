@@ -496,7 +496,7 @@ public class MemoryFallbackTest {
 	}
 
 	/** Collects until the plugin's planes that are garbage are gone. */
-	private static void collectAll() throws InterruptedException {
+	static void collectAll() throws InterruptedException {
 		for (int i = 0; i < 3; i++) {
 			System.gc();
 			Thread.sleep(20);

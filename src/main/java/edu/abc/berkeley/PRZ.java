@@ -2,7 +2,6 @@ package edu.abc.berkeley;
 
 import java.io.File;
 
-import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
 import ij.ParallelVirtualStack;
@@ -53,7 +52,7 @@ public class PRZ {
 					heap.release();
 				}
 			}
-			if(planes == null && !forced) IJ.log(HeapFit.virtualMessage(zarr.title, planeCount, bytesPerPlane, heap != null));
+			if(planes == null && !forced) FolderPrefetch.log(HeapFit.virtualMessage(zarr.title, planeCount, bytesPerPlane, heap != null));
 			ImagePlus imp = image(f, zarr, x0, y0, z0, w, h, d, planes);
 			this.imp = imp;
 			if(showImage) imp.show();
@@ -71,9 +70,10 @@ public class PRZ {
 			ImageStack stack = new ImageStack((int)w, (int)h);
 			stack.setBitDepth(zarr.displayBits());
 			for(Object plane : planes) stack.addSlice(null, plane);
-			imp = new ImagePlus(zarr.title, stack);
+			final ImagePlus planar = FolderPrefetch.newImage(zarr.title, stack);
+			imp = planar;
 			// The planes are in ImageJ's czt order
-			if(c > 1 || t > 1) imp = HyperStackConverter.toHyperStack(imp, (int)c, (int)d, (int)t, "xyczt", c <= 7 ? "Composite" : "Color");
+			if(c > 1 || t > 1) imp = FolderPrefetch.newImage(() -> HyperStackConverter.toHyperStack(planar, (int)c, (int)d, (int)t, "xyczt", c <= 7 ? "Composite" : "Color"));
 			FileInfo fileInfo = imp.getOriginalFileInfo();
 			if (fileInfo == null) {
 			    fileInfo = new FileInfo(); // Create a new FileInfo if none exists
@@ -84,7 +84,7 @@ public class PRZ {
 		}
 		else {
 			ParallelVirtualStack pVStack = new ParallelVirtualStack(zarr, x0, y0, z0, (int)w, (int)h, (int)d);
-			imp = new ImagePlus(zarr.title, pVStack);
+			imp = FolderPrefetch.newImage(zarr.title, pVStack);
 			if(c > 1 || t > 1) {
 				imp.setDimensions((int)c, (int)d, (int)t);
 				imp.setOpenAsHyperStack(true);
