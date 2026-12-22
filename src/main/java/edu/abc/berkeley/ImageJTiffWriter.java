@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.Set;
 
 import ij.CompositeImage;
@@ -425,6 +426,11 @@ final class ImageJTiffWriter {
 		final List<int[]> ranges = new ArrayList<>(1);
 	}
 
+	/** For tests: so many writing threads end without a word once they have taken a piece. */
+	static final AtomicInteger losesWritersForTests = new AtomicInteger();
+	/** How long a wait of one thread for another lasts, in ms, before it looks whether that one is alive. */
+	private static final long LOOK_MILLIS = 500;
+
 	/** The threads: each takes the next piece, converts it to its buffer, waits for its turn and writes it. */
 	private static final class Pipe implements AutoCloseable {
 		private final int type, pixelBytes;
@@ -439,6 +445,8 @@ final class ImageJTiffWriter {
 		private long added = 0, written = 0, pendingBytes = 0;
 		private Throwable failure;
 		private boolean closing = false;
+		/** The save's thread */
+		private final Thread saver = Thread.currentThread();
 
 		Pipe(FileInfo fi) {
 			type = fi.fileType;
@@ -509,13 +517,24 @@ final class ImageJTiffWriter {
 			}
 		}
 
-		/** Waits (called with the lock) for a state of the pipe, or throws what failed in it. As FileSaver, a save goes on when interrupted. */
+		/**
+		 * Waits (called with the lock) for a state of the pipe, or throws what
+		 * failed in it. As FileSaver, a save goes on when interrupted. With the
+		 * heap full Java can end a thread without its last lines ("failed
+		 * reallocation of scalar replaced objects"), and the piece it had is
+		 * never written: the save has failed.
+		 */
 		private void awaitUntil(java.util.function.BooleanSupplier state) throws IOException {
 			boolean interrupted = false;
 			try {
 				while (failure == null && !state.getAsBoolean()) {
+					for (Thread t : threads) if (!t.isAlive()) failure = new IOException("A writing thread ended early (Fiji's memory may have run short)");
+					if (failure != null) {
+						notifyAll();
+						break;
+					}
 					try {
-						wait();
+						wait(LOOK_MILLIS);
 					}
 					catch (InterruptedException e) {
 						interrupted = true;
@@ -534,6 +553,7 @@ final class ImageJTiffWriter {
 			byte[] rgb = pixelBytes == 3 ? new byte[3 << 14] : null;
 			try {
 				for (Piece p; (p = take()) != null;) {
+					if (losesWritersForTests.get() > 0 && losesWritersForTests.getAndDecrement() > 0) return;
 					buffer.clear();
 					for (int i = 0; i < p.planes.size(); i++) convert(p.planes.get(i), p.ranges.get(i)[0], p.ranges.get(i)[1], buffer, rgb);
 					// (a virtual stack's planes are garbage from here on)
@@ -541,7 +561,7 @@ final class ImageJTiffWriter {
 					buffer.flip();
 					FileChannel to;
 					synchronized (this) {
-						while (written != p.number && failure == null && !closing) wait();
+						while (written != p.number && failure == null && !closing && saver.isAlive()) wait(LOOK_MILLIS);
 						if (written != p.number || failure != null || closing) return;
 						to = channel;
 					}
@@ -563,8 +583,8 @@ final class ImageJTiffWriter {
 		}
 
 		private synchronized Piece take() throws InterruptedException {
-			while (queue.isEmpty() && failure == null && !closing) wait();
-			if (failure != null || closing) return null;
+			while (queue.isEmpty() && failure == null && !closing && saver.isAlive()) wait(LOOK_MILLIS);
+			if (queue.isEmpty() || failure != null || closing) return null;
 			Piece p = queue.remove();
 			notifyAll();
 			return p;
@@ -663,6 +683,9 @@ final class ImageJTiffWriter {
 	/** For tests: the folder to try the writer in, or null for the temporary folder. */
 	static File trialFolder;
 
+	/** For tests: the heap is full while the writer is tried. */
+	static volatile boolean trialRunsShortForTests = false;
+
 	/** For tests: tries the writer again at the next save. */
 	static synchronized void forgetTrial() {
 		asFileSaver = null;
@@ -682,6 +705,7 @@ final class ImageJTiffWriter {
 		try {
 			boolean same = fileInfoIsKnown();
 			if (same) {
+				if (trialRunsShortForTests) throw new OutOfMemoryError("for tests");
 				theirs = File.createTempFile("pfv", ".tif", trialFolder);
 				ours = File.createTempFile("pfv", ".tif", trialFolder);
 				Files.write(theirs.toPath(), new byte[TRIAL_BYTES]);
@@ -692,6 +716,10 @@ final class ImageJTiffWriter {
 					&& Arrays.equals(Files.readAllBytes(theirs.toPath()), Files.readAllBytes(ours.toPath()));
 			}
 			asFileSaver = same;
+		}
+		catch (OutOfMemoryError e) {
+			// (says nothing of ImageJ's writer: tried again at the next save)
+			return false;
 		}
 		catch (IOException | RuntimeException | LinkageError e) {
 			asFileSaver = false;

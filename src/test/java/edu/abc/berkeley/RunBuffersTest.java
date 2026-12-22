@@ -45,6 +45,7 @@ public class RunBuffersTest {
 	public void defaults() {
 		ParallelWriteNative.setRunBytes(0);
 		RunBuffers.availableForTests = null;
+		RunBuffers.losesWritersForTests.set(0);
 		for (Thread t : Thread.getAllStackTraces().keySet())
 			assertTrue("a writing thread is left", !t.getName().equals("PFV save writer") || !t.isAlive());
 	}
@@ -223,5 +224,22 @@ public class RunBuffersTest {
 			// as it should
 		}
 		assertEquals("what the failed save left", 0, tmp.getRoot().list().length);
+	}
+
+	/** The writing thread ends without its last lines, as with the heap full: the save fails, says why and leaves no file. */
+	@Test(timeout = 60000)
+	public void aLostWriterFailsTheSave() {
+		ImagePlus imp = image(60, n -> { });
+		ParallelWriteNative.setRunBytes(7 * 600);
+		RunBuffers.availableForTests = () -> Long.MAX_VALUE;
+		RunBuffers.losesWritersForTests.set(1);
+		try {
+			PWT.write(imp, new File(tmp.getRoot(), "lost.tif").getPath());
+			fail("saved without its writer");
+		}
+		catch (RuntimeException e) {
+			assertTrue(e.getMessage(), e.getMessage().contains("ended early"));
+		}
+		assertEquals("files left", 0, tmp.getRoot().list().length);
 	}
 }

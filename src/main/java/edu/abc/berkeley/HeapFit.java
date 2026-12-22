@@ -17,13 +17,14 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.RecursiveAction;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
-import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
 import java.util.function.Predicate;
-import java.util.stream.IntStream;
 
 import ij.ImagePlus;
 import ij.ImageStack;
@@ -588,8 +589,8 @@ public final class HeapFit {
 	 * z planes of planeBytes each, made by plane, in an array made by array,
 	 * from all cores (the JVM zero-fills every new array on the allocating
 	 * thread, which for a multi-gigabyte image takes longer than reading it).
-	 * Nothing is thrown inside the parallel stream, which in Java 17 took the
-	 * pool's threads, and then Swing's and AWT's, down with the heap.
+	 * Nothing is thrown inside the pool's threads, which in Java 17 took them,
+	 * and then Swing's and AWT's, down with the heap.
 	 * <p>
 	 * The cores look at the heap's use as they go (each time after half the
 	 * planes that fit before a margin): once it comes within the margin of the
@@ -630,7 +631,7 @@ public final class HeapFit {
 		final AtomicBoolean ranShort = new AtomicBoolean();
 		final int[] collections = { 0 };
 		final Object wall = new Object();
-		IntConsumer work = w -> {
+		Runnable work = () -> {
 			while (!ranShort.get()) {
 				int at = next.get();
 				if (at >= n || at < 0) break;
@@ -689,8 +690,7 @@ public final class HeapFit {
 			}
 		};
 		try {
-			if (how.workers == 1) work.accept(0);
-			else IntStream.range(0, how.workers).parallel().forEach(work);
+			fromAllCores(how.workers, work, () -> ranShort(p, ranShort, canary));
 			// With the heap full, Java can drop a core's work without running its
 			// catch ("failed reallocation of scalar replaced objects"): its planes are missing
 			for (int i = 0; i < n && !ranShort.get(); i++)
@@ -715,6 +715,108 @@ public final class HeapFit {
 			}
 		}
 		return p;
+	}
+
+	/** Work given to a thread of the common pool, which need never begin it. */
+	static final class Helper extends RecursiveAction {
+		private static final long serialVersionUID = 1L;
+		/** The work, until a thread takes it to begin, or the caller to bar it (then nothing holds the image's planes for it). */
+		private final transient AtomicReference<Runnable> work;
+		private final transient Thread caller;
+		/** Who began the work (set before it is taken) */
+		transient volatile Thread by;
+		private transient volatile Throwable failure;
+		private volatile boolean done;
+
+		Helper(Runnable work, Thread caller) {
+			this.work = new AtomicReference<>(work);
+			this.caller = caller;
+		}
+
+		@Override
+		protected void compute() {
+			by = Thread.currentThread();
+			Runnable w = work.getAndSet(null);
+			if (w == null) return;
+			try {
+				w.run();
+			}
+			catch (Throwable e) {
+				failure = e;
+			}
+			done = true;
+			LockSupport.unpark(caller);
+		}
+
+		/** Whether the work, which was begun, is over: also where its end was dropped with the heap full, which done does not tell. */
+		boolean ended() {
+			return done || isDone() || !by.isAlive();
+		}
+	}
+
+	/**
+	 * Whether the common pool has threads at all (a JVM option can leave it
+	 * none; getParallelism() says 1 then). Without any, a helper that lands on
+	 * another thread's task would keep that thread from it for good.
+	 */
+	private static final boolean POOL = !ForkJoinPool.commonPool().toString().contains("parallelism = 0,");
+
+	/** How long fromAllCores waits before it looks at the helpers again, unless one wakes it. */
+	private static final long LOOK_NANOS = 10_000_000L;
+
+	/**
+	 * Runs work, which shares out its planes itself, on this thread and on
+	 * those of the common pool that come to it, workers in all at most, and
+	 * returns once none runs it any more. When it fails, stop is run, which
+	 * ends the others.
+	 * <p>
+	 * It never waits for work that no thread has begun, as a parallel stream
+	 * does: the pool's threads may all be waiting for the caller, such as for
+	 * a virtual stack that the caller reads a block of, when another plugin
+	 * asks for its planes in a parallel stream (until 1.6.4 Fiji then hung).
+	 * And it does not join the helpers, as a pool's thread that joins may run
+	 * other tasks meanwhile, which could enter a stack it has locked.
+	 */
+	static void fromAllCores(int workers, Runnable work, Runnable stop) {
+		if (workers <= 1 || !POOL) {
+			work.run();
+			return;
+		}
+		Helper[] helpers = new Helper[workers - 1];
+		for (int i = 0; i < helpers.length; i++) helpers[i] = new Helper(work, Thread.currentThread());
+		Throwable failure = null;
+		try {
+			try {
+				for (Helper h : helpers) h.fork();
+			}
+			catch (RejectedExecutionException | OutOfMemoryError e) {
+				// fewer helpers
+			}
+			work.run();
+		}
+		catch (Throwable e) {
+			failure = e;
+			stop.run();
+		}
+		// (the last forked is the first the pool can take back)
+		for (int i = helpers.length - 1; i >= 0; i--) {
+			if (helpers[i].work.getAndSet(null) == null) continue;
+			helpers[i].tryUnfork();
+			helpers[i] = null;
+		}
+		boolean interrupted = false;
+		for (Helper h : helpers) {
+			if (h == null) continue;
+			while (!h.ended()) {
+				LockSupport.parkNanos(LOOK_NANOS);
+				// (an interrupted thread does not park)
+				if (Thread.interrupted()) interrupted = true;
+			}
+			if (failure == null) failure = h.failure;
+		}
+		if (interrupted) Thread.currentThread().interrupt();
+		if (failure instanceof Error) throw (Error) failure;
+		if (failure != null) throw (RuntimeException) failure;
 	}
 
 	/** The heap's room: its maximum less its use and less unseen, what Java 8 leaves out of the use. */

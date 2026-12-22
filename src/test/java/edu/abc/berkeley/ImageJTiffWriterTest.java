@@ -75,6 +75,7 @@ public class ImageJTiffWriterTest {
 	public void defaults() {
 		Prefs.intelByteOrder = intel;
 		ImageJTiffWriter.minBytes = ImageJTiffWriter.MIN_BYTES;
+		ImageJTiffWriter.losesWritersForTests.set(0);
 		assertEquals("threads left", 0, writers());
 	}
 
@@ -366,6 +367,25 @@ public class ImageJTiffWriterTest {
 		assertTrue(ImageJTiffWriter.writesAsFileSaver());
 	}
 
+	/** The heap full while the writer is tried: FileSaver saves that image, and the writer is tried again for the next. */
+	@Test
+	public void aFullHeapIsNoAnswer() {
+		ImagePlus imp = image(16, 20, 10, 4);
+		File file = new File(tmp.getRoot(), "a.tif");
+		int saves = ImageJTiffWriter.saves;
+		ImageJTiffWriter.forgetTrial();
+		ImageJTiffWriter.trialRunsShortForTests = true;
+		try {
+			assertTrue(ImageJTiffWriter.saveAsTiff(imp, file.getPath()));
+			assertEquals(saves, ImageJTiffWriter.saves);
+		}
+		finally {
+			ImageJTiffWriter.trialRunsShortForTests = false;
+		}
+		assertTrue(ImageJTiffWriter.saveAsTiff(imp, file.getPath()));
+		assertEquals(saves + 1, ImageJTiffWriter.saves);
+	}
+
 	/** Trying the writer tells no ROI listener of its images. */
 	@Test
 	public void theTrialIsNoSelectionOfTheUsers() {
@@ -545,6 +565,36 @@ public class ImageJTiffWriterTest {
 			ImageProcessor a = plane(bits, w, h, 1), b = plane(bits, w, h, 2);
 			for (long bytes = 0; bytes < 4_600_000_000L; bytes += (long) w * h * (bits / 8)) stack.addSlice(stack.getSize() % 2 == 0 ? a : b);
 			assertAsFileSaver(bits + " bits, over 4 GB", new ImagePlus("big", stack), true);
+		}
+	}
+
+	/** One writing thread, or every one, ends without its last lines, as with the heap full: the save fails, says why and leaves no file, for a stack in memory, a virtual one and a plane. */
+	@Test(timeout = 60000)
+	public void aLostWriterFailsTheSave() throws Exception {
+		assertTrue(ImageJTiffWriter.writesAsFileSaver());
+		ImagePlus stack = image(24, 300, 300, 100);
+		File file = new File(tmp.getRoot(), "lost.tif");
+		for (ImagePlus imp : new ImagePlus[] { stack, reusing(stack, 1), image(24, 300, 300, 1) }) for (int lost : new int[] { 1, 1000 }) {
+			ImageJTiffWriter.losesWritersForTests.set(lost);
+			try {
+				String told = messages(() -> ImageJTiffWriter.saveAsTiff(imp, file.getPath()), false);
+				assertTrue(told, told.contains("ended early"));
+				file.delete();
+				ImageJTiffWriter.losesWritersForTests.set(lost);
+				messages(() -> {
+					try {
+						PWT.write(imp, file.getPath());
+						return true;
+					}
+					catch (RuntimeException e) {
+						return false;
+					}
+				}, false);
+				assertFalse("an incomplete file is left", file.exists());
+			}
+			finally {
+				ImageJTiffWriter.losesWritersForTests.set(0);
+			}
 		}
 	}
 }

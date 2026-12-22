@@ -860,4 +860,23 @@ public class VirtualStackReadAheadTest {
 		assertTrue("read-ahead threads still running", readersEnd());
 		assertEquals("reads that overlapped", 0, probe.overlaps.get());
 	}
+
+	/** The thread of a read ahead that ended without its last lines, as with the heap full: it is forgotten, and no more is read ahead. */
+	@Test(timeout = 60000)
+	public void aLostReadAheadIsNotWaitedFor() throws Exception {
+		for (boolean isZarr : new boolean[] { true, false }) {
+			Probe probe = new Probe();
+			ParallelVirtualStack stack = isZarr ? probe.stack(zarr()) : probe.stack(tiff());
+			stack.setMaxBlockPlanes(2);
+			Thread lost = new Thread(() -> { });
+			lost.start();
+			lost.join();
+			java.lang.reflect.Field under = ParallelVirtualStack.class.getDeclaredField("aheadThread");
+			under.setAccessible(true);
+			under.set(stack, lost);
+			for (int n = 1; n <= stack.getSize(); n++)
+				assertArrayEquals("plane " + n, expected(isZarr, n), (short[]) stack.getPixels(n));
+			assertEquals("reads ahead after one was lost", 0, probe.ahead.get());
+		}
+	}
 }

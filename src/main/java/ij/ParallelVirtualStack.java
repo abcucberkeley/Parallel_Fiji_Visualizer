@@ -73,7 +73,7 @@ public class ParallelVirtualStack extends VirtualStack {
 	private Block aheadBlock;           // read ahead, no plane of it served yet
 	private int blockReads = 0;
 	private boolean readAhead = true;   // the user's switch
-	private boolean aheadFailed;        // a read ahead ran out of heap: no more for this stack
+	private boolean aheadFailed;        // a read ahead ran out of heap, or its thread was lost: no more for this stack
 	private Thread aheadThread;         // the read ahead under way, or null
 	private Box planned;                // read around the plane shown when the user stays there, or null
 	private Box failedAhead;            // the last box a read ahead could not read: not tried again
@@ -552,12 +552,24 @@ public class ParallelVirtualStack extends VirtualStack {
 		}
 	}
 
-	/** Waits for the read ahead under way to end. */
+	/** How long a wait for the read ahead lasts, in ms, before its thread is looked at again. */
+	private static final long LOOK_MILLIS = 500;
+
+	/**
+	 * Waits for the read ahead under way to end. With the heap full Java can
+	 * end its thread without its last lines (see HeapFit): then it is
+	 * forgotten, and nothing more is read ahead for this stack.
+	 */
 	private void awaitReadAhead() {
 		boolean interrupted = false;
 		while (aheadThread != null) {
+			if (!aheadThread.isAlive()) {
+				aheadThread = null;
+				aheadFailed = true;
+				break;
+			}
 			try {
-				wait();
+				wait(LOOK_MILLIS);
 			}
 			catch (InterruptedException e) {
 				// The read cannot be stopped, and the next must not overlap it

@@ -1,5 +1,6 @@
 package edu.abc.berkeley;
 
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
@@ -22,6 +23,8 @@ final class RunBuffers implements AutoCloseable {
 	private final PlaneBuffer[] buffers;
 	private int filled = 0;
 	private Thread writer;
+	/** The save's thread, which started the writer */
+	private Thread saver;
 	// (guarded by this object's lock)
 	private Runnable writing;      // the write under way or about to be, or null
 	private Throwable failure;     // of a write, until thrown
@@ -63,6 +66,11 @@ final class RunBuffers implements AutoCloseable {
 
 	/** For tests: what roomFor takes for the free memory, or null for the system's. */
 	static volatile LongSupplier availableForTests;
+	/** For tests: at so many writes the writing thread ends without a word. */
+	static final AtomicInteger losesWritersForTests = new AtomicInteger();
+	/** How long a wait of one thread for the other lasts, in ms, before it looks whether that one is alive. */
+	private static final long LOOK_MILLIS = 500;
+
 	/** For tests: the saves that had two buffers. */
 	static volatile int overlapped;
 
@@ -109,6 +117,7 @@ final class RunBuffers implements AutoCloseable {
 	private boolean startWriter() {
 		Thread t = new Thread(this::work, "PFV save writer");
 		t.setDaemon(true);
+		saver = Thread.currentThread();
 		try {
 			t.start();
 		}
@@ -124,8 +133,9 @@ final class RunBuffers implements AutoCloseable {
 			Runnable write;
 			synchronized (this) {
 				while (writing == null && !closing) {
+					if (!saver.isAlive()) return;
 					try {
-						wait();
+						wait(LOOK_MILLIS);
 					}
 					catch (InterruptedException e) {
 						// (nothing interrupts it: only the save ends it)
@@ -134,6 +144,7 @@ final class RunBuffers implements AutoCloseable {
 				if (writing == null) return;
 				write = writing;
 			}
+			if (losesWritersForTests.get() > 0 && losesWritersForTests.getAndDecrement() > 0) return;
 			Throwable failed = null;
 			try {
 				write.run();
@@ -161,11 +172,21 @@ final class RunBuffers implements AutoCloseable {
 		if (failed != null) throw (RuntimeException) failed;
 	}
 
+	/**
+	 * Until no write is under way. With the heap full Java can end the writing
+	 * thread without its last lines ("failed reallocation of scalar replaced
+	 * objects"): a write it leaves behind has failed.
+	 */
 	private void awaitWrite() {
 		boolean interrupted = false;
 		while (writing != null) {
+			if (!writer.isAlive()) {
+				writing = null;
+				failure = new IllegalStateException("The thread that writes the image ended early (Fiji's memory may have run short)");
+				break;
+			}
 			try {
-				wait();
+				wait(LOOK_MILLIS);
 			}
 			catch (InterruptedException e) {
 				interrupted = true;
