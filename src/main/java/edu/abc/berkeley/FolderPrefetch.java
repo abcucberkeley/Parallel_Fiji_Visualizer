@@ -33,8 +33,11 @@ import ij.ImageStack;
  * be opened throws when the opener takes it, as it would have then.
  * <p>
  * The files of a text list ({@link #startList}) are read the same way. Their
- * images stay open, each by itself, and may be of any size, so where memory
- * runs short they go back to one at a time (see {@link #take}).
+ * images stay open, each by itself, and may be of any size.
+ * <p>
+ * Where memory runs short, reading ahead takes none from the next image: a
+ * file that did not fit beside those read ahead is opened again without them
+ * (see {@link #take}).
  */
 public final class FolderPrefetch implements AutoCloseable {
 
@@ -66,10 +69,12 @@ public final class FolderPrefetch implements AutoCloseable {
 	private final TiffImage described;
 	/** The files of a text list, not of a folder. */
 	private final boolean list;
-	/** Of a list: the Log's lines from opening each file, until it is taken. */
+	/** The Log's lines from opening each file, until it is taken. */
 	private final List<List<String>> lines;
-	/** Of a list: the last image fit in memory (while they do not, none is read ahead). */
+	/** The last image fit in memory (while they do not, none is read ahead). */
 	private boolean roomy = true;
+	/** None is read ahead of the files before this one: memory ran short a moment ago. */
+	private int alone = 0;
 	/** The bytes of the TIFFs opened here (0: a Zarr folder). */
 	private final long[] stored;
 	private final ThreadPoolExecutor pool;
@@ -107,6 +112,8 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * True: the reader goes on without the file; if it throws, the reader ends.
 	 */
 	static volatile IntPredicate losesForTests = null;
+	/** For tests: called with each file's index as a reader opens it; what it throws fails the file. */
+	static volatile IntConsumer readsForTests = null;
 	/** For tests: no reader thread can be made any more. */
 	static volatile boolean noThreadsForTests = false;
 
@@ -136,10 +143,12 @@ public final class FolderPrefetch implements AutoCloseable {
 		final Object lock = new Object();
 		final int[] failedAt = { n };
 		final Throwable[] failure = { null };
+		final boolean[] asked = new boolean[n];
 		Runnable work = () -> {
 			for (int i; (i = next.getAndIncrement()) < n;) {
 				try {
 					entry.accept(i);
+					asked[i] = true;
 				}
 				catch (RuntimeException | Error e) {
 					next.set(n); // those before it are being asked for already
@@ -179,6 +188,10 @@ public final class FolderPrefetch implements AutoCloseable {
 			}
 		}
 		if (interrupted) Thread.currentThread().interrupt();
+		// The entries of a helper that was lost while the heap was full (see
+		// Reading) have no answer: without one, a folder's file would be left out
+		for (int i = 0; i < failedAt[0]; i++)
+			if (!asked[i]) entry.accept(i);
 		if (failure[0] instanceof Error) throw (Error) failure[0];
 		if (failure[0] != null) throw (RuntimeException) failure[0];
 	}
@@ -348,7 +361,7 @@ public final class FolderPrefetch implements AutoCloseable {
 		this.ours = ours;
 		this.described = described;
 		this.list = list;
-		this.lines = list ? new ArrayList<List<String>>(java.util.Collections.<List<String>>nCopies(paths.length, null)) : null;
+		this.lines = new ArrayList<List<String>>(java.util.Collections.<List<String>>nCopies(paths.length, null));
 		this.stored = stored;
 		this.size = size;
 		this.maxHeap = maxHeap;
@@ -394,16 +407,16 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * only the few readers go on: of a folder that does not fit, every file
 	 * being read would have the whole heap collected, one after another.
 	 * <p>
-	 * Of a list, any file may be taken, also one not read ahead for its size,
-	 * and an image is what it would be with the files opened one at a time:
-	 * nothing is read ahead once the heap is nearly full, and an image that did
-	 * not fit in memory beside those read ahead is opened again without them.
+	 * An image is what it would be with the files opened one at a time: one
+	 * that did not fit in memory beside those read ahead is opened again
+	 * without them. Of a list, any file may be taken, also one not read ahead
+	 * for its size, and nothing is read ahead once the heap is nearly full.
 	 *
 	 * @throws RuntimeException or Error what opening the file threw
 	 */
 	public ImagePlus take(int i) {
 		readAhead(i);
-		ImagePlus imp = list ? takeOfList(i) : takeOfFolder(i);
+		ImagePlus imp = taken(i);
 		taken++;
 		if (imp != null) {
 			long heap = HeapFit.heldBy(imp);
@@ -413,13 +426,8 @@ public final class FolderPrefetch implements AutoCloseable {
 		return imp;
 	}
 
-	private ImagePlus takeOfFolder(int i) {
-		Reading f = pending.set(i, null);
-		return f == null ? open(i) : opened(i, f);
-	}
-
-	/** The list's file at index i, its Log lines shown now, in the list's order. */
-	private ImagePlus takeOfList(int i) {
+	/** The file at index i, its Log lines shown now, in the files' order. */
+	private ImagePlus taken(int i) {
 		Reading f = pending.set(i, null);
 		ImagePlus imp = null;
 		boolean shortOfMemory = false;
@@ -435,10 +443,14 @@ public final class FolderPrefetch implements AutoCloseable {
 		catch (RuntimeException | Error e) {
 			failure = e;
 		}
-		// (what the readers have read or are reading took part of the memory)
-		if (shortOfMemory && dropAhead(i)) {
+		// What the readers have read or are reading took part of the memory. A
+		// file that failed for want of it in a reader is opened again also if
+		// that is nothing any more: it may have been when the file failed
+		if (shortOfMemory && (dropAhead(i) || failure != null && f != null)) {
 			imp = null;
 			f = null;
+			failure = null;
+			alone = i + 1 + sure;
 			lines.set(i, null);
 			// (HeapFit counts what was dropped until it is collected, and keeps the heap for the image)
 			HeapFit.collect();
@@ -478,7 +490,7 @@ public final class FolderPrefetch implements AutoCloseable {
 
 	/** Hands the readers the files from i on, as many as may be read ahead. */
 	private void readAhead(int i) {
-		if (!roomy || list && taken < ALONE && size <= SMALL) {
+		if (!roomy || i < alone || list && taken < ALONE && size <= SMALL) {
 			submitted = Math.max(submitted, i + 1);
 			return;
 		}
@@ -629,7 +641,7 @@ public final class FolderPrefetch implements AutoCloseable {
 
 	/** What the reader of the file at index i opened; a file whose reader was lost is opened here. */
 	private ImagePlus opened(int i, Reading f) {
-		if (!arrives(f)) return list ? keepingLines(i) : open(i);
+		if (!arrives(f)) return keepingLines(i);
 		try {
 			return f.get();
 		}
@@ -654,8 +666,10 @@ public final class FolderPrefetch implements AutoCloseable {
 	 */
 	private ImagePlus read(int i) {
 		ProgressEstimator.quietInThisThread();
+		IntConsumer test = readsForTests;
+		if (test != null) test.accept(i);
 		ParallelReadNative.limitThreads(threadsEach);
-		ImagePlus imp = list ? keepingLines(i) : open(i);
+		ImagePlus imp = keepingLines(i);
 		// The opener asks each image for its stack, which finds the display
 		// range of its current plane (a pass over it); asked here, the reader
 		// makes that pass and the opener's one thread finds it done. The same
@@ -670,7 +684,7 @@ public final class FolderPrefetch implements AutoCloseable {
 		return new PRZ(paths[i], false).getImp();
 	}
 
-	/** The Log's lines of a list's file being opened on this thread, or null when they go to the Log at once. */
+	/** The Log's lines of a file being opened on this thread, or null when they go to the Log at once. */
 	private static final ThreadLocal<List<String>> LINES = new ThreadLocal<List<String>>();
 
 	/** {@link #open}, its lines for the Log kept until the file is taken. */
@@ -712,7 +726,7 @@ public final class FolderPrefetch implements AutoCloseable {
 		}
 	}
 
-	/** Shows a line about the file the calling thread opens in ImageJ's Log: a list's files' in the list's order. */
+	/** Shows a line about the file the calling thread opens in ImageJ's Log: those of files read ahead in the files' order. */
 	static void log(String line) {
 		List<String> said = LINES.get();
 		if (said != null) said.add(line);

@@ -24,6 +24,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
@@ -89,6 +90,9 @@ public class MemoryFallbackTest {
 		HeapFit.failAtForTests = -1;
 		HeapFit.allocatedForTests = null;
 		HeapFit.refusedForTests = null;
+		PRT.readsForTests = null;
+		PRT.losesForTests = false;
+		PRT.lookEvery = 1000;
 		System.clearProperty(FORCE_VIRTUAL);
 		Thread.setDefaultUncaughtExceptionHandler(handler);
 		assertEquals("threads died", new ArrayList<String>(), new ArrayList<String>(deaths));
@@ -356,6 +360,123 @@ public class MemoryFallbackTest {
 		}
 	}
 
+	/**
+	 * ImageJ's description, read when the heap is fullest: when it runs out of
+	 * memory it is read again after a collection, then without the pixels, and
+	 * an image opened without it says so.
+	 */
+	@Test
+	public void aDescriptionThatRunsOutOfMemoryIsReadAgain() throws Exception {
+		String path = imageJHyperstack("hyper.tif");
+		ImagePlus whole = open(path), forced = openForcedVirtual(path);
+		for (boolean beside : new boolean[] { false, true }) {
+			for (int fails = 0; fails <= 3; fails++) {
+				String what = fails + " failures" + (beside ? ", first beside the pixels: " : ": ");
+				int left[] = { fails }, asked[] = { 0 };
+				PRT.readsForTests = p -> {
+					asked[0]++;
+					if (left[0]-- > 0) throw new OutOfMemoryError("Java heap space");
+				};
+				if (beside) ImageJDescription.asked.set(0);
+				List<String> logged = new ArrayList<String>();
+				ImagePlus imp = open(path, logged);
+				assertEquals(what + "times read", Math.min(fails + 1, 3), asked[0]);
+				if (fails == 2) {
+					assertSameVirtualImage(forced, imp);
+					assertEquals(what + logged, 1, logged.size());
+					assertTrue(logged.get(0), logged.get(0).startsWith("hyper.tif: opened as a virtual stack"));
+				}
+				else if (fails == 3) {
+					assertFalse(what + "virtual", imp.getStack().isVirtual());
+					assertEquals(what + "planes", 20, imp.getStackSize());
+					assertEquals(what + "lines", Arrays.asList(PRT.withoutMetadata("hyper.tif")), logged);
+				}
+				else {
+					FolderPrefetchTest.assertSameImage(what, whole, imp);
+					assertEquals(what + "lines", Collections.emptyList(), logged);
+				}
+			}
+			// A damaged file that asks for more than an array holds: no description, as before
+			PRT.readsForTests = p -> { throw new OutOfMemoryError("Requested array size exceeds VM limit"); };
+			if (beside) ImageJDescription.asked.set(0);
+			List<String> logged = new ArrayList<String>();
+			ImagePlus imp = open(path, logged);
+			assertFalse(imp.getStack().isVirtual());
+			assertEquals(1, imp.getNChannels());
+			assertEquals("lines", Collections.emptyList(), logged);
+		}
+	}
+
+	/** The thread that reads the description ends without a word (the heap was full): it is read by the opener. */
+	@Test(timeout = 60000)
+	public void aDescriptionWhoseThreadIsLostIsReadByTheOpener() throws Exception {
+		String path = imageJHyperstack("hyper.tif");
+		ImagePlus whole = open(path);
+		PRT.lookEvery = 20;
+		PRT.losesForTests = true;
+		String[] by = { null };
+		PRT.readsForTests = p -> by[0] = Thread.currentThread().getName();
+		ImageJDescription.asked.set(0);
+		FolderPrefetchTest.assertSameImage("lost", whole, open(path));
+		assertEquals("read by", Thread.currentThread().getName(), by[0]);
+		// One that takes its time is waited for, not read twice
+		PRT.losesForTests = false;
+		AtomicInteger reads = new AtomicInteger();
+		PRT.readsForTests = p -> {
+			reads.incrementAndGet();
+			try {
+				Thread.sleep(500);
+			}
+			catch (InterruptedException e) {
+				throw new RuntimeException(e);
+			}
+		};
+		ImageJDescription.asked.set(0);
+		FolderPrefetchTest.assertSameImage("slow", whole, open(path));
+		assertEquals("reads", 1, reads.get());
+	}
+
+	/** An image shown while the heap is counted is counted once, whenever it is: never as not there. */
+	@Test
+	public void anImageShownMeanwhileIsCounted() throws Exception {
+		collectAll();
+		HeapFit.collect();
+		final long bytes = 2 * 512 * 512, need = HeapFit.needed(40, bytes);
+		boolean batch = Interpreter.batchMode;
+		Interpreter.batchMode = true;
+		try {
+			for (int at = 1; at <= 12; at++) {
+				ImageStack stack = new ImageStack(512, 512);
+				for (short[] p : HeapFit.shortPlanes(40, 512 * 512)) stack.addSlice(null, p);
+				ImagePlus shown = new ImagePlus("shown", stack);
+				final int[] left = { -1 };
+				// ImageJ's list holds it from the moment another image of it is asked for the at-th time
+				ImagePlus probe = new ImagePlus("probe", new ShortProcessor(4, 4)) {
+					@Override
+					public int getStackSize() {
+						if (left[0] > 0 && --left[0] == 0) Interpreter.addBatchModeImage(shown);
+						return super.getStackSize();
+					}
+				};
+				Interpreter.addBatchModeImage(probe);
+				try {
+					// room for half as much again as the image shown takes
+					HeapFit.heapForTests = HeapFit.held() + HeapFit.tracked() + need / 2 + HeapFit.headroom(40, bytes);
+					left[0] = at;
+					assertFalse("fits beside an image shown at look " + at, HeapFit.fits(40, bytes));
+				}
+				finally {
+					left[0] = -1;
+					Interpreter.removeBatchModeImage(probe);
+					Interpreter.removeBatchModeImage(shown);
+				}
+			}
+		}
+		finally {
+			Interpreter.batchMode = batch;
+		}
+	}
+
 	@Test
 	public void zarrThatRunsTheHeapOutOpensAsTheVirtualImage() throws Exception {
 		String path = omeZarr("image.ome.zarr");
@@ -594,6 +715,9 @@ public class MemoryFallbackTest {
 	 * sections most of the time (as a read of planes is; here Deflater is),
 	 * when the JVM does not run a System.gc() it is asked for. There it may be
 	 * left only if none ran for the quarter of a second that a call waits.
+	 * Java 21's System.gc() does not even return while such sections overlap,
+	 * for minutes at times (see aCollectionThatDoesNotReturnIsNotWaitedFor): the
+	 * threads in them pause once no call has ended for half a second.
 	 */
 	@Test
 	public void eachThreadsGarbageIsGoneAfterItsCollection() throws Exception {
@@ -601,6 +725,7 @@ public class MemoryFallbackTest {
 		for (int pinning : new int[] { 0, 2 }) {
 			AtomicBoolean done = new AtomicBoolean();
 			AtomicInteger left = new AtomicInteger(), asked = new AtomicInteger(), notRun = new AtomicInteger();
+			AtomicLong lastEnd = new AtomicLong(System.nanoTime());
 			List<Throwable> failed = Collections.synchronizedList(new ArrayList<Throwable>());
 			List<Thread> threads = new ArrayList<Thread>();
 			for (int t = 0; t < pinning; t++) {
@@ -613,6 +738,7 @@ public class MemoryFallbackTest {
 						d.finish();
 						d.deflate(out);
 						d.end();
+						while (!done.get() && System.nanoTime() - lastEnd.get() > 500_000_000L) LockSupport.parkNanos(1_000_000L);
 					}
 				}));
 			}
@@ -627,6 +753,7 @@ public class MemoryFallbackTest {
 							if (random.nextBoolean()) LockSupport.parkNanos(random.nextInt(6_000_000));
 							long before = HeapFit.FULL.getCollectionCount(), start = System.nanoTime();
 							HeapFit.collect();
+							lastEnd.set(System.nanoTime());
 							asked.incrementAndGet();
 							// Only when the JVM ran no collection for the whole wait may it still be there
 							boolean none = HeapFit.FULL.getCollectionCount() == before && System.nanoTime() - start > 250_000_000L;
@@ -641,8 +768,13 @@ public class MemoryFallbackTest {
 				}));
 			}
 			for (Thread t : threads) t.start();
-			assertTrue("the threads did not end in 120 s", collecting.await(120, TimeUnit.SECONDS));
-			done.set(true);
+			try {
+				assertTrue("the threads did not end in 120 s", collecting.await(120, TimeUnit.SECONDS));
+			}
+			finally {
+				// Also after a failure: they would hold off the collections of the tests after this one
+				done.set(true);
+			}
 			for (Thread t : threads) t.join(10_000);
 			assertEquals(new ArrayList<Throwable>(), failed);
 			assertEquals("own garbage left after " + asked + " collections beside " + pinning + " threads in critical sections", 0, left.get());
@@ -728,9 +860,58 @@ public class MemoryFallbackTest {
 	}
 
 	/**
+	 * A System.gc() that does not return, as Java 21's while other threads' JNI critical sections overlap, is
+	 * waited for two seconds at most, called once however many ask, and its thread sets the flag back at its end.
+	 */
+	@Test
+	public void aCollectionThatDoesNotReturnIsNotWaitedFor() throws Exception {
+		org.junit.Assume.assumeTrue("full collections are not counted", HeapFit.FULL != null);
+		String flag = "MaxHeapFreeRatio", user = HeapFit.vmOption(flag);
+		org.junit.Assume.assumeTrue("the flag is not known", user != null);
+		com.sun.management.HotSpotDiagnosticMXBean diagnostic =
+			java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class);
+		diagnostic.setVMOption(flag, "83");
+		CountDownLatch returns = new CountDownLatch(1), ended = new CountDownLatch(3);
+		AtomicInteger calls = new AtomicInteger();
+		try {
+			HeapFit.gcForTests = () -> {
+				calls.incrementAndGet();
+				try {
+					returns.await(120, TimeUnit.SECONDS);
+				}
+				catch (InterruptedException e) {
+					// the test is over
+				}
+			};
+			for (int t = 0; t < 3; t++) {
+				Thread asks = new Thread(() -> {
+					HeapFit.collect();
+					ended.countDown();
+				});
+				asks.setDaemon(true);
+				asks.start();
+			}
+			assertTrue("waited for a System.gc() that does not return", ended.await(60, TimeUnit.SECONDS));
+			assertEquals("calls of System.gc() at once", 1, calls.get());
+			assertEquals("100", HeapFit.vmOption(flag));
+			HeapFit.gcForTests = null;
+			returns.countDown();
+			await("the flag set back", () -> "83".equals(HeapFit.vmOption(flag)));
+			WeakReference<Object> dropped = new WeakReference<Object>(new byte[100]);
+			HeapFit.collect();
+			assertNull("nothing collected afterwards", dropped.get());
+		}
+		finally {
+			HeapFit.gcForTests = null;
+			returns.countDown();
+			diagnostic.setVMOption(flag, user);
+		}
+	}
+
+	/**
 	 * With the heap full the JVM can end a compiled method without running its finally blocks. A collection cut
-	 * short so costs the session nothing: other threads take over (at once when its thread has ended, else after
-	 * a while; until then they do not touch the flag), and the flag gets the user's value back, not the plugin's 100.
+	 * short so costs the session nothing: its thread has ended, the next collection takes over, and the flag gets
+	 * the user's value back, not the plugin's 100.
 	 */
 	@Test
 	public void collectionCutShortIsTakenOver() throws Exception {
@@ -740,7 +921,6 @@ public class MemoryFallbackTest {
 		com.sun.management.HotSpotDiagnosticMXBean diagnostic =
 			java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.HotSpotDiagnosticMXBean.class);
 		diagnostic.setVMOption(flag, "83");
-		long takeOver = HeapFit.takeOverNanos;
 		CountDownLatch end = new CountDownLatch(1);
 		try {
 			// By the same thread
@@ -773,15 +953,11 @@ public class MemoryFallbackTest {
 			WeakReference<Object> dropped = new WeakReference<Object>(new byte[100]);
 			HeapFit.collect();
 			assertNull("nothing collected beside a collection cut short", dropped.get());
-			assertEquals("taken over too early", "100", HeapFit.vmOption(flag));
-			HeapFit.takeOverNanos = 0;
-			HeapFit.collect();
 			assertEquals("83", HeapFit.vmOption(flag));
 		}
 		finally {
 			end.countDown();
 			HeapFit.finallySkippedForTests = false;
-			HeapFit.takeOverNanos = takeOver;
 			diagnostic.setVMOption(flag, user);
 		}
 	}

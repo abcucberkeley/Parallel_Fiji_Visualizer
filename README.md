@@ -66,6 +66,12 @@ axes, so give one per number of axes, separated by commas: `yxz, tzyxc`.
 **Auto** goes back to the rules above. Macros can set it with
 `call("ij.Prefs.set", "pfv.zarrAxisOrder", "tzyxc");`.
 
+### Folders and lists of files
+Drag a folder of images onto the plugin window to open it as one stack, or use
+**Import from Text List** to open the files and Zarr folders a text file lists,
+one per line. Unless the files are big, several are read at once, ahead of the
+one being opened; the images are the same, in the same order.
+
 ### Large images and color
 TIFF and Zarr images that do not fit in Fiji's memory (**Edit › Options ›
 Memory & Threads**) open as virtual stacks, which read a block of planes at a

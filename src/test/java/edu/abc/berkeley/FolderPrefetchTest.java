@@ -66,6 +66,7 @@ public class FolderPrefetchTest {
 	public void chosenBySize() {
 		System.clearProperty(FolderPrefetch.READERS_PROPERTY);
 		FolderPrefetch.losesForTests = null;
+		FolderPrefetch.readsForTests = null;
 		FolderPrefetch.noThreadsForTests = false;
 		FolderPrefetch.lookEvery = 1000;
 		Thread.setDefaultUncaughtExceptionHandler(handler);
@@ -744,6 +745,92 @@ public class FolderPrefetchTest {
 			HeapFit.failAtForTests = -1;
 			p.close();
 		}
+	}
+
+	/** A file that a reader has no memory for, beside those read ahead, is opened by the opener once they are dropped. */
+	@Test(timeout = 120000)
+	public void aFileThatRanOutOfMemoryInAReaderIsOpenedAgain() throws Exception {
+		File dir = tmp.newFolder("short");
+		final int n = 40;
+		String[] names = numbered(dir, n);
+		// (the last file has none read ahead beside it)
+		final int[] fails = { 5, 6, 23, n - 1 };
+		ImagePlus one = open(dir, 1);
+		for (boolean list : new boolean[] { false, true }) {
+			boolean[] failed = new boolean[n];
+			FolderPrefetch.readsForTests = i -> {
+				for (int k : fails) {
+					if (i != k || failed[i]) continue;
+					failed[i] = true;
+					throw new OutOfMemoryError("Java heap space");
+				}
+			};
+			assertEquals("readers lost", 0, takeAll(ahead(dir, names, list, 3), n));
+			assertTrue("the first did not fail", failed[5]);
+			assertTrue("the last did not fail", failed[n - 1]);
+		}
+		boolean[] failed = { false };
+		FolderPrefetch.readsForTests = i -> {
+			if (i != 7 || failed[0]) return;
+			failed[0] = true;
+			throw new OutOfMemoryError("Java heap space");
+		};
+		assertSameImage("a folder short of memory", one, open(dir, 3));
+		assertTrue("none failed", failed[0]);
+		// Another failure is thrown as it is
+		FolderPrefetch.readsForTests = i -> { throw new IllegalStateException("not for want of memory"); };
+		FolderPrefetch p = ahead(dir, names, false, 3);
+		try {
+			p.take(0);
+			fail("the failure was lost");
+		}
+		catch (IllegalStateException e) {
+			assertEquals("not for want of memory", e.getMessage());
+		}
+		finally {
+			p.close();
+		}
+		assertReaderThreadsEndAt(0);
+	}
+
+	/** The entries of helpers lost while the heap was full are asked for by the caller, and the first failure is still the one thrown. */
+	@Test
+	public void entriesOfLostHelpersAreAskedForAgain() throws Exception {
+		Thread.setDefaultUncaughtExceptionHandler((t, e) -> { });
+		Thread caller = Thread.currentThread();
+		for (int failsAt : new int[] { -1, 3, 500 }) {
+			AtomicIntegerArray answers = new AtomicIntegerArray(1000);
+			CyclicBarrier together = new CyclicBarrier(FolderPrefetch.LOOKUPS);
+			boolean[] first = { true };
+			try {
+				FolderPrefetch.lookUp(1000, i -> {
+					// (every thread has an entry before the helpers are lost)
+					if (Thread.currentThread() != caller || first[0]) {
+						if (Thread.currentThread() == caller) first[0] = false;
+						try {
+							together.await(30, TimeUnit.SECONDS);
+						}
+						catch (Exception e) {
+							throw new IllegalStateException("not 16 at a time", e);
+						}
+					}
+					// (no kind of failure that lookUp catches: the thread ends)
+					if (Thread.currentThread() != caller) FolderPrefetchTest.<RuntimeException>end(new Exception("lost for tests"));
+					if (i == failsAt) throw new IllegalArgumentException("entry " + i);
+					answers.incrementAndGet(i);
+				});
+				assertEquals("the failure was lost", -1, failsAt);
+			}
+			catch (IllegalArgumentException e) {
+				assertEquals("entry " + failsAt, e.getMessage());
+			}
+			for (int i = 0; i < (failsAt < 0 ? 1000 : failsAt); i++) assertEquals("entry " + i, 1, answers.get(i));
+		}
+	}
+
+	@SuppressWarnings("unchecked")
+	private static <E extends Throwable> void end(Throwable t) throws E {
+		throw (E) t;
 	}
 
 	/** Every entry is asked for once, 16 at a time, and the first failure in order is the one thrown. */

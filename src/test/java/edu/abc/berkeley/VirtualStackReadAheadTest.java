@@ -420,6 +420,7 @@ public class VirtualStackReadAheadTest {
 		final ParallelVirtualStack stack;
 		volatile int most = Integer.MAX_VALUE, broken = -1;   // the planes that fit in the heap; a plane that cannot be read
 		volatile long pause = 100;
+		final Semaphore pauseTaken = new Semaphore(0);   // a permit per thread that has taken the pause
 
 		Boxes(int w, final int c, final int z, int t, final long heap) throws Exception {
 			this.w = w;
@@ -450,7 +451,9 @@ public class VirtualStackReadAheadTest {
 
 				@Override
 				protected long pauseMillis() {
-					return pause;
+					long taken = pause;
+					pauseTaken.release();
+					return taken;
 				}
 
 				@Override
@@ -804,8 +807,9 @@ public class VirtualStackReadAheadTest {
 		b.ask(0, 100, 0);
 		b.ask(0, 200, 0);
 		assertFalse("nothing was planned", readersAlive().isEmpty());
+		assertTrue("the thread never took its pause", b.pauseTaken.tryAcquire(60, TimeUnit.SECONDS));
 		b.read();
-		b.pause = 0;
+		b.pause = 0;       // of a read planned from here on
 		b.ask(0, 104, 0);   // held
 		settled();
 		assertFalse("the block around the plane left was read", b.read().contains("z192-207"));

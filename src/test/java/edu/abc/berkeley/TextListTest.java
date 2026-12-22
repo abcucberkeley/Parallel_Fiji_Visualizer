@@ -17,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -71,6 +72,7 @@ public class TextListTest {
 		HeapFit.heapForTests = -1;
 		System.clearProperty("pfv.forceVirtual");
 		System.clearProperty(FolderPrefetch.READERS_PROPERTY);
+		FolderPrefetch.readsForTests = null;
 		// (an import that failed leaves its readers to finish the files they are reading)
 		for (int k = 0; k < 500 && HeapFit.claimed() > 0; k++) Thread.sleep(10);
 		assertEquals("heap still claimed", 0, HeapFit.claimed());
@@ -237,8 +239,17 @@ public class TextListTest {
 			if (kind.startsWith("text")) Files.write(broken.toPath(), "this is not a TIFF".getBytes(StandardCharsets.UTF_8));
 			lines.add(4, broken.getPath());
 			lines.add(2, "skipped");
-			int before = TiffImage.described.get();
+			// The file (the fifth image) fails once the readers have opened some
+			// after it, among them the one that has something to say
+			final Set<Integer> opened = Collections.synchronizedSet(new HashSet<Integer>());
+			final int before = TiffImage.described.get();
+			FolderPrefetch.readsForTests = i -> {
+				if (i != 4) opened.add(i);
+				else for (int k = 0; k < 3000 && !(opened.containsAll(Arrays.asList(5, 6, 7, 8)) && TiffImage.described.get() - before >= 8); k++) IJ.wait(10);
+			};
 			Shown s = imported(lines);
+			FolderPrefetch.readsForTests = null;
+			assertTrue("nothing was read ahead: " + opened, opened.containsAll(Arrays.asList(5, 6, 7, 8)));
 			assertTrue("nothing was read ahead", TiffImage.described.get() - before > 5);
 			assertNotNull(kind, s.thrown);
 			assertEquals(kind, 4, s.images.size());
