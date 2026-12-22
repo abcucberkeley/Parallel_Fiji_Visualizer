@@ -8,12 +8,21 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Rule;
 import org.junit.Test;
@@ -279,7 +288,7 @@ public class FolderPrefetchTest {
 			big.setLength(100L << 20);
 		}
 		System.setProperty(FolderPrefetch.READERS_PROPERTY, "4");
-		FolderPrefetch prefetch = FolderPrefetch.start(dir.getPath(), names);
+		FolderPrefetch prefetch = FolderPrefetch.start(dir.getPath(), names, null);
 		System.clearProperty(FolderPrefetch.READERS_PROPERTY);
 		assertNotNull(prefetch);
 		try {
@@ -410,17 +419,310 @@ public class FolderPrefetchTest {
 	@Test
 	public void readersAreChosenFromTheFileSize() {
 		long heap = 64L << 30, mb = 1L << 20;
-		assertEquals(1, FolderPrefetch.readers(0, 48, heap));
-		for (long size : new long[] { 2 * mb, 8 * mb, 32 * mb, 128 * mb, 256 * mb })
-			assertEquals(size / mb + " MB", 8, FolderPrefetch.readers(size, 48, heap));
-		assertEquals(4, FolderPrefetch.readers(512 * mb, 48, heap));
-		assertEquals(2, FolderPrefetch.readers(1024 * mb, 48, heap));
-		assertEquals(1, FolderPrefetch.readers(2048 * mb, 48, heap));
-		// Half the cores: a laptop's 8 read 4 at once, 2 cores none
-		assertEquals(4, FolderPrefetch.readers(8 * mb, 8, heap));
-		assertEquals(1, FolderPrefetch.readers(8 * mb, 2, heap));
+		int many = 10000;
+		assertEquals(1, FolderPrefetch.readers(0, 0, 0, many, 48, heap));
+		// Small files wait for round trips: 32 to 64 at once, twice the cores
+		for (long size : new long[] { 1, mb / 8, mb }) {
+			assertEquals(64, FolderPrefetch.readers(size, size, size, many, 48, heap));
+			assertEquals(48, FolderPrefetch.readers(size, size, size, many, 24, heap));
+			assertEquals(32, FolderPrefetch.readers(size, size, size, many, 2, heap));
+		}
+		// Up to 16 MB one per core, 8 to 32
+		for (long size : new long[] { mb + 1, 8 * mb, 16 * mb }) {
+			assertEquals(32, FolderPrefetch.readers(size, size, size, many, 48, heap));
+			assertEquals(24, FolderPrefetch.readers(size, size, size, many, 24, heap));
+			assertEquals(8, FolderPrefetch.readers(size, size, size, many, 4, heap));
+		}
+		// Bigger files: up to 8, or half the cores (a laptop's 8 read 4 at once, 2 cores none)
+		for (long size : new long[] { 16 * mb + 1, 32 * mb, 128 * mb, 256 * mb })
+			assertEquals(size / mb + " MB", 8, FolderPrefetch.readers(size, size, size, many, 48, heap));
+		assertEquals(4, FolderPrefetch.readers(512 * mb, 0, 0, many, 48, heap));
+		assertEquals(2, FolderPrefetch.readers(1024 * mb, 0, 0, many, 48, heap));
+		assertEquals(1, FolderPrefetch.readers(2048 * mb, 0, 0, many, 48, heap));
+		assertEquals(4, FolderPrefetch.readers(32 * mb, 0, 0, many, 8, heap));
+		assertEquals(1, FolderPrefetch.readers(32 * mb, 0, 0, many, 2, heap));
+		// No more than there are files, so that each gets its share of the
+		// cores, but not fewer than bigger files get
+		assertEquals(10, FolderPrefetch.readers(8 * mb, 8 * mb, 8 * mb, 10, 24, heap));
+		assertEquals(8, FolderPrefetch.readers(8 * mb, 8 * mb, 8 * mb, 3, 24, heap));
 		// The files read ahead stay within an eighth of the heap
-		assertEquals(4, FolderPrefetch.readers(128 * mb, 48, 8L << 30));
-		assertEquals(1, FolderPrefetch.readers(512 * mb, 48, 8L << 30));
+		assertEquals(4, FolderPrefetch.readers(128 * mb, 0, 0, many, 48, 8L << 30));
+		assertEquals(1, FolderPrefetch.readers(512 * mb, 0, 0, many, 48, 8L << 30));
+		assertEquals(16, FolderPrefetch.readers(8 * mb, 8 * mb, 8 * mb, many, 48, 2L << 30));
+		assertEquals(16, FolderPrefetch.readers(mb, mb, mb, many, 48, 256 * mb));
+		// Small files whose images are big, compressed: by the images
+		assertEquals(24, FolderPrefetch.readers(mb / 8, 8 * mb, 8 * mb, many, 24, heap));
+		assertEquals(8, FolderPrefetch.readers(mb / 8, 100 * mb, 100 * mb, many, 24, heap));
+		// The memory counts what the images take of the heap, up to twice their
+		// pixels; the size is that of the pixels
+		assertEquals(24, FolderPrefetch.readers(16 * mb, 16 * mb, 32 * mb, many, 24, heap));
+		assertEquals(8, FolderPrefetch.readers(8 * mb, 8 * mb, 16 * mb, many, 48, 2L << 30));
+	}
+
+	/**
+	 * Files are read further ahead than 1.6.4 did only while the images fit in
+	 * an eighth of the heap, whatever their compressed files take: here
+	 * images of 2 MB in files of a few KB.
+	 */
+	@Test
+	public void readingAheadStaysWithinItsMemory() throws Exception {
+		File dir = tmp.newFolder("compressed");
+		int w = 1024, h = 1024, n = 150;
+		String[] names = new String[n];
+		new ParallelWriteNative().parallelWriteTiff(new File(dir, "f000.tif").getPath(), new short[1][w * h], w, h, 1, 16);
+		for (int f = 0; f < n; f++) {
+			names[f] = String.format("f%03d.tif", f);
+			if (f > 0) Files.copy(new File(dir, names[0]).toPath(), new File(dir, names[f]).toPath());
+		}
+		assertTrue("the test's files are compressed", new File(dir, names[0]).length() < 1 << 20);
+		TiffImage first = TiffImage.open(new File(dir, names[0]).getPath());
+		// What an image takes of this JVM's heap (its pixels, or up to twice that)
+		long image = HeapFit.needed(1, 2L * w * h);
+		// 24 readers' window is 48 files; an eighth of the heap holds as many images as given
+		for (int[] c : new int[][] { { 1000, 48 }, { 32, 31 }, { 16, 16 } }) {
+			FolderPrefetch p = FolderPrefetch.start(dir.getPath(), names, first, 24, 8 * c[0] * image);
+			try {
+				for (int i = 0; i <= 16; i++) {
+					assertNotNull(p.take(i));
+					// (as 1.6.4 until 16 images are taken)
+					assertEquals("files handed out after file " + i + ", room for " + c[0], i < 16 ? 16 : c[1], p.submitted - 1 - i);
+				}
+			}
+			finally {
+				p.close();
+			}
+		}
+		// Not described: the images taken tell
+		FolderPrefetch p = FolderPrefetch.start(dir.getPath(), names, null, 24, 8 * 32 * image);
+		try {
+			assertEquals(48, p.readers);
+			for (int i = 0; i <= 16; i++) p.take(i);
+			assertEquals(31, p.submitted - 1 - 16);
+		}
+		finally {
+			p.close();
+		}
+	}
+
+	/**
+	 * A folder begins with 1.6.4's readers, gets the others once they have
+	 * read two files each, and is back at 1.6.4's when 3/4 of the heap are images.
+	 */
+	@Test
+	public void theReadersGrowAndShrink() throws Exception {
+		File dir = tmp.newFolder("grows");
+		String[] names = new String[150];
+		ParallelWriteNative writer = new ParallelWriteNative();
+		writer.parallelWriteTiff(new File(dir, "f000.tif").getPath(), new short[1][512 * 512], 512, 512, 1, 16);
+		for (int f = 0; f < names.length; f++) {
+			names[f] = String.format("f%03d.tif", f);
+			if (f > 0) Files.copy(new File(dir, names[0]).toPath(), new File(dir, names[f]).toPath());
+		}
+		TiffImage first = TiffImage.open(new File(dir, names[0]).getPath());
+		long image = HeapFit.needed(1, 2L * 512 * 512);
+		// 3/4 of this heap are 120 images; it has room for 10 readers
+		FolderPrefetch p = FolderPrefetch.start(dir.getPath(), names, first, 24, 160 * image);
+		try {
+			assertEquals(10, p.readers);
+			for (int i = 0; i < names.length; i++) {
+				assertNotNull(p.take(i));
+				assertEquals("readers at file " + i, i < 16 || i > 120 ? 8 : 10, p.readersNow());
+				if (i == 100) assertEquals("the files' share of the heap", 100 + 19, p.submitted - 1);
+				if (i == 130) assertEquals("a heap nearly full", 130 + 16, p.submitted - 1);
+			}
+			assertReaderThreadsEndAt(8);
+		}
+		finally {
+			p.close();
+		}
+
+		// Files whose images are bigger than the first's fill the heap before
+		// the readers have grown: they never do
+		File big = tmp.newFolder("fillsEarly");
+		Files.copy(new File(dir, names[0]).toPath(), new File(big, names[0]).toPath());
+		writer.parallelWriteTiff(new File(big, names[1]).getPath(), new short[1][2048 * 4096], 2048, 4096, 1, 16);
+		for (int f = 2; f < 40; f++) Files.copy(new File(big, names[1]).toPath(), new File(big, names[f]).toPath());
+		p = FolderPrefetch.start(big.getPath(), java.util.Arrays.copyOf(names, 40), first, 24, 16 * 12 * image);
+		try {
+			assertEquals(12, p.readers);
+			for (int i = 0; i < 40; i++) {
+				assertNotNull(p.take(i));
+				assertEquals("readers at file " + i, 8, p.readersNow());
+			}
+		}
+		finally {
+			p.close();
+		}
+
+		// Readers asked for by the property are there from the start, and stay
+		System.setProperty(FolderPrefetch.READERS_PROPERTY, "12");
+		p = FolderPrefetch.start(dir.getPath(), names, first, 24, 160 * image);
+		try {
+			for (int i = 0; i < names.length; i++) {
+				p.take(i);
+				assertEquals("readers at file " + i, 12, p.readersNow());
+			}
+		}
+		finally {
+			p.close();
+		}
+		assertReaderThreadsEndAt(0);
+	}
+
+	/** The reader threads are n, once those no longer needed have ended. */
+	private static void assertReaderThreadsEndAt(int n) throws Exception {
+		long deadline = System.currentTimeMillis() + 5000;
+		while (readerThreads() > n && System.currentTimeMillis() < deadline) Thread.sleep(20);
+		assertEquals("reader threads", n, readerThreads());
+	}
+
+	/** An open that ends early (Escape) drops the files not begun: only those being read are finished. */
+	@Test
+	public void closingStopsTheReaders() throws Exception {
+		File dir = tmp.newFolder("closed");
+		String[] names = new String[400];
+		new ParallelWriteNative().parallelWriteTiff(new File(dir, "f000.tif").getPath(), shortSlices(0, 1), W, H, 1, 16);
+		for (int f = 0; f < names.length; f++) {
+			names[f] = String.format("f%03d.tif", f);
+			if (f > 0) Files.copy(new File(dir, names[0]).toPath(), new File(dir, names[f]).toPath());
+		}
+		FolderPrefetch p = FolderPrefetch.start(dir.getPath(), names, null);
+		assertNotNull(p);
+		assertNotNull(p.take(0));
+		p.close();
+		assertTrue(p.submitted + " files handed out", p.submitted <= 1 + 2 * 64);
+		assertReaderThreadsEndAt(0);
+	}
+
+	/** Every entry is asked for once, 16 at a time, and the first failure in order is the one thrown. */
+	@Test
+	public void entriesAreLookedUpSeveralAtATime() throws Exception {
+		AtomicIntegerArray asked = new AtomicIntegerArray(1000);
+		CyclicBarrier together = new CyclicBarrier(FolderPrefetch.LOOKUPS);
+		FolderPrefetch.lookUp(1000, i -> {
+			asked.incrementAndGet(i);
+			if (i >= FolderPrefetch.LOOKUPS) return;
+			try {
+				together.await(30, TimeUnit.SECONDS); // passes only when 16 wait here at once
+			}
+			catch (Exception e) {
+				throw new IllegalStateException("not 16 at a time", e);
+			}
+		});
+		for (int i = 0; i < 1000; i++) assertEquals("entry " + i, 1, asked.get(i));
+		FolderPrefetch.lookUp(0, i -> fail("nothing to look up"));
+		for (int n : new int[] { 10, 1000 }) {
+			try {
+				FolderPrefetch.lookUp(n, i -> {
+					if (i == 7) IJ.wait(20); // so that later ones fail first
+					if (i >= 7) throw new IllegalArgumentException("entry " + i);
+				});
+				fail("the failure was lost");
+			}
+			catch (IllegalArgumentException e) {
+				assertEquals("entry 7", e.getMessage());
+			}
+		}
+		Thread.currentThread().interrupt();
+		FolderPrefetch.lookUp(1000, i -> { });
+		assertTrue("the interruption was lost", Thread.interrupted());
+	}
+
+	/** What a folder's entries are taken for: subfolders are left out, Zarr images and all else kept in order. */
+	@Test
+	public void subfoldersAreLeftOut() throws Exception {
+		File dir = tmp.newFolder("entries");
+		List<String> all = new ArrayList<String>(), kept = new ArrayList<String>();
+		for (int k = 0; k < 40; k++) {
+			for (String kind : new String[] { "file", "sub", "zarr", "group", "link", "dirlink", "gone" }) {
+				String name = kind + k;
+				File f = new File(dir, name);
+				if (kind.equals("file")) assertTrue(f.createNewFile());
+				else if (kind.equals("zarr")) ZarrFixture.writeV2(f, new long[] { 4, 4, 1 }, new long[] { 4, 4, 1 }, 'F', null);
+				else if (kind.equals("sub") || kind.equals("group")) {
+					assertTrue(f.mkdir());
+					if (kind.equals("group")) Files.write(new File(f, ".zgroup").toPath(), "{\"zarr_format\": 2}".getBytes(StandardCharsets.UTF_8));
+				}
+				else {
+					// Links to a file, a folder and nothing (Windows allows them to administrators only)
+					String to = kind.equals("link") ? "file0" : kind.equals("dirlink") ? "sub0" : "nothing";
+					try {
+						Files.createSymbolicLink(f.toPath(), new File(dir, to).toPath());
+					}
+					catch (IOException | UnsupportedOperationException e) {
+						continue;
+					}
+				}
+				all.add(name);
+				if (!kind.equals("sub") && !kind.equals("group") && !kind.equals("dirlink")) kept.add(name);
+			}
+		}
+		assertArrayEquals(kept.toArray(), FolderPrefetch.withoutSubfolders(dir.getPath(), all.toArray(new String[0])));
+	}
+
+	/** Counts the lookups and opens of one folder's entries, through the checks Java makes before each. */
+	@SuppressWarnings({ "removal", "deprecation" })
+	private static final class Requests extends SecurityManager {
+		private final String folder;
+		private int now = 0, most = 0;
+		final Map<String, Integer> opens = new HashMap<String, Integer>();
+
+		Requests(File dir) {
+			this.folder = dir.getPath() + File.separator;
+		}
+
+		@Override
+		public void checkPermission(java.security.Permission p) {}
+
+		@Override
+		public void checkRead(String file) {
+			if (!file.startsWith(folder)) return;
+			boolean open = false;
+			for (StackTraceElement e : new Throwable().getStackTrace())
+				open |= e.getClassName().equals("java.io.RandomAccessFile");
+			synchronized (this) {
+				if (open) opens.merge(new File(file).getName(), 1, Integer::sum);
+				most = Math.max(most, ++now);
+			}
+			if (!open) IJ.wait(2); // a round trip
+			synchronized (this) {
+				now--;
+			}
+		}
+	}
+
+	/**
+	 * 1.6.4 asked for one entry after another, and had ImageJ read the first
+	 * TIFF's description once more than the others'.
+	 */
+	@Test
+	@SuppressWarnings({ "removal", "deprecation" })
+	public void theFolderIsAskedForLittleAndAtOnce() throws Exception {
+		File dir = tmp.newFolder("requests");
+		for (int f = 0; f < 200; f++) {
+			// (text files are left out once the folder is listed)
+			if (f >= 3) assertTrue(new File(dir, String.format("f%03d.txt", f)).createNewFile());
+			else assertTrue(new FileSaver(new ImagePlus("f", new ByteProcessor(W, H))).saveAsTiff(new File(dir, String.format("f%03d.tif", f)).getPath()));
+		}
+		Requests requests = new Requests(dir);
+		SecurityManager before = System.getSecurityManager();
+		try {
+			System.setSecurityManager(requests);
+		}
+		catch (UnsupportedOperationException e) {
+			Assume.assumeNoException("Java 18 and later have none to count with", e);
+		}
+		ImagePlus imp;
+		System.setProperty(FolderPrefetch.READERS_PROPERTY, "1"); // the lookups only
+		try {
+			imp = ParallelFolderOpener.open(dir.getPath(), "", null);
+		}
+		finally {
+			System.setSecurityManager(before);
+		}
+		assertEquals(3, imp.getStackSize());
+		assertTrue("entries asked for at once: " + requests.most, requests.most >= 8);
+		assertEquals(requests.opens.toString(), 3, requests.opens.size());
+		assertEquals("opens of each TIFF by Java: " + requests.opens, 1, new HashSet<Integer>(requests.opens.values()).size());
 	}
 }

@@ -170,16 +170,8 @@ public class ParallelFolderOpener implements PlugIn {
 				return;
 			}
 		}
-		//remove subdirectories from list
-		ArrayList fileList = new ArrayList();
-		for (int i=0; i<list.length; i++) {
-			File f = new File(directory, list[i]);
-			//Matt: Zarr images are folders, told apart by their metadata
-			if (!f.isDirectory() || ZarrMetadata.isImage(f))
-				fileList.add(list[i]);
-		}
-		if (fileList.size()<list.length)
-			list = (String[])fileList.toArray(new String[fileList.size()]);
+		//remove subdirectories from list (Matt: but Zarr images)
+		list = FolderPrefetch.withoutSubfolders(directory, list);
 
 		String title = directory;
 		if (title.endsWith(File.separator) || title.endsWith("/"))
@@ -210,6 +202,10 @@ public class ParallelFolderOpener implements PlugIn {
 		if (this.nFiles==0)
 			this.nFiles = list.length;
 		boolean dicomImages = false;
+		// Matt: the TIFF whose description told the size, and its path until
+		// its Info has been looked at (see isDicom)
+		TiffImage described = null;
+		String infoOf = null;
 		SeriesLayout layout = null;
 		int firstZ = -1;
 		boolean uniformZ = true;
@@ -226,8 +222,7 @@ public class ParallelFolderOpener implements PlugIn {
 				String cFile = directory+File.separator+list[i]; 
 				// Matt: TIFFs and Zarrs are not opened here, as their descriptions
 				// give what is needed (the pixels are read once, in the loop below):
-				// the size, the bit depth PRT/PRZ would open them with, and for
-				// TIFFs ImageJ's Info (a DICOM series saved as TIFF keeps its tags)
+				// the size and the bit depth PRT/PRZ would open them with
 				if(PRT.isTiff(cFile)) {
 					TiffImage tiff;
 					try {
@@ -244,17 +239,15 @@ public class ParallelFolderOpener implements PlugIn {
 						if (unopened==null) unopened = e;
 						continue;
 					}
-					FileInfo[] tiffInfo = PRT.isBigTiff(cFile) ? null : Opener.getTiffFileInfo(cFile);
 					IJ.redirectErrorMessages(false);
+					described = tiff;
+					infoOf = cFile;
 					width = tiff.width;
 					height = tiff.height;
 					if (this.bitDepth==0) {
 						this.bitDepth = tiff.displayBits();
 						this.defaultBitDepth = bitDepth;
 					}
-					String info = tiffInfo!=null && tiffInfo.length>0 ? tiffInfo[0].info : null;
-					if (info!=null && info.contains("7FE0,0010"))
-						dicomImages = true;
 					break;
 				}
 				else if(ZarrMetadata.isZarr(new File(cFile))) {
@@ -301,6 +294,10 @@ public class ParallelFolderOpener implements PlugIn {
 				return;
 			IJ.showStatus("");
 			t0 = System.currentTimeMillis();
+			if (infoOf!=null && !sortFileNames && !IJ.isMacOSX()) {
+				dicomImages = isDicom(infoOf);
+				infoOf = null;
+			}
 			if (sortFileNames || dicomImages || IJ.isMacOSX())
 				list = StringSorter.sortNumerically(list);
 
@@ -425,7 +422,7 @@ public class ParallelFolderOpener implements PlugIn {
 			String[] labels = SeriesLayout.distinguishingNames(files);
 			// Matt: small TIFFs and Zarrs are read several at a time, ahead of
 			// this loop, which still takes them one by one in order
-			FolderPrefetch prefetch = openAsVirtualStack ? null : FolderPrefetch.start(directory, files);
+			FolderPrefetch prefetch = openAsVirtualStack ? null : FolderPrefetch.start(directory, files, described);
 			ProgressEstimator.beginBatch(files.length);
 			try {
 			// open images as stack
@@ -571,6 +568,10 @@ public class ParallelFolderOpener implements PlugIn {
 							bitDepth2 = 24;
 						}
 						if (bitDepth2!=bitDepth) {
+							if (infoOf!=null && bitDepth==16 && bitDepth2==32 && this.scale==100) {
+								dicomImages = isDicom(infoOf);
+								infoOf = null;
+							}
 							if (dicomImages && bitDepth==16 && bitDepth2==32 && this.scale==100) {
 								ip = ip.convertToFloat();
 								bitDepth = 32;
@@ -732,6 +733,23 @@ public class ParallelFolderOpener implements PlugIn {
 			IJ.open(dir+stack.getFileName(n));	
 	}
 	
+	/**
+	 * Matt: whether a TIFF has DICOM tags in ImageJ's Info (a DICOM series saved
+	 * as TIFF keeps them). ImageJ walks every directory of a file to tell, so
+	 * it is asked only where the answer matters.
+	 */
+	private static boolean isDicom(String path) {
+		boolean redirecting = IJ.redirectingErrorMessages();
+		IJ.redirectErrorMessages(true);
+		try {
+			FileInfo[] info = PRT.isBigTiff(path) ? null : Opener.getTiffFileInfo(path);
+			return info!=null && info.length>0 && info[0].info!=null && info[0].info.contains("7FE0,0010");
+		}
+		finally {
+			IJ.redirectErrorMessages(redirecting);
+		}
+	}
+
 	public static boolean useInfo(String info) {
 		return info!=null && !(info.startsWith("Software")||info.startsWith("ImageDescription"));
 	 }

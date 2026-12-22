@@ -4,6 +4,15 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import java.lang.management.ManagementFactory;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.Random;
 
 import org.junit.Test;
 
@@ -104,5 +113,112 @@ public class SeriesLayoutTest {
 		assertArrayEquals(new String[] { "a.tif", "b.tif" }, SeriesLayout.distinguishingNames(new String[] { "a.tif", "b.tif" }));
 		assertArrayEquals(new String[] { "a_b.tif", "a.tif" }, SeriesLayout.distinguishingNames(new String[] { "a_b.tif", "a.tif" }));
 		assertArrayEquals(new String[] { "same.tif" }, SeriesLayout.distinguishingNames(new String[] { "same.tif" }));
+	}
+
+	/** What a layout is, or what detecting it threw, on one line per part. */
+	private static String describe(String[] names, boolean before) {
+		try {
+			if (before) {
+				SeriesLayoutBefore l = SeriesLayoutBefore.detect(names.clone());
+				return l == null ? "none" : l.channels + " x " + l.frames + " x " + l.filesPerCell + "\n" + Arrays.toString(l.channelNames) + "\n" + String.join("\n", l.order);
+			}
+			SeriesLayout l = SeriesLayout.detect(names.clone());
+			return l == null ? "none" : l.channels + " x " + l.frames + " x " + l.filesPerCell + "\n" + Arrays.toString(l.channelNames) + "\n" + String.join("\n", l.order);
+		}
+		catch (RuntimeException e) {
+			return "threw " + e;
+		}
+	}
+
+	private static String pick(Random r, String... of) {
+		return of[r.nextInt(of.length)];
+	}
+
+	/** A number as names have them: plain, padded, or longer than the 12 (or the 19 a long takes) digits. */
+	private static String number(Random r, int n) {
+		switch (r.nextInt(12)) {
+			case 0: return String.format(Locale.ROOT, "%02d", n);
+			case 1: return String.format(Locale.ROOT, "%04d", n);
+			case 2: return String.format(Locale.ROOT, "%014d", n);
+			case 3: return (1 + r.nextInt(9)) + String.format(Locale.ROOT, "%012d", n);
+			case 4: return r.nextInt(4) > 0 ? "" + n : (1 + r.nextInt(9)) + String.format(Locale.ROOT, "%021d", n);
+			default: return "" + n;
+		}
+	}
+
+	/** Names of one style: a grid of channels, time points and tiles, some with files missing, doubled or odd. */
+	private static String[] randomNames(Random r) {
+		int nC = 1 + r.nextInt(6), nT = 1 + r.nextInt(12), nTiles = r.nextInt(4) == 0 ? 1 + r.nextInt(40) : 1;
+		String channel = pick(r, "", "Cam", "ch", "nm", "c", "all"), time = pick(r, "", "Iter", "Iter2", "t", "_t");
+		String tile = pick(r, "", "tile", "plain", "word"), odd = pick(r, "", "\u0663", "\u00fc\u65e5", "\uD83D\uDD2C", "$1\\");
+		boolean mixedNumbers = r.nextInt(3) == 0;
+		List<String> names = new ArrayList<String>();
+		for (int t = 0; t < nT; t++)
+			for (int c = 0; c < nC; c++)
+				for (int k = 0; k < nTiles; k++) {
+					String n = "s" + odd, ct = mixedNumbers ? number(r, c) : "" + c, tt = mixedNumbers ? number(r, t) : String.format(Locale.ROOT, "%03d", t);
+					String kk = mixedNumbers ? number(r, k) : "" + k;
+					if (time.equals("Iter")) n += "_Iter_" + tt;
+					if (time.equals("Iter2")) n += "_Iter_0000_" + tt;
+					if (channel.equals("Cam") || channel.equals("all")) n += "_Cam" + (char) ('A' + c % 26);
+					if (channel.equals("ch") || channel.equals("all")) n += "_ch" + ct;
+					if (channel.equals("nm") || channel.equals("all")) n += "_" + (mixedNumbers ? ct : 400 + 10 * c) + "nm";
+					if (channel.equals("c")) n += "_c" + ct;
+					if (tile.equals("tile") && (!mixedNumbers || r.nextInt(8) > 0)) n += "_" + number(r, k % 3) + "x_" + kk + "y_" + (k / 3) + "z";
+					if (tile.equals("plain")) n += "_" + kk;
+					if (tile.equals("word")) n += "_" + pick(r, "a", "B", "b7", "b", "_", "\u0661", "7b") + k;
+					if (time.equals("t")) n += "_t" + tt;
+					if (time.equals("_t")) n += "_" + tt + "t";
+					names.add(n + pick(r, ".tif", ".tif", ".tif", ".TIF"));
+				}
+		if (r.nextInt(4) == 0) names.remove(r.nextInt(names.size()));
+		if (r.nextInt(6) == 0) names.add("notes" + r.nextInt(3) + ".tif");
+		if (r.nextInt(8) == 0 && !names.isEmpty()) names.add(names.get(r.nextInt(names.size())));
+		if (r.nextInt(3) > 0) Collections.shuffle(names, r);
+		return names.toArray(new String[0]);
+	}
+
+	/**
+	 * Over many random folders, the layout (and its error, for tile numbers no
+	 * long holds) is what 1.6.4 finds, also where numbers are written with
+	 * other digits.
+	 */
+	@Test
+	public void layoutsAreThoseOfTheOldAlgorithm() {
+		Locale before = Locale.getDefault();
+		int[] found = new int[3];
+		try {
+			for (String locale : new String[] { "en-US", "ar-EG-u-nu-arab", "hi-IN-u-nu-deva" }) {
+				Locale.setDefault(Locale.forLanguageTag(locale));
+				for (int seed = 0; seed < 800; seed++) {
+					String[] names = randomNames(new Random(seed));
+					String old = describe(names, true);
+					found[old.equals("none") ? 0 : old.startsWith("threw") ? 1 : 2]++;
+					assertEquals(locale + ", seed " + seed + ": " + Arrays.toString(names), old, describe(names, false));
+				}
+			}
+		}
+		finally {
+			Locale.setDefault(before);
+		}
+		assertTrue("layouts, errors and none were all tried: " + Arrays.toString(found), found[0] > 300 && found[1] > 20 && found[2] > 300);
+	}
+
+	/**
+	 * The keys names are sorted by are made once per name, not for every
+	 * comparison: 1.6.4 allocated 23 KB per name here, now 3.5.
+	 */
+	@Test
+	public void namesAreTakenApartOnce() {
+		String[] names = new String[4000];
+		for (int i = 0; i < names.length; i++) names[i] = scan(i, "CamA", "488nm", "000x_000y_000z");
+		Collections.shuffle(Arrays.asList(names), new Random(1));
+		SeriesLayout.detect(names.clone()); // classes loaded
+		com.sun.management.ThreadMXBean threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+		long me = Thread.currentThread().getId(), start = threads.getThreadAllocatedBytes(me);
+		SeriesLayout l = SeriesLayout.detect(names);
+		long perName = (threads.getThreadAllocatedBytes(me) - start) / names.length;
+		assertEquals(names.length, l.frames);
+		assertTrue(perName + " bytes allocated per name", perName < 10000);
 	}
 }

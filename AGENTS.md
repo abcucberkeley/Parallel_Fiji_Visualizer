@@ -93,7 +93,7 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 | `pfv.zarrAxisOrder` | ImageJ preference: axis orders for unnamed Zarr arrays, e.g. `yxz, tzyxc`; default `Auto` (guess) |
 | `-Dpfv.tiffReadAhead=false` | Java system property: no reading ahead of large TIFFs (default: on) |
 | `-Dpfv.forceVirtual=true` | Java system property: every image opens as a virtual stack (the tests use it) |
-| `-Dpfv.folderReaders=<n>` | Java system property: files of a folder read at once (default: chosen by size; 1: none ahead) |
+| `-Dpfv.folderReaders=<n>` | Java system property: files of a folder read at once (default: by size, 1 to 64; 1: none ahead) |
 | `-Dpfv.natives.dir=<folder>` | Java system property: load the native libraries from that folder instead of the jar |
 | `-Dpfv.requireNatives=true` | tests: a test that needs the natives fails instead of skipping when they cannot load; `-Pnative` sets it |
 | `-Dnative.build.dir=<folder>` | Maven property: where the CMake build tree goes (default `target/native-build`) |
@@ -103,8 +103,10 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 
 - Native reads and writes use OpenMP: OpenMP's default thread count, every core unless `OMP_NUM_THREADS` was
   set when Fiji started. A TIFF read uses at most about one thread per MiB it reads, so small reads use fewer.
-- Opening a folder reads up to 8 files at once (at most half the cores); each reader thread's OpenMP count is
-  set to cores ÷ readers, whatever `OMP_NUM_THREADS` says.
+- Opening a folder reads up to 8 files at once (at most half the cores). Of small files it reads more once the first
+  16 or so are in: 32 to 64 of up to 1 MB (twice the cores), 8 to 32 of up to 16 MB (one per core), fewer when what
+  is read ahead would pass 4 GiB or an eighth of the heap. Each reader thread's OpenMP count is cores ÷ readers, at
+  least 1, whatever `OMP_NUM_THREADS` says. The folder's entries are looked up 16 at a time.
 - An image that does not fit in Fiji's memory opens as a virtual stack, read a block of planes at a time; one
   that runs out of memory while being read opens as a virtual stack instead of failing.
 - A save holds a run of planes, not a copy of the image: about 1 GB (TIFF) to 5 GB (Zarr) beside Fiji's
@@ -167,7 +169,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the
   suite passes with `-Pnative`. There is no linter or formatter: keep the surrounding code's style.
 - The suite needs no display; unset `DISPLAY` when running it remotely (an unreachable X server fails 4 tests).
-- Without `-Pnative` the Java-only tests run and those that need the natives skip (96 run, 56 of them skipped,
+- Without `-Pnative` the Java-only tests run and those that need the natives skip (98 run, 56 of them skipped,
   on Linux); `-Dpfv.requireNatives=true` makes the latter fail instead. Commits still need the `-Pnative` suite.
 - CI checks the staged natives after zipping them: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (and the other checks in `.github/scripts/`).

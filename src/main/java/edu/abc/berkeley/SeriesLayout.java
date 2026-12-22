@@ -1,11 +1,14 @@
 package edu.abc.berkeley;
 
+import java.text.DecimalFormatSymbols;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -29,7 +32,8 @@ public final class SeriesLayout {
 	private static final Pattern T_SUFFIX = Pattern.compile("_(\\d+)t(?=\\.|_|$)");
 	private static final Pattern GENERIC_T = Pattern.compile("(?<![A-Za-z0-9])[tT](\\d+)(?![A-Za-z0-9])");
 	private static final Pattern TILE = Pattern.compile("(\\d+)x_(\\d+)y_(\\d+)z");
-	private static final Pattern DIGITS = Pattern.compile("\\d+");
+	/** The digits a number counts by in natural order: its last 12, padded with zeros. */
+	private static final int KEY_DIGITS = 12;
 
 	public final int channels;
 	public final int frames;
@@ -62,33 +66,30 @@ public final class SeriesLayout {
 		}
 		if (withTime != 0 && withTime != names.length) return null; // some files dated, some not
 
-		List<String> channelList = new ArrayList<String>();
-		List<String> timeList = new ArrayList<String>();
+		Set<String> channelSet = new LinkedHashSet<String>(), timeSet = new LinkedHashSet<String>();
 		Map<String, List<String>> cells = new LinkedHashMap<String, List<String>>();
 		for (int i = 0; i < names.length; i++) {
-			if (!channelList.contains(chan[i])) channelList.add(chan[i]);
-			if (!timeList.contains(time[i])) timeList.add(time[i]);
+			channelSet.add(chan[i]);
+			timeSet.add(time[i]);
 			String cell = chan[i] + " " + time[i];
 			List<String> files = cells.get(cell);
 			if (files == null) cells.put(cell, files = new ArrayList<String>());
 			files.add(names[i]);
 		}
-		final int nC = channelList.size(), nT = timeList.size();
+		final int nC = channelSet.size(), nT = timeSet.size();
 		if (nC == 1 && nT == 1) return null;
 		if (cells.size() != nC * nT) return null; // a channel is missing a time point
 		final int perCell = names.length / cells.size();
 		for (List<String> files : cells.values())
 			if (files.size() != perCell) return null; // uneven cells
 
-		Collections.sort(channelList, NATURAL);
-		Collections.sort(timeList, NATURAL);
+		List<String> channelList = sorted(channelSet, false), timeList = sorted(timeSet, false);
 		String[] order = new String[names.length];
 		int k = 0;
 		for (String t : timeList)
 			for (String c : channelList) {
 				List<String> files = cells.get(c + " " + t);
-				Collections.sort(files, TILE_ORDER);
-				for (String f : files) order[k++] = f;
+				for (String f : perCell == 1 ? files : sorted(files, true)) order[k++] = f;
 			}
 		return new SeriesLayout(channelList.toArray(new String[0]), nT, perCell, order);
 	}
@@ -151,36 +152,76 @@ public final class SeriesLayout {
 		return null;
 	}
 
-	/** Natural order: digit runs compare numerically, so c2 sorts before c10. */
-	private static final Comparator<String> NATURAL = new Comparator<String>() {
-		public int compare(String a, String b) {
-			return naturalKey(a).compareTo(naturalKey(b));
-		}
-	};
+	/** The names in natural order, or as the files of one cell (byTile). Names that compare equal keep their order. */
+	private static List<String> sorted(Iterable<String> names, boolean byTile) {
+		List<SortKey> keys = new ArrayList<SortKey>();
+		for (String n : names) keys.add(new SortKey(n, byTile));
+		Collections.sort(keys);
+		List<String> out = new ArrayList<String>(keys.size());
+		for (SortKey k : keys) out.add(k.name);
+		return out;
+	}
 
-	/** Files of one cell: by tile position (x, then y, then z) when present, else natural order. */
-	private static final Comparator<String> TILE_ORDER = new Comparator<String>() {
-		public int compare(String a, String b) {
-			Matcher ma = TILE.matcher(a), mb = TILE.matcher(b);
-			if (ma.find() && mb.find()) {
-				for (int g = 1; g <= 3; g++) {
-					int d = Long.compare(Long.parseLong(ma.group(g)), Long.parseLong(mb.group(g)));
+	/**
+	 * What a name is sorted by, made once per name rather than for every
+	 * comparison. Natural order: digit runs compare numerically, so c2 sorts
+	 * before c10. Files of one cell go by tile position (x, then y, then z)
+	 * when both have one, else in natural order.
+	 */
+	private static final class SortKey implements Comparable<SortKey> {
+		final String name;
+		private final String natural;
+		/** The tile's x, y and z as in the name, or null. */
+		private final String[] tile;
+
+		SortKey(String name, boolean byTile) {
+			this.name = name;
+			this.natural = naturalKey(name);
+			Matcher m = byTile ? TILE.matcher(name) : null;
+			this.tile = m != null && m.find() ? new String[] { m.group(1), m.group(2), m.group(3) } : null;
+		}
+
+		@Override
+		public int compareTo(SortKey o) {
+			if (tile != null && o.tile != null) {
+				for (int g = 0; g < 3; g++) {
+					int d = Long.compare(Long.parseLong(tile[g]), Long.parseLong(o.tile[g]));
 					if (d != 0) return d;
 				}
 			}
-			return NATURAL.compare(a, b);
+			return natural.compareTo(o.natural);
 		}
-	};
+	}
 
+	/**
+	 * The name with every run of digits (0 to 9) cut to its last 12 and padded
+	 * to them with zeros. The digits are written as String.format writes them
+	 * in the user's language (Arabic ones, say), as they always were here: it
+	 * decides whether a digit sorts before a letter.
+	 */
 	private static String naturalKey(String s) {
-		StringBuffer out = new StringBuffer();
-		Matcher m = DIGITS.matcher(s);
-		while (m.find()) {
-			String digits = m.group();
-			if (digits.length() > 12) digits = digits.substring(digits.length() - 12);
-			m.appendReplacement(out, String.format("%012d", Long.parseLong(digits)));
+		int n = s.length();
+		StringBuilder out = new StringBuilder(n + 4 * KEY_DIGITS);
+		char zero = 0;
+		for (int i = 0; i < n;) {
+			char c = s.charAt(i);
+			if (!isDigit(c)) {
+				out.append(c);
+				i++;
+				continue;
+			}
+			if (zero == 0) zero = DecimalFormatSymbols.getInstance(Locale.getDefault(Locale.Category.FORMAT)).getZeroDigit();
+			int end = i + 1;
+			while (end < n && isDigit(s.charAt(end))) end++;
+			int from = Math.max(i, end - KEY_DIGITS);
+			for (int k = end - from; k < KEY_DIGITS; k++) out.append(zero);
+			for (int k = from; k < end; k++) out.append((char) (s.charAt(k) - '0' + zero));
+			i = end;
 		}
-		m.appendTail(out);
 		return out.toString();
+	}
+
+	private static boolean isDigit(char c) {
+		return c >= '0' && c <= '9';
 	}
 }
