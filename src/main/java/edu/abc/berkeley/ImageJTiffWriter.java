@@ -705,6 +705,15 @@ final class ImageJTiffWriter {
 		return asFileSaver;
 	}
 
+	// (numbered in turn: a folder's readers may be making images meanwhile)
+	private static ImagePlus sample(ImageStack stack) {
+		return FolderPrefetch.newImage(() -> new ImagePlus("sample", stack));
+	}
+
+	private static ImagePlus sample(ImageProcessor ip) {
+		return FolderPrefetch.newImage(() -> new ImagePlus("sample", ip));
+	}
+
 	/** An image of each type, with what ImageJ saves beside the pixels. */
 	private static ImagePlus[] samples() {
 		final int w = 7, h = 5;
@@ -722,13 +731,13 @@ final class ImageJTiffWriter {
 			gray32.addSlice(f);
 			rgb.addSlice("c" + n, c);
 		}
-		ImagePlus hyper = new ImagePlus("sample", gray16);
+		ImagePlus hyper = sample(gray16);
 		hyper.setDimensions(2, 1, 2);
-		CompositeImage composite = new CompositeImage(hyper, CompositeImage.COLOR);
+		CompositeImage composite = (CompositeImage) FolderPrefetch.newImage(() -> new CompositeImage(hyper, CompositeImage.COLOR));
 		composite.setChannelLut(LUT.createLutFromColor(java.awt.Color.ORANGE), 1);
 		composite.setOpenAsHyperStack(true);
-		ImagePlus[] all = { new ImagePlus("sample", gray8), composite, new ImagePlus("sample", gray32), new ImagePlus("sample", rgb),
-			new ImagePlus("sample", gray8.getProcessor(1).duplicate()), new ImagePlus("sample", rgb.getProcessor(1).duplicate()) };
+		ImagePlus[] all = { sample(gray8), composite, sample(gray32), sample(rgb), sample(gray8.getProcessor(1).duplicate()),
+			sample(rgb.getProcessor(1).duplicate()) };
 		for (ImagePlus imp : all) {
 			imp.setProperty("Info", "sample\u00b5");
 			imp.setProp("key", "value");

@@ -688,8 +688,17 @@ final class HeapFit {
 				}
 			}
 		};
-		if (how.workers == 1) work.accept(0);
-		else IntStream.range(0, how.workers).parallel().forEach(work);
+		try {
+			if (how.workers == 1) work.accept(0);
+			else IntStream.range(0, how.workers).parallel().forEach(work);
+			// With the heap full, Java can drop a core's work without running its
+			// catch ("failed reallocation of scalar replaced objects"): its planes are missing
+			for (int i = 0; i < n && !ranShort.get(); i++)
+				if (p[i] == null) ranShort(p, ranShort, canary);
+		}
+		catch (OutOfMemoryError e) {
+			ranShort(p, ranShort, canary);
+		}
 		if (ranShort.get()) {
 			// Planes a core stored after another dropped them
 			Arrays.fill(p, null);

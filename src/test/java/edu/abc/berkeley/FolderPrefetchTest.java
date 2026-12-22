@@ -18,8 +18,10 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 
 import org.junit.After;
@@ -63,7 +65,13 @@ public class FolderPrefetchTest {
 	@After
 	public void chosenBySize() {
 		System.clearProperty(FolderPrefetch.READERS_PROPERTY);
+		FolderPrefetch.losesForTests = null;
+		FolderPrefetch.noThreadsForTests = false;
+		FolderPrefetch.lookEvery = 1000;
+		Thread.setDefaultUncaughtExceptionHandler(handler);
 	}
+
+	private final Thread.UncaughtExceptionHandler handler = Thread.getDefaultUncaughtExceptionHandler();
 
 	private static ImagePlus open(File dir, int readers) {
 		System.setProperty(FolderPrefetch.READERS_PROPERTY, Integer.toString(readers));
@@ -593,6 +601,149 @@ public class FolderPrefetchTest {
 		p.close();
 		assertTrue(p.submitted + " files handed out", p.submitted <= 1 + 2 * 64);
 		assertReaderThreadsEndAt(0);
+	}
+
+	/** n files of a folder, every one different. */
+	private String[] numbered(File dir, int n) {
+		String[] names = new String[n];
+		for (int f = 0; f < n; f++) {
+			names[f] = String.format("f%03d.tif", f);
+			new ParallelWriteNative().parallelWriteTiff(new File(dir, names[f]).getPath(), shortSlices(f, 2), W, H, 2, 16);
+		}
+		return names;
+	}
+
+	private static FolderPrefetch ahead(File dir, String[] names, boolean list, int readers) {
+		System.setProperty(FolderPrefetch.READERS_PROPERTY, Integer.toString(readers));
+		if (!list) return FolderPrefetch.start(dir.getPath(), names, null);
+		String[] paths = new String[names.length];
+		for (int f = 0; f < names.length; f++) paths[f] = new File(dir, names[f]).getPath();
+		return FolderPrefetch.startList(paths);
+	}
+
+	/** Takes every file: each the image it is; returns how many had lost their reader. */
+	private static int takeAll(FolderPrefetch p, int files) {
+		assertNotNull(p);
+		try {
+			for (int f = 0; f < files; f++) {
+				ImagePlus imp = p.take(f);
+				assertEquals(String.format("f%03d.tif", f), imp.getTitle());
+				for (int k = 0; k < 2; k++) assertArrayEquals("file " + f, shortSlices(f, 2)[k], (short[]) imp.getStack().getPixels(k + 1));
+			}
+			return p.lost;
+		}
+		finally {
+			p.close();
+		}
+	}
+
+	/** A reader whose frames Java dropped (the heap was full) says nothing any more: its file is opened all the same. */
+	@Test(timeout = 120000)
+	public void aFileWhoseReaderIsLostIsOpenedByTheOpener() throws Exception {
+		File dir = tmp.newFolder("lost");
+		final int n = 40;
+		String[] names = numbered(dir, n);
+		FolderPrefetch.lookEvery = 50;
+		Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+			if (!(e instanceof OutOfMemoryError)) handler.uncaughtException(t, e);
+		});
+		for (boolean list : new boolean[] { false, true }) {
+			String what = list ? "list" : "folder";
+			// The reader goes on to the next file
+			FolderPrefetch.losesForTests = i -> i % 7 == 3;
+			assertEquals(what + ": left", 6, takeAll(ahead(dir, names, list, 3), n));
+			// The reader ends, and the pool makes another
+			FolderPrefetch.losesForTests = i -> {
+				if (i % 7 == 3) throw new OutOfMemoryError("lost for tests");
+				return false;
+			};
+			assertEquals(what + ": ended", 6, takeAll(ahead(dir, names, list, 3), n));
+			// Every reader ends, and none comes after them: all but the files
+			// the list opens alone first, and the 9 the readers did
+			FolderPrefetch.losesForTests = i -> {
+				if (i < 11) return false;
+				FolderPrefetch.noThreadsForTests = true;
+				throw new OutOfMemoryError("lost for tests");
+			};
+			int lost = takeAll(ahead(dir, names, list, 3), n);
+			assertEquals(what + ": none left", n - 11, lost);
+			FolderPrefetch.noThreadsForTests = false;
+		}
+		FolderPrefetch.losesForTests = null;
+		ImagePlus one = open(dir, 1);
+		FolderPrefetch.losesForTests = i -> i % 7 == 3;
+		assertSameImage("a folder with lost files", one, open(dir, 3));
+		assertReaderThreadsEndAt(0);
+	}
+
+	/** A file that takes long, and those that wait for a reader meanwhile, are waited for, not opened a second time. */
+	@Test(timeout = 120000)
+	public void aSlowFileIsNotLost() throws Exception {
+		File dir = tmp.newFolder("slow");
+		String[] names = numbered(dir, 12);
+		FolderPrefetch.lookEvery = 1;
+		for (boolean list : new boolean[] { false, true }) {
+			final AtomicInteger started = new AtomicInteger();
+			FolderPrefetch.losesForTests = i -> {
+				started.incrementAndGet();
+				try {
+					Thread.sleep(i == 4 ? 3000 : 100);
+				}
+				catch (InterruptedException e) {
+					throw new RuntimeException(e);
+				}
+				return false;
+			};
+			int described = TiffImage.described.get();
+			assertEquals("files given up", 0, takeAll(ahead(dir, names, list, 2), names.length));
+			assertEquals("files opened", names.length, TiffImage.described.get() - described);
+			assertEquals("files read ahead", list ? names.length - 2 : names.length, started.get());
+		}
+		// Files that arrive just as the opener looks: none is taken for lost
+		FolderPrefetch.losesForTests = null;
+		for (int k = 0; k < 200; k++) assertEquals("files given up", 0, takeAll(ahead(dir, names, false, 3), names.length));
+	}
+
+	/** Lost files are not waited for either when they are dropped to make room for the image before them. */
+	@Test(timeout = 120000)
+	public void lostFilesAreDropped() throws Exception {
+		File dir = tmp.newFolder("dropped");
+		String[] names = numbered(dir, 12);
+		FolderPrefetch.lookEvery = 50;
+		final CountDownLatch lost = new CountDownLatch(2), ranOut = new CountDownLatch(1);
+		// One reader loses files 4 and 5 (and waits with the next), then file 3 runs the heap out in the other
+		FolderPrefetch.losesForTests = i -> {
+			try {
+				if (i == 3 && ranOut.getCount() > 0) {
+					assertTrue(lost.await(30, TimeUnit.SECONDS));
+					HeapFit.failAtForTests = 0;
+					ranOut.countDown();
+				}
+				else if (i > 5) {
+					ranOut.await(30, TimeUnit.SECONDS);
+					for (int k = 0; k < 3000 && HeapFit.failAtForTests >= 0; k++) Thread.sleep(10);
+				}
+			}
+			catch (InterruptedException e) {
+				return false;
+			}
+			boolean loses = (i == 4 || i == 5) && lost.getCount() > 0;
+			if (loses) lost.countDown();
+			return loses;
+		};
+		FolderPrefetch p = ahead(dir, names, true, 2);
+		try {
+			for (int f = 0; f < 3; f++) p.take(f);
+			ImagePlus third = p.take(3);
+			assertEquals("the read did not run out", -1, HeapFit.failAtForTests);
+			assertFalse("not opened again", third.getStack().isVirtual());
+			assertEquals("lost files dropped", 2, p.lost);
+			for (int f = 4; f < names.length; f++) assertArrayEquals("file " + f, shortSlices(f, 2)[1], (short[]) p.take(f).getStack().getPixels(2));
+		}
+		finally {
+			HeapFit.failAtForTests = -1;
+			p.close();
+		}
 	}
 
 	/** Every entry is asked for once, 16 at a time, and the first failure in order is the one thrown. */

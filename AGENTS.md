@@ -125,8 +125,9 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 - RGB images, and images from ImageJ's TIFFs, are saved as ImageJ's own writer saves them (byte for byte;
   `ImageJTiffWriter`, or ImageJ's `FileSaver` under 512 MB), and RGB cannot be saved as Zarr. Complex Zarr arrays do not open.
   Intel Macs are not supported. A jar built from a clone holds the natives of its own system only.
-- Saves write under a temporary name next to the chosen one and rename it when complete. Save as Zarr into
-  a folder that already holds an array writes in place: a failed save leaves it partly overwritten.
+- Saves write under a temporary name next to the chosen one and rename it when complete, except these: ImageJ's
+  format (above) goes straight to the chosen file, and Save as Zarr into a folder that already holds an array
+  writes in place, so a failed save leaves it partly overwritten.
 - A missing or unloadable native library raises `UnsatisfiedLinkError` with what was looked for and where.
 - An ImageJ stack whose file is shorter than its slices (`images=` in its description) opens the slices the file
   holds whole, as ImageJ does, with a line in the Log; one that holds no whole slice does not open.
@@ -176,7 +177,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 
 - A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the
   suite passes with `-Pnative`. There is no linter or formatter: keep the surrounding code's style.
-- The suite needs no display; unset `DISPLAY` when running it remotely (an unreachable X server fails 5 tests).
+- The suite needs no display; unset `DISPLAY` when running it remotely (an unreachable X server fails 6 tests).
 - Without `-Pnative` the Java-only tests run and those that need the natives skip (131 run, 60 of them skipped,
   on Linux); `-Dpfv.requireNatives=true` makes the latter fail instead. Commits still need the `-Pnative` suite.
 - CI checks the staged natives after zipping them: `python3 -m zipfile -c target/natives.zip target/classes/natives`,

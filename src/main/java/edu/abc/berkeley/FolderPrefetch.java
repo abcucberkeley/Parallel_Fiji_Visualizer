@@ -5,12 +5,14 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntConsumer;
+import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 
 import ij.IJ;
@@ -71,7 +73,9 @@ public final class FolderPrefetch implements AutoCloseable {
 	/** The bytes of the TIFFs opened here (0: a Zarr folder). */
 	private final long[] stored;
 	private final ThreadPoolExecutor pool;
-	private final List<Future<ImagePlus>> pending;
+	private final List<Reading> pending;
+	/** Every reader thread made. */
+	private final List<Reader> threads = new ArrayList<Reader>();
 	/** Files read ahead whatever they hold: two for each of the few readers. */
 	private final int sure;
 	private final int cores;
@@ -93,6 +97,18 @@ public final class FolderPrefetch implements AutoCloseable {
 	int submitted = 0;
 	/** The files taken. */
 	private int taken = 0;
+	/** The files whose reader was lost (see {@link Reading}). */
+	int lost = 0;
+
+	/** How often, in ms, the opener waiting for a file looks whether its reader was lost. */
+	static volatile long lookEvery = 1000;
+	/**
+	 * For tests: called by the reader of each file (its index) as it starts it.
+	 * True: the reader goes on without the file; if it throws, the reader ends.
+	 */
+	static volatile IntPredicate losesForTests = null;
+	/** For tests: no reader thread can be made any more. */
+	static volatile boolean noThreadsForTests = false;
 
 	/**
 	 * The entries of a folder that are not subfolders, in their order; Zarr
@@ -345,13 +361,23 @@ public final class FolderPrefetch implements AutoCloseable {
 		this.nearlyFull = maxHeap / 4 * 3;
 		this.held = HeapFit.held();
 		this.threadsEach = Math.max(1, cores / this.few);
-		this.pending = new ArrayList<Future<ImagePlus>>(java.util.Collections.<Future<ImagePlus>>nCopies(paths.length, null));
+		this.pending = new ArrayList<Reading>(java.util.Collections.<Reading>nCopies(paths.length, null));
 		final AtomicInteger n = new AtomicInteger();
 		this.pool = new ThreadPoolExecutor(this.few, this.few, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<Runnable>(), r -> {
-			Thread t = new Thread(r, "PFV folder reader " + n.incrementAndGet());
+			if (noThreadsForTests) return null;
+			Reader t = new Reader(r, "PFV folder reader " + n.incrementAndGet());
 			t.setDaemon(true);
+			synchronized (threads) {
+				threads.add(t);
+			}
 			return t;
-		});
+		}) {
+			@Override
+			protected void afterExecute(Runnable file, Throwable e) {
+				// (outside the file's own run(), whose end can be skipped: see Reading)
+				((Reader) Thread.currentThread()).now = null;
+			}
+		};
 	}
 
 	/** Whether the file at index i is opened here (a TIFF or Zarr). */
@@ -388,13 +414,13 @@ public final class FolderPrefetch implements AutoCloseable {
 	}
 
 	private ImagePlus takeOfFolder(int i) {
-		Future<ImagePlus> f = pending.set(i, null);
+		Reading f = pending.set(i, null);
 		return f == null ? open(i) : opened(i, f);
 	}
 
 	/** The list's file at index i, its Log lines shown now, in the list's order. */
 	private ImagePlus takeOfList(int i) {
-		Future<ImagePlus> f = pending.set(i, null);
+		Reading f = pending.set(i, null);
 		ImagePlus imp = null;
 		boolean shortOfMemory = false;
 		Throwable failure = null;
@@ -414,8 +440,8 @@ public final class FolderPrefetch implements AutoCloseable {
 			imp = null;
 			f = null;
 			lines.set(i, null);
-			// (HeapFit counts what was dropped until it is collected)
-			System.gc();
+			// (HeapFit counts what was dropped until it is collected, and keeps the heap for the image)
+			HeapFit.collect();
 			imp = open(i);
 		}
 		else {
@@ -440,17 +466,10 @@ public final class FolderPrefetch implements AutoCloseable {
 	private boolean dropAhead(int i) {
 		boolean dropped = false;
 		for (int j = i + 1; j < submitted; j++) {
-			Future<ImagePlus> f = pending.set(j, null);
+			Reading f = pending.set(j, null);
 			if (f == null) continue;
 			dropped = true;
-			if (!pool.remove((Runnable) f)) {
-				try {
-					opened(j, f);
-				}
-				catch (RuntimeException | Error e) {
-					// it is thrown when the file is opened again
-				}
-			}
+			if (!pool.remove(f)) arrives(f);
 			lines.set(j, null);
 		}
 		submitted = Math.min(submitted, i + 1);
@@ -475,7 +494,9 @@ public final class FolderPrefetch implements AutoCloseable {
 			ahead += Math.max(stored[j], imageHeap);
 			if (list && j > i && (ahead > budget || held + ahead > nearlyFull)) return;
 			if (j > i + sure && (imageHeap == 0 || ahead > budget || held + ahead > nearlyFull)) return;
-			pending.set(j, pool.submit(() -> read(j)));
+			Reading f = new Reading(j);
+			pending.set(j, f);
+			pool.execute(f);
 		}
 	}
 
@@ -511,8 +532,104 @@ public final class FolderPrefetch implements AutoCloseable {
 		return pool.getMaximumPoolSize();
 	}
 
-	/** What the reader of the file at index i opened. */
-	private ImagePlus opened(int i, Future<ImagePlus> f) {
+	/** A reader thread, and the file it is reading. */
+	private static final class Reader extends Thread {
+		/** The thread that made it, and starts it at once. */
+		final Thread maker = Thread.currentThread();
+		volatile Reading now;
+
+		Reader(Runnable work, String name) {
+			super(work, name);
+		}
+
+		/** Whether it reads files, or is about to be started by another thread. */
+		boolean reads() {
+			return getState() == State.NEW ? maker != Thread.currentThread() && maker.isAlive() : isAlive();
+		}
+	}
+
+	/**
+	 * A file handed to the readers. When the heap is full, Java can drop a
+	 * method's frames without running its catch and finally blocks ("failed
+	 * reallocation of scalar replaced objects"): a reader that loses its file's
+	 * run() that way never says that it is done, and the opener would wait for
+	 * ever. So each file knows its reader, and each reader its file.
+	 */
+	private final class Reading extends FutureTask<ImagePlus> {
+		private final int index;
+		private volatile Reader reader;
+
+		Reading(int i) {
+			super(() -> read(i));
+			index = i;
+		}
+
+		@Override
+		public void run() {
+			Reader me = (Reader) Thread.currentThread();
+			me.now = this;
+			reader = me;
+			IntPredicate loses = losesForTests;
+			if (loses == null || !loses.test(index)) super.run();
+		}
+
+		/**
+		 * Whether the file can no longer be done: its reader has ended or left
+		 * it, or none is left to start it. However long a file takes, it is not
+		 * lost while its reader is at it. The order matters: a reader notes the
+		 * file before itself, and leaves it once it is done, so a file that its
+		 * reader has left and that is not done after that never will be.
+		 */
+		boolean lost() {
+			Reader r = reader;
+			if (r == null) {
+				if (anyReads()) return false;
+				r = reader; // (the last one may have started it before it ended)
+			}
+			return (r == null || r.now != this || !r.isAlive()) && !isDone();
+		}
+	}
+
+	/** Whether a reader thread is left. */
+	private boolean anyReads() {
+		for (int seen = 0; ; seen++) {
+			Reader r;
+			synchronized (threads) {
+				// (one that ends has its successor made first, which is then in the list)
+				if (seen == threads.size()) return false;
+				r = threads.get(seen);
+			}
+			if (r.reads()) return true;
+		}
+	}
+
+	/** Waits until the file has been read, or has failed; false if its reader was lost. */
+	private boolean arrives(Reading f) {
+		while (true) {
+			try {
+				f.get(lookEvery, TimeUnit.MILLISECONDS);
+				return true;
+			}
+			catch (ExecutionException e) {
+				return true;
+			}
+			catch (TimeoutException e) {
+				// (cancelled, so that it is not begun after all)
+				if (f.lost() && f.cancel(false)) {
+					lost++;
+					return false;
+				}
+			}
+			catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				return true;
+			}
+		}
+	}
+
+	/** What the reader of the file at index i opened; a file whose reader was lost is opened here. */
+	private ImagePlus opened(int i, Reading f) {
+		if (!arrives(f)) return list ? keepingLines(i) : open(i);
 		try {
 			return f.get();
 		}
@@ -607,7 +724,7 @@ public final class FolderPrefetch implements AutoCloseable {
 	public void close() {
 		pool.shutdownNow();
 		for (int i = 0; i < pending.size(); i++) {
-			Future<ImagePlus> f = pending.get(i);
+			Reading f = pending.get(i);
 			if (f != null) f.cancel(false);
 			pending.set(i, null);
 		}

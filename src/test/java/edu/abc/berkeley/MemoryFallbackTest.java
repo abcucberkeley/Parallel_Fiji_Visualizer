@@ -306,6 +306,22 @@ public class MemoryFallbackTest {
 		}
 	}
 
+	/** A plane left out (a core that lost its work to a full heap) is as if the heap ran short. */
+	@Test
+	public void aMissingPlaneIsTheHeapRunningShort() {
+		for (int z : new int[] { 1, 200 }) {
+			for (int missing : new int[] { 0, z / 2, z - 1 }) {
+				try {
+					HeapFit.planes(z, 2000, short[][]::new, i -> i == missing ? null : new short[1000]);
+					fail("plane " + missing + " of " + z + " was not missed");
+				}
+				catch (HeapFit.DoesNotFit e) {
+					assertTrue(e.getMessage(), e.getMessage().contains("ran short"));
+				}
+			}
+		}
+	}
+
 	// --- The opens ---
 
 	/** A TIFF whose read runs the heap out opens as the same virtual image as the forced one, and the dropped planes go. */
