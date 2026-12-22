@@ -613,6 +613,49 @@ public class VirtualStackReadAheadTest {
 		}
 	}
 
+	/** HeapFit counts every plane the stack holds, also of a block that shows another's array for its first, until it is dropped. */
+	@Test
+	public void theHeapHeldIsCountedUntilItIsDropped() throws Exception {
+		File dir = tmp.newFolder();
+		ZarrFixture.writeV3(dir, new long[] { 1, 1, 128, H, W }, new long[] { 1, 1, 16, H, W }, 'C', new String[] { "t", "c", "z", "y", "x" });
+		long before = counted(), block = HeapFit.needed(16, 2 * W * H), plane = HeapFit.needed(1, 2 * W * H);
+		ParallelVirtualStack stack = new ParallelVirtualStack(ZarrImage.open(dir), 0, 0, 0, W, H, 128) {
+			@Override
+			protected long freeHeapBytes() {
+				return Long.MAX_VALUE / 4;
+			}
+
+			@Override
+			protected long pauseMillis() {
+				return 60000;   // the block around plane 81 is read when 82 is asked for, not before
+			}
+		};
+		for (int n : new int[] { 1, 41, 81 }) pixels(stack, n);   // the last alone, after two jumps
+		stack.setReadAhead(false);
+		pixels(stack, 82);
+		settled();
+		assertEquals("block reads", 4, stack.getBlockReads());
+		assertEquals("plane 81 and the block around it", block + plane, counted() - before);
+		pixels(stack, 1);
+		pixels(stack, 17);
+		assertEquals("the two blocks after them", 2 * block, counted() - before);
+		assertEquals(128, stack.getSize());
+		stack = null;
+		assertEquals("dropped", 0, counted() - before);
+	}
+
+	/** What HeapFit counts of the plugin's planes, the garbage of this test and those before it collected. */
+	private static long counted() throws InterruptedException {
+		long counted = Long.MAX_VALUE;
+		for (int i = 0; i < 5; i++) {
+			System.gc();
+			Thread.sleep(10);
+			HeapFit.collect();
+			counted = Math.min(counted, HeapFit.tracked());
+		}
+		return counted;
+	}
+
 	/** Blocks that do not fit in the heap are halved for good, down to one plane; one plane that does not fit is an error. */
 	@Test
 	public void requestsOutOfMemoryReadSmallerBlocks() throws Exception {

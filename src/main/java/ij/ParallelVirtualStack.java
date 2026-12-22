@@ -150,10 +150,18 @@ public class ParallelVirtualStack extends VirtualStack {
 	private static final class Block {
 		final Box box;
 		final Object[] planes;
+		/**
+		 * The first plane as it was read. HeapFit counts what was read until
+		 * this plane is collected, so it must live as long as the block, also
+		 * when the block shows another array for it (see add).
+		 */
+		@SuppressWarnings("unused")
+		private final Object counted;
 
 		Block(Box box, Object[] planes) {
 			this.box = box;
 			this.planes = planes;
+			this.counted = planes[0];
 		}
 
 		int index(int c, int z, int t) {
@@ -538,7 +546,7 @@ public class ParallelVirtualStack extends VirtualStack {
 					b = new Box(c, c + 1, z, z + 1, t, t + 1);
 				}
 				else if (!kept) throw e;
-				System.gc();
+				HeapFit.collect();   // (before the retry, which would count the blocks just dropped)
 			}
 		}
 	}

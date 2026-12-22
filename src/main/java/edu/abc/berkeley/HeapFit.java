@@ -446,7 +446,7 @@ public final class HeapFit {
 	 * garbage. None waits longer than that for the others either; it then asks
 	 * once itself.
 	 */
-	static void collect() {
+	public static void collect() {
 		if (FULL == null) System.gc();
 		else {
 			long asked = System.nanoTime(), before = FULL.getCollectionCount();
