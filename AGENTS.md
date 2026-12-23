@@ -5,7 +5,7 @@
 > version, a build, test or release step) updates this file in the same commit, and
 > `python3 .github/scripts/check_agents_md.py` must pass. If something here is wrong, fix it; do not work around it.
 >
-> Checked against release `1.7.0`.
+> Checked against release `1.8.0`.
 
 ## What this is
 
@@ -23,8 +23,8 @@ libraries (JNI) built on the packages `cpp-tiff` and `cpp-zarr`, which are bundl
 
 Fiji's updater is the channel. In Fiji: Help › Update…, Manage Update Sites, Add Unlisted Site (name
 `Parallel-Fiji-Visualizer`, URL `https://sites.imagej.net/Parallel-Fiji-Visualizer/`), Apply and Close, Apply
-Changes, restart. Without a desktop, from the Fiji folder (checked with the stable Linux download's launcher;
-others are named differently):
+Changes, restart. Without a desktop, from the Fiji folder (the stable Linux download's launcher;
+others differ):
 
 ```sh
 ./ImageJ-linux64 --update add-update-site Parallel-Fiji-Visualizer https://sites.imagej.net/Parallel-Fiji-Visualizer/
@@ -60,8 +60,8 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 - Close the window, or quit Fiji, to stop it. Only the window needs a display: under `--headless`, the
   `run(...)` above fails with a `HeadlessException` (Fiji still exits 0); scripts that call the readers work.
 - Messages (an image opened as a virtual stack and why, files skipped or ending early) go to ImageJ's Log
-  window; errors of the window's opens and saves show in a dialog.
-  Settings, and learned read and write speeds (`pfv.rate2.*`), are kept in ImageJ's preferences.
+  window; errors of the window's opens and saves, and why a slider cannot show a virtual stack's plane, in dialogs.
+  Settings and learned speeds (`pfv.rate2.*`) are kept in ImageJ's preferences.
 - From a clone, `ParallelFijiVisualizer`'s `main()` starts ImageJ with the plugin (from an IDE: `README.md`).
 
 ### Main entry points
@@ -172,8 +172,8 @@ mvn -B -ntp clean package        # Java only: a jar without natives; tests that 
 mvn process-classes -Pnative     # natives only, for IDE runs (after mvn clean, run it again)
 ```
 
-- Costs on 24 cores: the first `-Pnative` build 155 s (empty Maven repository), a repeat 106 s (tests: 80 s), the
-  Java-only build 20 s; largest process 1.5 to 1.6 GB; `target` about 200 MB, the Maven repository 70 MB.
+- Costs on 24 cores: the first `-Pnative` build 224 s (empty Maven repository), a repeat 166 to 181 s (nearly all
+  tests), the Java-only build 47 s; largest process 1.5 to 1.6 GB; `target` about 200 MB, the Maven repository 70 MB.
 - `mvn clean` also deletes the native build tree (`target/native-build`): the next `-Pnative` build fetches
   and builds the dependencies again. Without `clean`, a Java-only `package` reuses natives staged before.
 - The native build (`cmake --build --parallel`) takes every core it can.
@@ -208,7 +208,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - `.github/workflows/tests.yml`: every push except those that change only `.md` files, and by hand. Builds the
   natives and runs the suite on ubuntu-24.04, windows-2025 and macos-15, checks the natives (build paths,
   zstd, OpenMP symbol versions, Mach-O load commands), then runs the tests on macos-26 with macOS 15's
-  natives. Runs take 7 to 10 minutes with the dependency builds cached. It publishes nothing.
+  natives. Runs take 9 to 13 minutes with the dependency builds cached. It publishes nothing.
 - `.github/workflows/agents-md.yml`: every push, Markdown-only ones included, and by hand: this file's check.
 
 ### Conventions
@@ -221,7 +221,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - The natives name no folder of the machine that built them.
 - Bumping cpp-tiff or cpp-zarr: `CPP_TIFF_VERSION`, `CPP_ZARR_VERSION` and their `SHA256` pins in
   `src/main/native/CMakeLists.txt`, with the zstd version `check_natives_zstd.py` expects (`ZSTD_VERSION`).
-- Commit messages are one past-tense sentence: what changed, and why. Comments say why.
+- Commit messages are one past-tense sentence: what and why. Comments say why.
 
 ### Releases
 
