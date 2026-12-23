@@ -38,7 +38,7 @@ import ij.ImagePlus;
  * its place) and left the thread's buffer so that its next read crashed,
  * Fiji with it; and a file whose read fails decoded the bytes the thread had
  * read before, another chunk's (other pixels with no error, or a decoder's
- * error).
+ * error). And a damaged blosc chunk, after which other arrays read wrong.
  */
 public class UnreadableChunkTest {
 
@@ -222,6 +222,65 @@ public class UnreadableChunkTest {
 				assertTrue(msg, msg.contains("Decompression error"));
 				return null;
 			});
+	}
+
+	/** An array of 32 blosc chunks of 256 KB (byte shuffle), and its planes. */
+	private static File bloscArray(File dir, short[][] planes, int seed) {
+		final int w = 256, h = 256, z = planes.length;
+		for (int n = 0; n < z; n++) {
+			planes[n] = new short[w * h];
+			for (int i = 0; i < w * h; i++) planes[n][i] = (short) (seed + n * 1009 + i * 3);
+		}
+		new ParallelWriteNative().parallelWriteZarrArray(dir.getPath(), planes, new long[] { h, w, z },
+			new long[] { 64, 64, 32 }, new long[] { w, 1, (long) w * h }, "lz4", 16);
+		return dir;
+	}
+
+	/**
+	 * Blosc chunks with one flipped bit in their headers' flags (the bit that
+	 * makes them chunks of blosc2's own format) fail the read, and an array
+	 * read after it reads right. cpp-zarr 1.7.0 to 1.9.0 keeps each reader
+	 * thread's blosc decoder between reads, and such a chunk leaves settings
+	 * in it that healthy chunks were then decoded with: other pixels, with no
+	 * error, in every array read from then on.
+	 */
+	@Test
+	public void readsAfterADamagedBloscChunkAreRight() throws Exception {
+		short[][] planes = new short[64][], others = new short[64][];
+		File good = bloscArray(new File(tmp.getRoot(), "healthy.zarr"), planes, 1);
+		File bad = bloscArray(new File(tmp.getRoot(), "damaged.zarr"), others, 20011);
+		int damaged = 0;
+		for (int y = 0; y < 4; y++)
+			for (int x = 0; x < 4; x++)
+				for (int z = 0; z < 2; z++) {
+					Path file = bad.toPath().resolve(y + "/" + x + "/" + z);
+					byte[] chunk = Files.readAllBytes(file);
+					assertEquals("flags of a byte-shuffled, compressed chunk", 1, chunk[2] & 7);
+					chunk[2] ^= 4;
+					Files.write(file, chunk);
+					damaged++;
+				}
+		assertEquals(32, damaged);
+		for (int threads : new int[] { 1, 4 })
+			onThread(threads, () -> {
+				assertPlanes("before, " + threads + " threads", planes, good);
+				try {
+					new PRZ(bad.getPath(), false);
+					fail("the read of the damaged array did not fail");
+				}
+				catch (RuntimeException e) {
+					assertTrue(String.valueOf(e.getMessage()), String.valueOf(e.getMessage()).contains("Decompression error"));
+				}
+				assertPlanes("after, " + threads + " threads", planes, good);
+				return null;
+			});
+	}
+
+	private static void assertPlanes(String when, short[][] planes, File dir) {
+		ImagePlus imp = new PRZ(dir.getPath(), false).getImp();
+		assertEquals("slices", planes.length, imp.getStackSize());
+		for (int n = 0; n < planes.length; n++)
+			assertArrayEquals(when + ", plane " + n, planes[n], (short[]) imp.getStack().getPixels(n + 1));
 	}
 
 	private static void deleteTree(File f) throws IOException {

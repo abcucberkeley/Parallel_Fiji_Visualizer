@@ -20,11 +20,13 @@
 #include <chrono>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "helperfunctions.h" // cpp-zarr's
 #include "parallelreadzarr.h"
+#include "parallelwritezarr.h" // releaseBuffers
 #include "zarr.h"
 
 #include "jni_marshal.h"
@@ -352,6 +354,35 @@ std::string readSlab(JNIEnv* env, zarr& Zarr, const Window& w, const uint64_t* l
 	return "";
 }
 
+// cpp-zarr 1.7.0 to 1.9.0 keeps each reader thread's blosc decoder between
+// reads, and a damaged chunk can leave settings in it with which healthy chunks,
+// of any array, are then decoded wrong without an error. So a read that failed
+// drops the decoders. Those that other reads hold at that moment are not
+// dropped, and one of them may have been handed on from the failed read, so
+// every read that was running then drops them again when it ends, and so do
+// the reads running at that time, until one ends with no drop since it began.
+// (Nobody waits for another's read, and no JNI call is made under the lock.)
+std::mutex dropLock;
+uint64_t drops = 0;
+
+uint64_t dropsSoFar() {
+	std::lock_guard<std::mutex> held(dropLock);
+	return drops;
+}
+
+// Ends a read that began at dropsSoFar() == before. Throws nothing.
+void endRead(uint64_t before, bool failed) {
+	try {
+		std::lock_guard<std::mutex> held(dropLock);
+		if (!failed && drops == before) return;
+		drops++;
+		releaseBuffers();
+	}
+	catch (...) {
+		// (no memory for the list of what to free: the read's own error stands)
+	}
+}
+
 // Reads a window of an array of S elements into dest, Java planes of D, each
 // element converted by conv. On failure a Java exception is pending and
 // nullptr is returned.
@@ -380,7 +411,9 @@ jobjectArray readToJava(JNIEnv* env, jstring fileName, jlongArray jStart, jlongA
 	bool cOrder = false;
 	std::string problem, cuts;
 	void* buf = nullptr;
+	uint64_t before = 0;
 	try {
+		before = dropsSoFar();
 		zarr Zarr(path.native);
 		Window w;
 		problem = plan(Zarr, start, end, axes, sizeof(S), w);
@@ -421,6 +454,7 @@ jobjectArray readToJava(JNIEnv* env, jstring fileName, jlongArray jStart, jlongA
 	}
 	const double freed = now();
 	free(buf);
+	endRead(before, !problem.empty());
 	if (timingWanted())
 		fprintf(stderr, "    [native zarr] open+plan %.3f s, %s slab(s) in %s order: chunk lists %.3f s, cpp-zarr reads %.3f s, "
 			"copies into Java planes %.3f s, free %.3f s, total %.3f s (threads %d)%s%s\n",
