@@ -75,18 +75,25 @@ final class WarmUp {
 		// First: Java drops what it compiled for these classes when a subclass is loaded
 		for (Class<?> c : new Class<?>[] { FastDrawing.Shorts.class, FastDrawing.Floats.class }) Class.forName(c.getName(), false, c.getClassLoader());
 		int side = 256;
-		short[] s = new short[side * side];
+		short[] s = rangePixels(side * side);
 		float[] f = new float[s.length];
-		// (lower than all before, higher, and in between: Java also drops it at a branch it has not seen taken)
-		for (int i = 0; i < s.length; i++) {
-			int v = 32768 + (i % 4 == 0 ? -i / 3 : i % 4 == 1 ? i / 3 : 0);
-			s[i] = (short) v;
-			f[i] = v;
-		}
+		for (int i = 0; i < s.length; i++) f[i] = s[i] & 0xffff;
 		for (int k = 0; k < 20; k++) {
 			new ShortProcessor(side, side, s, null).getMin();
 			new FloatProcessor(side, side, f, null).getMin();
 		}
+	}
+
+	/**
+	 * Pixels of which a few are lower than all before, a few higher: Java drops
+	 * what it compiled at a branch it has not seen taken. As few as in an image:
+	 * with many it compiles the search for branches that nothing foretells, and
+	 * every 16-bit plane's then takes 1.5 to 3 times as long until Fiji is quit.
+	 */
+	static short[] rangePixels(int n) {
+		short[] s = new short[n];
+		for (int i = 0; i < n; i++) s[i] = (short) (32768 + (i % 4096 == 0 ? -i / 3 : i % 4096 == 1 ? i / 3 : 0));
+		return s;
 	}
 
 	private static void files() throws IOException {

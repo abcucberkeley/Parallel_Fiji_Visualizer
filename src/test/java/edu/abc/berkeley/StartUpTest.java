@@ -136,6 +136,26 @@ public class StartUpTest {
 		return lines(how, File.createTempFile("quiet", ".txt", tmp.getRoot()), "-Xmx256m", "-Djava.io.tmpdir=" + temporary.getPath(), Quiet.class.getName(), how);
 	}
 
+	/** Java compiles ImageJ's search for the display range for the pixels it is rehearsed with: new lowest and highest ones come, but as rarely as in an image. */
+	@Test
+	public void rangeRehearsedAsInAnImage() {
+		short[] s = WarmUp.rangePixels(1 << 16);
+		int min = s[0] & 0xffff, max = min, lower = 0, higher = 0;
+		for (short p : s) {
+			int v = p & 0xffff;
+			if (v < min) {
+				min = v;
+				lower++;
+			}
+			else if (v > max) {
+				max = v;
+				higher++;
+			}
+		}
+		assertTrue(lower + " lower", lower >= 10 && lower <= s.length / 1000);
+		assertTrue(higher + " higher", higher >= 10 && higher <= s.length / 1000);
+	}
+
 	/** The start-up thread reads a small folder, and nothing tells of it afterwards. */
 	@Test
 	public void leavesNoTrace() throws Exception {
