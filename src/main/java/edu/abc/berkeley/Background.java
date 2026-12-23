@@ -14,13 +14,20 @@ final class Background {
 	private Background() {
 	}
 
+	/** Runs task on a new thread (see reported). */
+	static Thread run(String name, Runnable task) {
+		Thread t = new Thread(reported(task), name);
+		t.start();
+		return t;
+	}
+
 	/**
-	 * Runs task on a new thread and shows anything it throws in a dialog:
+	 * Runs task and shows anything it throws in a dialog:
 	 * these threads have no other exception handler, so without this a
 	 * failure (e.g. natives that cannot load) dies silently in the console.
 	 */
-	static Thread run(String name, Runnable task) {
-		Thread t = new Thread(() -> {
+	static Runnable reported(Runnable task) {
+		return () -> {
 			try {
 				task.run();
 			}
@@ -30,9 +37,7 @@ final class Background {
 				String msg = e.getMessage() != null ? e.getMessage() : e.toString();
 				IJ.error("Parallel Fiji Visualizer", msg);
 			}
-		}, name);
-		t.start();
-		return t;
+		};
 	}
 
 	/**

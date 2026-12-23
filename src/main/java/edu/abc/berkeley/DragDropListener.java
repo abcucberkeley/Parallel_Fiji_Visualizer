@@ -69,7 +69,7 @@ class DragDropListener implements DropTargetListener {
                     		// A folder is a Zarr by its metadata, whatever its name; one
                     		// named .zarr without any gets PRZ's message saying so
                     		if(ZarrMetadata.isZarr(file) || fName.toLowerCase(Locale.ROOT).endsWith(".zarr")) {
-                    			openInBackground(() -> new PRZ(fName));
+                    			openInBackground(() -> PRZ.dropped(fName));
                     		}
                     		else {
                     			openInBackground(() -> {
@@ -86,7 +86,7 @@ class DragDropListener implements DropTargetListener {
                     		continue;
                     	}
                     	
-                    	if (file.isFile()) openInBackground(() -> new PRT(fName));
+                    	if (file.isFile()) openInBackground(() -> PRT.dropped(fName));
                     	
                     	//else if (file.isFile()) new PRT(fName);
                         // Print out the file path

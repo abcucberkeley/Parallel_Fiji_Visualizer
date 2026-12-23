@@ -1,0 +1,667 @@
+package edu.abc.berkeley;
+
+import static edu.abc.berkeley.HeldOpening.CANCELLED;
+import static edu.abc.berkeley.HeldOpening.WAITS;
+import static edu.abc.berkeley.HeldOpening.about;
+import static edu.abc.berkeley.HeldOpening.id;
+import static edu.abc.berkeley.HeldOpening.later;
+import static edu.abc.berkeley.HeldOpening.sum;
+import static edu.abc.berkeley.HeldOpening.today;
+import static edu.abc.berkeley.HeldOpening.within;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
+
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.BeforeClass;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.junit.rules.Timeout;
+
+import ij.IJ;
+import ij.ImagePlus;
+import ij.ImageStack;
+import ij.ParallelVirtualStack;
+import ij.Prefs;
+import ij.io.FileSaver;
+import ij.macro.Interpreter;
+import ij.plugin.Duplicator;
+import ij.plugin.GaussianBlur3D;
+import ij.plugin.HyperStackConverter;
+import ij.plugin.Slicer;
+import ij.plugin.ZProjector;
+import ij.process.StackConverter;
+import ij.process.StackStatistics;
+
+/**
+ * Images shown with their first plane while the rest is read (Opening), without
+ * a window: the two gates, that every action gives the result it has on a
+ * complete image, the ends an opening can have, and its heap. What takes a
+ * window is OpeningWindowTest's.
+ */
+public class OpeningTest {
+	@Rule
+	public final TemporaryFolder tmp = new TemporaryFolder();
+	@Rule
+	public final Timeout limit = new Timeout(120, TimeUnit.SECONDS);
+
+	private static final int PLANES = 40;
+	private String path;
+
+	@BeforeClass
+	public static void natives() {
+		Natives.required();
+	}
+
+	@Before
+	public void file() throws Exception {
+		path = HeldOpening.write(tmp.getRoot(), "ij", 1, PLANES, 60, 50);
+	}
+
+	@After
+	public void asOutsideTests() {
+		HeldOpening.asOutsideTests();
+	}
+
+	private HeldOpening held() throws Exception {
+		return new HeldOpening(path, null, false);
+	}
+
+	private static ImageStack raw(ImagePlus imp) {
+		return ((Opening.Shown) imp).raw();
+	}
+
+	// --- The gates ---
+
+	/** A place whose plane is not there is null, a plane asked for is read, and all else waits for all. */
+	@Test
+	public void theStacksGate() throws Exception {
+		HeldOpening o = held();
+		ImageStack s = raw(o.imp);
+		assertEquals(0, id(s.getProcessor(1)));
+		// ImageStack's final methods cannot wait: they throw, and never see zeros
+		assertTrue(within(later(() -> s.getVoxel(3, 0, 20)), 5000) instanceof NullPointerException);
+		assertEquals(29, within(later(() -> id(s.getProcessor(30))), 5000));
+		assertEquals(11, within(later(() -> (int) ((short[]) s.getPixels(12))[0]), 5000));
+		assertEquals(17f, within(later(() -> s.getVoxels(0, 0, 17, 1, 1, 2, null)[0]), 5000));
+		assertEquals("a plane there is there for the final methods too", 29.0, s.getVoxel(0, 0, 29), 0);
+		Future<?> array = later(() -> s.getImageArray().length);
+		assertEquals(WAITS, within(array, 200));
+		assertEquals(33.0, within(later(() -> s.crop(0, 0, 32, 5, 5, 3).getVoxel(0, 0, 1)), 5000));
+		Future<?> copy = later(() -> sum(new ImagePlus("", s.duplicate()))), floats = later(() -> s.convertToFloat().getVoxel(0, 0, 38));
+		o.go();
+		assertEquals(PLANES, within(array, 5000));
+		assertEquals(sum(today(path)), within(copy, 5000));
+		assertEquals(38.0, within(floats, 5000));
+		assertEquals(PLANES, s.getSize());
+		o.close();
+	}
+
+	/** What changes the stack waits, and changes the complete one. */
+	@Test
+	public void changesWait() throws Exception {
+		HeldOpening o = held();
+		ImageStack s = raw(o.imp);
+		assertEquals("in a box of planes, for which it waits", 8.0, within(later(() -> {
+			s.setVoxels(5, 5, 30, 1, 1, 2, new float[] { 7, 8 });
+			return s.getVoxel(5, 5, 31);
+		}), 5000));
+		Future<?> add = later(() -> {
+			s.addSlice("new", new short[60 * 50]);
+			s.addSlice("first", s.getProcessor(5).duplicate(), 0);
+			s.deleteSlice(2);
+			s.deleteLastSlice();
+			return s.getSize();
+		});
+		Future<?> sphere = later(() -> {
+			raw(o.imp).drawSphere(2, 20, 20, 30);
+			return "drawn";
+		});
+		assertEquals(WAITS, within(add, 300));
+		assertEquals(WAITS, within(sphere, 1));
+		assertEquals(PLANES, s.getSize());
+		o.go();
+		assertEquals(PLANES, within(add, 5000));
+		assertEquals("drawn", within(sphere, 5000));
+		assertEquals("[4, 1, 2]", Arrays.asList(id(s.getProcessor(1)), id(s.getProcessor(2)), id(s.getProcessor(3))).toString());
+		o.close();
+	}
+
+	/** The image hands out its stack once it is complete, whoever asks; what is asked of the plane shown is answered at once. */
+	@Test
+	public void theImagesGate() throws Exception {
+		HeldOpening o = held();
+		ImagePlus imp = o.imp;
+		Future<?> stack = later(() -> imp.getStack().getSize()), image = later(() -> imp.getImageStack().getVoxel(0, 0, 25));
+		assertEquals(WAITS, within(stack, 300));
+		assertEquals(WAITS, within(image, 1));
+		assertEquals("40 16 1", within(later(() -> imp.getStackSize() + " " + imp.getBitDepth() + " " + imp.getCurrentSlice()), 5000));
+		assertEquals("30 31 7 ", within(later(() -> {
+			String at = "";
+			for (int n : new int[] { 30, 31, 7 }) {
+				imp.setSlice(n);
+				at += id(imp.getProcessor()) + 1 + " ";
+			}
+			return at;
+		}), 5000));
+		assertEquals("null", within(later(() -> String.valueOf(imp.getProp("UniqueName"))), 5000));
+		o.go();
+		assertEquals(PLANES, within(stack, 5000));
+		assertEquals(25.0, within(image, 5000));
+		assertFalse(Opening.isRead(imp));
+		o.close();
+	}
+
+	// --- The same result as today ---
+
+	interface Action {
+		Object of(ImagePlus imp) throws Exception;
+	}
+
+	/** An action begun while the image is read: whether it waits, and whether it gives what it gives on a complete image. */
+	private void action(String what, boolean waits, Action a) throws Exception {
+		Object expected = a.of(today(path));
+		HeldOpening o = held();
+		Future<Object> f = later(() -> a.of(o.imp));
+		if (waits) assertEquals(what, WAITS, within(f, 200));
+		else assertEquals(what + " at once", expected, within(f, 10000));
+		HeldOpening.settle();
+		o.go();
+		assertEquals(what, expected, within(f, 20000));
+		o.close();
+	}
+
+	@Test
+	public void commandsWait() throws Exception {
+		action("Duplicate", true, i -> sum(new Duplicator().run(i)));
+		action("Duplicate one plane", true, i -> sum(new Duplicator().run(i, 1, 1)));
+		action("maximum projection", true, i -> {
+			ZProjector z = new ZProjector(i);
+			z.setMethod(ZProjector.MAX_METHOD);
+			z.doProjection();
+			return sum(z.getProjection());
+		});
+		action("sum projection", true, i -> sum(ZProjector.run(i, "sum")));
+		action("Reslice", true, i -> sum(new Slicer().reslice(i)));
+		action("stack statistics", true, i -> new StackStatistics(i).mean);
+		action("to 8 bits", true, i -> {
+			new StackConverter(i).convertToGray8();
+			return sum(i);
+		});
+		action("blur in 3D", true, i -> {
+			GaussianBlur3D.blur(i, 1, 1, 1);
+			return sum(i);
+		});
+		action("to a hyperstack", true, i -> sum(HyperStackConverter.toHyperStack(i, 2, PLANES / 2, 1, "xyczt", "composite")));
+		action("the planes' array", true, i -> {
+			int n = 0;
+			for (Object p : i.getStack().getImageArray()) if (p != null) n++;
+			return n;
+		});
+		action("a part of the stack", true, i -> sum(new ImagePlus("", i.getStack().crop(10, 10, 5, 20, 20, 10))));
+		action("one plane's statistics", false, i -> i.getStatistics().toString());
+		action("a line's profile", false, i -> Arrays.toString(i.getProcessor().getLine(0, 0, 40, 40)));
+	}
+
+	@Test
+	public void savesWait() throws Exception {
+		File t = new File(tmp.getRoot(), "saved.tif"), z = new File(tmp.getRoot(), "saved.zarr");
+		action("Save as Tiff", true, i -> {
+			PWT.write(i, t.getPath());
+			return Arrays.hashCode(Files.readAllBytes(t.toPath()));
+		});
+		action("Save as Zarr", true, i -> {
+			PWZ.write(i, z);
+			return sum(today(z.getPath()));
+		});
+		action("ImageJ's Save as Tiff", true, i -> {
+			new FileSaver(i).saveAsTiffStack(t.getPath());
+			return Arrays.hashCode(Files.readAllBytes(t.toPath()));
+		});
+	}
+
+	/** Saved over the file it is read from: that is left alone until all of it is read. */
+	@Test
+	public void savedOverItsFile() throws Exception {
+		String expected = sum(today(path));
+		for (boolean own : new boolean[] { false, true }) {
+			byte[] before = Files.readAllBytes(new File(path).toPath());
+			HeldOpening o = held();
+			Future<?> save = later(() -> {
+				if (own) PWT.write(o.imp, path);
+				else new FileSaver(o.imp).saveAsTiffStack(path);
+				return "saved";
+			});
+			assertEquals(WAITS, within(save, 500));
+			assertTrue(Arrays.equals(before, Files.readAllBytes(new File(path).toPath())));
+			o.go();
+			assertEquals("saved", within(save, 10000));
+			o.close();
+			assertEquals(expected, sum(today(path)));
+		}
+	}
+
+	/** Every kind of file, and hyperstacks: once read, the image is what it is without this. */
+	@Test
+	public void likeToday() throws Exception {
+		for (String kind : new String[] { "ij", "lzw", "zarr" }) {
+			for (int channels : new int[] { 1, 3 }) {
+				String what = kind + " of " + channels;
+				path = HeldOpening.write(tmp.getRoot(), kind, channels, 60, 60, 50);
+				ImagePlus t = today(path);
+				HeldOpening o = held();
+				o.go();
+				assertEquals(what, sum(t), sum(o.imp));
+				assertEquals(what, about(t), about(o.imp));
+				assertEquals(what, t.isComposite(), o.imp instanceof ij.CompositeImage);
+				o.close();
+
+				HeldOpening h = held();
+				if (channels > 1) {
+					int n = t.getStackIndex(2, 5, 2);
+					Object at = within(later(() -> {
+						h.imp.setSlice(n);
+						return id(h.imp.getProcessor());
+					}), 5000);
+					assertEquals(what, n - 1, at);
+				}
+				Future<?> copy = later(() -> sum(new Duplicator().run(h.imp)));
+				assertEquals(what, WAITS, within(copy, 200));
+				h.go();
+				assertEquals(what, sum(t), within(copy, 10000));
+				h.close();
+			}
+		}
+	}
+
+	/** What the user changes while the image is read stays, in this plane and no other. */
+	@Test
+	public void changesStay() throws Exception {
+		HeldOpening o = held();
+		assertEquals(true, within(later(() -> {
+			o.imp.setSlice(7);
+			o.imp.getProcessor().invert();
+			o.imp.setDisplayRange(50, 300);
+			return true;
+		}), 5000));
+		int changed = id(o.imp.getProcessor());
+		assertTrue(changed != 6);
+		o.go();
+		assertEquals(changed, id(o.imp.getStack().getProcessor(7)));
+		assertEquals(7, id(o.imp.getStack().getProcessor(8)));
+		assertEquals(300, o.imp.getDisplayRangeMax(), 0);
+		o.close();
+	}
+
+	/** A script gives the image another stack meanwhile: that is the image's from then on, and nothing is read for it. */
+	@Test
+	public void anotherStack() throws Exception {
+		HeldOpening o = held();
+		AtomicInteger read = new AtomicInteger();
+		Opening.beforePlane = read::incrementAndGet;
+		ImageStack other = HeldOpening.made(30, 60, 50).getStack();
+		assertEquals(24, within(later(() -> {
+			o.imp.setStack(other);
+			o.imp.setSlice(25);
+			return id(o.imp.getProcessor());
+		}), 5000));
+		assertSame(other, o.imp.getStack());
+		assertEquals(0, read.get());
+		o.go();
+		assertSame(other, o.imp.getStack());
+		o.close();
+	}
+
+	// --- The steps ---
+
+	/** A script that asks for the processor while a step is under way gets the plane stepped to. */
+	@Test
+	public void theProcessorOfAStepUnderWay() throws Exception {
+		HeldOpening o = held();
+		Opening.beforePlane = () -> sleep(600);
+		Future<?> step = later(() -> {
+			o.imp.setSlice(20);
+			return "made";
+		});
+		Thread.sleep(50);
+		Future<?> asked = later(() -> id(o.imp.getProcessor()));
+		assertEquals(WAITS, within(asked, 200));
+		assertEquals(19, within(asked, 5000));
+		assertEquals("made", within(step, 5000));
+		// ... and so does a command that locks the image
+		Future<?> another = later(() -> {
+			o.imp.setSlice(26);
+			return "made";
+		});
+		Thread.sleep(50);
+		assertEquals(26, within(later(() -> {
+			assertTrue(o.imp.lockSilently());
+			o.imp.unlock();
+			return o.imp.getCurrentSlice();
+		}), 5000));
+		assertEquals("made", within(another, 5000));
+		// ... not on the event thread, which must never wait for a step
+		Future<?> next = later(() -> {
+			o.imp.setSlice(33);
+			return "made";
+		});
+		Thread.sleep(50);
+		long t0 = System.nanoTime();
+		java.awt.EventQueue.invokeAndWait(() -> o.imp.getProcessor());
+		assertTrue((System.nanoTime() - t0) / 1000000 < 300);
+		assertEquals("made", within(next, 5000));
+		o.go();
+		o.close();
+	}
+
+	private static void sleep(long ms) {
+		try {
+			Thread.sleep(ms);
+		}
+		catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+		}
+	}
+
+	/** The planes shown early cannot be read (the file is away for a moment): the step waits for the whole read, and nothing is mixed up. */
+	@Test
+	public void theSmallReaderFails() throws Exception {
+		String expected = sum(today(path));
+		HeldOpening o = held();
+		File f = new File(path), away = new File(path + ".away");
+		assertTrue(f.renameTo(away));
+		Future<?> steps = later(() -> {
+			o.imp.setSlice(21);
+			int first = id(o.imp.getProcessor());
+			o.imp.setSlice(5);
+			return first + " " + id(o.imp.getProcessor());
+		});
+		assertEquals(WAITS, within(steps, 1000));
+		assertEquals("the image stays where it was", 1, o.imp.getCurrentSlice());
+		assertTrue(away.renameTo(f));
+		o.go();
+		assertEquals("20 4", within(steps, 5000));
+		assertEquals(expected, sum(o.imp));
+		o.close();
+
+		// The user closes it while the step waits
+		HeldOpening c = held();
+		assertTrue(f.renameTo(away));
+		Future<?> step = later(() -> {
+			c.imp.setSlice(21);
+			return "back";
+		});
+		assertEquals(WAITS, within(step, 500));
+		Future<?> closed = later(() -> {
+			c.imp.flush();
+			return "closed";
+		});
+		assertEquals("closed", within(closed, 3000));
+		assertEquals("back", within(step, 3000));
+		assertTrue(away.renameTo(f));
+		c.go();
+	}
+
+	/** The planes read at once: few after a jump, more while the user travels, fewer of large planes. */
+	@Test
+	public void blocksOfTheSmallReader() throws Exception {
+		assertEquals("4x8 8x8 16x2", blocks(1 << 20));
+		assertEquals("2x8 4x8 8x2", blocks(32L << 20));
+		assertEquals("1", blocks(300L << 20).substring(0, 1));
+	}
+
+	/** The blocks asked of the reader for a jump and 17 steps on, as if a plane had so many bytes. */
+	private String blocks(long planeBytes) throws Exception {
+		HeapFit.heapForTests = 1L << 50;
+		path = HeldOpening.write(tmp.getRoot(), "ij", 1, 200, 60, 50);
+		TiffImage tiff = TiffImage.open(path);
+		List<Integer> set = Collections.synchronizedList(new ArrayList<Integer>());
+		Opening.least = 1;
+		Opening.showsForTests = i -> { };
+		Opening o = Opening.begin(60, 50, 200, planeBytes, () -> new ParallelVirtualStack(tiff) {
+			@Override
+			public void setMaxBlockPlanes(int planes) {
+				set.add(planes);
+				super.setMaxBlockPlanes(planes);
+			}
+		});
+		assertNotNull(o);
+		assertTrue(o.open(() -> {
+			ImagePlus imp = Opening.image("blocks", o.stack);
+			set.clear();
+			return imp;
+		}, () -> {
+			for (int n = 22; n < 40; n++) o.stack.getPixels(n);
+			return tiff.read(0, 200);
+		}, "blocks"));
+		StringBuilder runs = new StringBuilder();
+		for (int i = 0, j; i < set.size(); i = j) {
+			for (j = i; j < set.size() && set.get(j).equals(set.get(i)); j++) { }
+			runs.append(i == 0 ? "" : " ").append(set.get(i)).append(j - i == 1 ? "" : "x" + (j - i));
+		}
+		return runs.toString();
+	}
+
+	// --- The ends ---
+
+	@Test
+	public void closedWhileRead() throws Exception {
+		HeldOpening o = held();
+		Future<?> command = later(() -> sum(new Duplicator().run(o.imp)));
+		assertEquals(WAITS, within(command, 300));
+		o.close();
+		assertEquals("ends as a cancelled command", CANCELLED, within(command, 3000));
+		assertSame("no error is shown", o.imp, o.go());
+	}
+
+	@Test
+	public void theFileCannotBeRead() throws Exception {
+		RuntimeException error = new RuntimeException("plane 5000 cannot be read");
+		HeldOpening o = new HeldOpening(path, error, false);
+		Future<?> command = later(() -> sum(new Duplicator().run(o.imp)));
+		assertEquals(WAITS, within(command, 300));
+		assertSame("the opening thread's, which shows it", error, o.go());
+		assertEquals(CANCELLED, within(command, 3000));
+		assertEquals("nothing is claimed any more", 0, HeapFit.claimed());
+	}
+
+	/** The heap runs short after all: the image goes on as the virtual stack it is without this. */
+	@Test
+	public void turnsVirtual() throws Exception {
+		for (String kind : new String[] { "ij", "zarr" }) {
+			for (int channels : new int[] { 1, 3 }) {
+				path = HeldOpening.write(tmp.getRoot(), kind, channels, 60, 60, 50);
+				String expected = sum(today(path));
+				HeldOpening o = new HeldOpening(path, new HeapFit.DoesNotFit("held"), false);
+				o.imp.setDisplayRange(20, 200);
+				Future<?> command = later(() -> sum(new Duplicator().run(o.imp)));
+				assertEquals(WAITS, within(command, 300));
+				o.go();
+				assertTrue(raw(o.imp) instanceof ParallelVirtualStack);
+				assertSame(raw(o.imp), o.imp.getStack());
+				assertEquals(expected, within(command, 20000));
+				assertEquals(200, o.imp.getDisplayRangeMax(), 0);
+				assertEquals(24, within(later(() -> {
+					o.imp.setSlice(25);
+					return id(o.imp.getProcessor());
+				}), 5000));
+				assertEquals(0, HeapFit.claimed());
+				o.close();
+			}
+		}
+	}
+
+	// --- The file's read-ahead, and the heap ---
+
+	/** The read of the first plane leaves the whole file's read-ahead running: that is for the whole read, which ends it. */
+	@Test
+	public void readAheadGoesOn() throws Exception {
+		TiffReadAhead.minBytes = 0;
+		TiffReadAhead.delayNanos = 0;
+		TiffReadAhead.coldForTests = Boolean.TRUE;
+		TiffReadAhead.availableForTests = 1L << 50;
+		TiffReadAhead.pauseMillis = 200;
+		try {
+			path = HeldOpening.write(tmp.getRoot(), "ij", 1, 20, 1024, 1024);
+			HeldOpening o = held();
+			within(later(() -> {
+				o.imp.setSlice(12);
+				return null;
+			}), 5000);
+			assertTrue("the read-ahead was ended by the first planes", readsAhead());
+			o.go();
+			assertFalse(readsAhead());
+			o.close();
+			// ... and any read ends it where no whole one follows
+			TiffImage tiff = TiffImage.open(path);
+			for (int k = 0; !readsAhead() && k < 500; k++) Thread.sleep(2);
+			assertTrue(readsAhead());
+			tiff.read(0, 1);
+			assertFalse(readsAhead());
+		}
+		finally {
+			TiffReadAhead.minBytes = TiffReadAhead.MIN_BYTES;
+			TiffReadAhead.delayNanos = TiffReadAhead.DELAY_NANOS;
+			TiffReadAhead.coldForTests = null;
+			TiffReadAhead.availableForTests = -1;
+			TiffReadAhead.pauseMillis = 0;
+		}
+	}
+
+	private static boolean readsAhead() {
+		for (Thread t : Thread.getAllStackTraces().keySet())
+			if (t.getName().startsWith(TiffReadAhead.THREAD_NAME)) return true;
+		return false;
+	}
+
+	/** The planes shown early are claimed beside the image's, and it opens as without this where they do not fit. */
+	@Test
+	public void theHeapClaimed() throws Exception {
+		long bytes = 60 * 50 * 2;
+		HeldOpening o = held();
+		long beside = HeapFit.claimed() + HeapFit.needed(4, bytes) - HeapFit.needed(PLANES, bytes);
+		assertTrue(beside + " bytes beside", beside > 0 && beside <= HeapFit.eighth() + HeapFit.needed(4, bytes));
+		assertEquals("an image being read is not counted twice", 0, HeapFit.heldBy(o.imp));
+		o.go();
+		assertEquals(0, HeapFit.claimed());
+		assertTrue(HeapFit.heldBy(o.imp) > 0);
+		o.close();
+
+		// Room for the image, but not for those planes too
+		int[] read = { 0 };
+		Opening.beforeRead = () -> read[0]++;
+		HeapFit.collect();
+		long each = 1L << 20, planes = 1000;
+		HeapFit.heapForTests = HeapFit.held() + HeapFit.tracked() + HeapFit.needed(planes, each) + HeapFit.headroom(planes, each) + (1 << 20);
+		assertTrue(HeapFit.fits(planes, each));
+		assertNull(Opening.begin(1024, 1024, planes, each, () -> null));
+		assertEquals(0, HeapFit.claimed());
+	}
+
+	/** Once the heap for the planes shown early is used up, a step waits for the whole read. */
+	@Test
+	public void noMoreRoom() throws Exception {
+		TiffImage tiff = TiffImage.open(path);
+		long each = 8L << 20;
+		HeapFit.heapForTests = 8 * 9 * HeapFit.needed(1, each); // nine planes
+		Opening.least = 1;
+		AtomicInteger early = new AtomicInteger();
+		Opening.beforePlane = early::incrementAndGet;
+		Opening o = Opening.begin(60, 50, 12, each, () -> new ParallelVirtualStack(tiff));
+		assertNotNull(o);
+		List<Future<?>> steps = new ArrayList<Future<?>>();
+		Opening.showsForTests = i -> { };
+		assertTrue(o.open(() -> Opening.image("full", o.stack), () -> {
+			for (int n = 2; n <= 12; n++) {
+				int at = n;
+				Future<?> step = later(() -> (int) ((short[]) o.stack.getPixels(at))[0]);
+				if (within(step, 1000) == WAITS) steps.add(step);
+			}
+			return tiff.read(0, 12);
+		}, "full"));
+		assertTrue("read early: " + early, early.get() >= 4 && early.get() <= 9);
+		assertEquals(12 - early.get(), steps.size());
+		for (int k = 0; k < steps.size(); k++) assertEquals(early.get() + k, within(steps.get(k), 5000));
+	}
+
+	/** In a JVM whose heap the image nearly fills: with planes shown early all the time it does not run dry. */
+	@Test
+	public void aSmallHeap() throws Exception {
+		// (-Dpfv.testHeapMB=6144: 4.5 GB in 6 GB)
+		int mb = Integer.getInteger("pfv.testHeapMB", 320), each = mb < 4096 ? 2 : 4;
+		String file = HeldOpening.write(tmp.getRoot(), "ij", 1, (int) (mb * 0.7 / each), 1024, 500 * each);
+		File out = tmp.newFile("small.txt");
+		assertEquals(Collections.singletonList("complete, planes wrong 0, early true"),
+			OpeningWindowTest.lines(out, 100, "-Djava.awt.headless=true", "-Xmx" + mb + "m", SmallHeap.class.getName(), file));
+	}
+
+	static final class SmallHeap {
+		public static void main(String[] args) throws Exception {
+			HeldOpening o = new HeldOpening(args[0], null, false);
+			int n = o.imp.getStackSize(), wrong = 0;
+			AtomicInteger early = new AtomicInteger();
+			Opening.beforePlane = early::incrementAndGet;
+			Future<?> hand = later(() -> {
+				for (int k = 1; Opening.isRead(o.imp); k++) o.imp.setSlice(1 + k * 7 % n);
+				return null;
+			});
+			Thread.sleep(1000);
+			o.go();
+			within(hand, 30000);
+			ImageStack s = o.imp.getStack();
+			for (int k = 1; k <= n; k++) if (id(s.getProcessor(k)) != k - 1) wrong++;
+			System.out.println((s.isVirtual() ? "virtual" : "complete") + ", planes wrong " + wrong + ", early " + (early.get() > 4));
+			System.exit(0);
+		}
+	}
+
+	// --- Off, and for scripts ---
+
+	/** Without the setting, below the size, and for scripts with it, nothing of this runs. */
+	@Test
+	public void asWithoutIt() throws Exception {
+		AtomicInteger begun = new AtomicInteger();
+		Opening.beforeRead = begun::incrementAndGet;
+		Opening.least = 1;
+		assertFalse("off by default", Opening.isWanted());
+		Interpreter.batchMode = true; // (shown without a window)
+		try {
+			ImagePlus off = HeldOpening.open(path);
+			Prefs.set(Opening.KEY, true);
+			ImagePlus script = new PRT(path, true).getImp();
+			ImagePlus early = HeldOpening.open(path);
+			HeldOpening.settle();
+			assertEquals("the check sees an opening", 1, begun.get());
+			assertTrue(early instanceof Opening.Shown);
+			Opening.least = 1L << 30;
+			ImagePlus small = HeldOpening.open(path);
+			assertEquals(1, begun.get());
+			for (ImagePlus imp : new ImagePlus[] { off, script, small }) {
+				assertSame(ImagePlus.class, imp.getClass());
+				assertFalse(imp.getStack() instanceof Opening.Planes);
+				assertEquals(sum(early), sum(imp));
+				assertEquals(about(early), about(imp));
+			}
+			for (ImagePlus imp : new ImagePlus[] { off, script, small, early }) Interpreter.removeBatchModeImage(imp);
+		}
+		finally {
+			Interpreter.batchMode = false;
+		}
+	}
+}

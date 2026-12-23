@@ -11,6 +11,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import ij.CompositeImage;
 import ij.IJ;
 import ij.ImagePlus;
@@ -56,6 +57,15 @@ public class PRT {
 	 * ago (null, or another file's: it is asked here).
 	 */
 	public PRT(String fileName, boolean showImage, TiffImage described){
+		this(fileName, showImage, described, false);
+	}
+
+	/** Opens and shows a file dropped on the plugin's window: a large one with its first plane at once, if the user has set that. */
+	static PRT dropped(String fileName) {
+		return new PRT(fileName, true, null, Opening.isWanted());
+	}
+
+	private PRT(String fileName, boolean showImage, TiffImage described, boolean early){
 		File f = new File(fileName);
 		// Metadata (ImageJ's IFD scan and cpp-tiff's) can take seconds on a
 		// many-slice tiff; show life before the size is known
@@ -75,6 +85,7 @@ public class PRT {
 		int planes = (int)tiff.planes();
 		// -Dpfv.forceVirtual=true opens every image as a virtual stack (how the tests reach it with small files)
 		boolean forced = Boolean.getBoolean("pfv.forceVirtual");
+		if(early && !forced && openEarly(f, tiff, planes, () -> metadata != null ? read(imageJInfo, metadata, fileName, tiff) : read(fileName, tiff))) return;
 		// The heap for the planes, claimed until the image is shown (ImageJ
 		// counts it then): files opened at once count each other's
 		HeapFit.Claim heap = forced ? null : HeapFit.claim(planes, tiff.bytesPerPlane());
@@ -130,14 +141,40 @@ public class PRT {
 		}
 	}
 
+	/** Shows the image with its first plane, and then reads it (see Opening); false if it is to be opened as without that. */
+	private boolean openEarly(File f, TiffImage tiff, int planes, Supplier<FileInfo[]> described) {
+		Opening opening = Opening.begin(tiff.width, tiff.height, planes, tiff.bytesPerPlane(), () -> new ParallelVirtualStack(tiff));
+		if(opening == null) return false;
+		tiff.wholeFollows = true;
+		try {
+			return opening.open(() -> {
+				FileInfo[] info = described.get();
+				return this.imp = image(f, tiff, info != null && info.length > 0 ? info[0] : null, null, opening.stack);
+			}, () -> tiff.read(0, planes, "Reading "+f.getName()), f.getName());
+		}
+		finally {
+			tiff.wholeFollows = false;
+		}
+	}
+
 	/** The image of tiff: its planes pixels, or a virtual stack when they are null; fi is ImageJ's description, or null. */
 	private ImagePlus image(File f, TiffImage tiff, FileInfo fi, Object[] pixels) {
-		boolean isVirtual = pixels == null;
+		return image(f, tiff, fi, pixels, null);
+	}
+
+	/** The same, or of one being opened, whose stack is opened (else null). */
+	private ImagePlus image(File f, TiffImage tiff, FileInfo fi, Object[] pixels, ImageStack opened) {
+		boolean isVirtual = pixels == null && opened == null;
 		FileOpener fo = new FileOpener(null);
 		ColorModel cm = fi != null ? fo.createColorModel(fi) : null;
 		ImageStack stack;
 		ImagePlus imp;
-		if(!isVirtual) {
+		if(opened != null) {
+			stack = opened;
+			if(cm != null) stack.setColorModel(cm);
+			imp = Opening.image(f.getName(), stack);
+		}
+		else if(!isVirtual) {
 			stack = FastPlanes.stack(tiff.width, tiff.height, cm);
 			for(Object p : pixels) stack.addSlice(null, p);
 			imp = FolderPrefetch.newImage(f.getName(), stack);
@@ -194,7 +231,7 @@ public class PRT {
 		// Composites draw every channel at once; virtual stacks stay hyperstacks
 		// that show one channel at a time, like zarrs too large for memory
 		if(!isVirtual) {
-			if(samplesAsChannels && tiff.channels() <= CompositeImage.MAX_CHANNELS) return FolderPrefetch.newImage(() -> new CompositeImage(imp, IJ.COMPOSITE));
+			if(samplesAsChannels && tiff.channels() <= CompositeImage.MAX_CHANNELS) return Opening.composite(imp, IJ.COMPOSITE);
 			if(fi != null) return makeComposite(imp, fi);
 		}
 		return imp;
@@ -316,8 +353,7 @@ public class PRT {
 				else if (fi.description.indexOf("mode=gray")!=-1)
 					mode = IJ.GRAYSCALE;
 			}
-			int shown = mode;
-			return FolderPrefetch.newImage(() -> new CompositeImage(imp, shown));
+			return Opening.composite(imp, mode);
 		}
 		return imp;
 	}

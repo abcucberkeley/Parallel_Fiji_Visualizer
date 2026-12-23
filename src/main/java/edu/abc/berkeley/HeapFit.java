@@ -210,6 +210,8 @@ public final class HeapFit {
 
 	/** The heap an image's planes take: none for a virtual stack's, which are read as they are shown. */
 	static long heldBy(ImagePlus imp) {
+		// (one still being read has claimed its heap; its stack would be waited for)
+		if (Opening.isRead(imp)) return 0;
 		int n = imp.getStackSize();
 		if (n > 1 && imp.getStack().isVirtual()) return 0;
 		return needed(n, (long) imp.getWidth() * imp.getHeight() * imp.getBytesPerPixel());
@@ -276,6 +278,7 @@ public final class HeapFit {
 		}
 		for (ImagePlus imp : images) {
 			try {
+				if (Opening.isRead(imp)) continue;
 				if (imp.getStackSize() > 1) {
 					ImageStack stack = imp.getStack();
 					if (stack.isVirtual()) continue;
@@ -303,7 +306,7 @@ public final class HeapFit {
 	 * comment), without a collection.
 	 */
 	static boolean fits(long planes, long planeBytes) {
-		return decide(planes, planeBytes, false, false) != null;
+		return decide(planes, planeBytes, 0, false, false) != null;
 	}
 
 	/**
@@ -312,12 +315,17 @@ public final class HeapFit {
 	 * it over), or null when they do not fit (see the class comment).
 	 */
 	static Claim claim(long planes, long planeBytes) {
-		return decide(planes, planeBytes, true, true);
+		return claim(planes, planeBytes, 0);
+	}
+
+	/** The same, with so many bytes of the heap beside the planes. */
+	static Claim claim(long planes, long planeBytes, long beside) {
+		return decide(planes, planeBytes, beside, true, true);
 	}
 
 	/** A claim (an empty one unless claim) when the planes fit; with collect, a collection may tell. */
-	private static Claim decide(long planes, long planeBytes, boolean claim, boolean collect) {
-		long need = needed(planes, planeBytes), room = need + headroom(planes, planeBytes);
+	private static Claim decide(long planes, long planeBytes, long beside, boolean claim, boolean collect) {
+		long need = needed(planes, planeBytes) + beside, room = need + headroom(planes, planeBytes);
 		// First with every plane the plugin allocated counted, then those of
 		// ImageJ's images counted once, then after a collection. The arrays made
 		// ahead for ImageJ's copies are in nobody's way: they go before the second
@@ -414,6 +422,11 @@ public final class HeapFit {
 	/** Bytes as "8.4 GB", or "35 MB" under a GB. */
 	private static String size(long bytes) {
 		return bytes >= 1e9 ? String.format(Locale.ROOT, "%.1f GB", bytes / 1e9) : String.format(Locale.ROOT, "%.0f MB", bytes / 1e6);
+	}
+
+	/** An eighth of the heap: the most that planes kept beside an image's may take. */
+	static long eighth() {
+		return heap() / 8;
 	}
 
 	private static long heap() {

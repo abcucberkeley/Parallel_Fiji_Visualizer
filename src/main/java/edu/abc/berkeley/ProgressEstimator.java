@@ -1,6 +1,7 @@
 package edu.abc.berkeley;
 
 import java.util.function.DoubleSupplier;
+import java.util.function.Supplier;
 
 import javax.swing.Timer;
 
@@ -76,6 +77,18 @@ public final class ProgressEstimator {
 	/** From now on, operations on the calling thread show no progress. */
 	static void quietInThisThread() {
 		QUIET.set(Boolean.TRUE);
+	}
+
+	/** What work gives, whose operations show no progress. */
+	static <T> T quietly(Supplier<T> work) {
+		boolean before = QUIET.get();
+		QUIET.set(Boolean.TRUE);
+		try {
+			return work.get();
+		}
+		finally {
+			QUIET.set(before);
+		}
 	}
 
 	/** Whether operations on the calling thread show no progress: a folder's reader threads. */

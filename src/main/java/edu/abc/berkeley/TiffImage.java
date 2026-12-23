@@ -59,6 +59,8 @@ public final class TiffImage {
 	private final long[] info;
 	/** Reads a cold file ahead until the first read returns (see TiffReadAhead); null then, or if none. */
 	private final AtomicReference<TiffReadAhead> readAhead = new AtomicReference<TiffReadAhead>();
+	/** Whether a read of all planes follows the reads of a few (see Opening), for which the file goes on being read ahead. */
+	volatile boolean wholeFollows;
 
 	/**
 	 * @throws RuntimeException when the file cannot be read as a TIFF
@@ -227,8 +229,8 @@ public final class TiffImage {
 			return Arrays.copyOfRange(planes, from, from + (int) (last - first));
 		}
 		finally {
-			// The file has been read, or cannot be
-			if (ahead != null && readAhead.compareAndSet(ahead, null)) ahead.close();
+			// The file has been read, or cannot be; but not by a read of a few planes before the whole one
+			if (ahead != null && !(wholeFollows && last - first < planes()) && readAhead.compareAndSet(ahead, null)) ahead.close();
 		}
 	}
 

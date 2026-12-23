@@ -27,6 +27,8 @@ import edu.abc.berkeley.ZarrImage;
  */
 public class ParallelVirtualStack extends VirtualStack {
 	private static final int INITIAL_SIZE = 100;
+	/** Planes of a channel fetched per block read, unless setMaxBlockPlanes says otherwise. */
+	public static final int BLOCK_PLANES = 16;
 	private String path;
 	private int nSlices;
 	private String[] names;
@@ -70,7 +72,7 @@ public class ParallelVirtualStack extends VirtualStack {
 	private TiffImage tiff;
 	private long x0, y0, z0;          // the window's corner in the image
 	private int depth = 1, channels = 1, frames = 1;
-	private int maxBlockPlanes = 16;   // caps the stall of a single fetch
+	private int maxBlockPlanes = BLOCK_PLANES;   // caps the stall of a single fetch
 	private final ArrayList<Block> used = new ArrayList<Block>();   // the blocks planes were served from, the last one used last
 	private Block aheadBlock;           // read ahead, no plane of it served yet
 	private int blockReads = 0;
@@ -181,6 +183,11 @@ public class ParallelVirtualStack extends VirtualStack {
 	/** Upper limit on planes of a channel fetched per block read (default 16); free memory may lower it. */
 	public void setMaxBlockPlanes(int planes) {
 		maxBlockPlanes = Math.max(1, planes);
+	}
+
+	/** The planes per block with which this stack keeps no more than planes (see planesKept); 0 if there is no room for any. */
+	public int blockWithin(int planes) {
+		return Math.max(0, planes / (channels == 1 ? 3 : 2 * Math.min(channels, 8) + 1));
 	}
 
 	/** Number of block reads performed so far, read ahead or on request (diagnostics and tests). */

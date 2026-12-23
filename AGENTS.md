@@ -92,6 +92,7 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 | Name | Effect |
 |---|---|
 | `pfv.zarrAxisOrder` | ImageJ preference: axis orders for unnamed Zarr arrays, e.g. `yxz, tzyxc`; default `Auto` (guess) |
+| `pfv.firstPlane` | ImageJ preference, on trial: a large dropped image is shown while it is read; default off |
 | `-Dpfv.tiffReadAhead=false` | no reading ahead of large TIFFs (default: on) |
 | `-Dpfv.forceVirtual=true` | every image but a folder's opens as a virtual stack |
 | `-Dpfv.folderReaders=<n>` | files of a folder or list read at once (default: by size and count; 1: none ahead) |
@@ -114,21 +115,20 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
   time while they are big, once the heap is nearly full, and while ImageJ has a global calibration.
 - An image that does not fit in Fiji's memory, or runs out of it while being read, opens as a virtual stack,
   read a block of planes at a time.
-- A virtual stack reads blocks along the axis its planes are asked for in (z, time, or the channels shown together)
+- A virtual stack reads blocks along the axis its planes are asked for in (z, time, or channels shown together)
   and keeps the last ones: at most three blocks of 16 planes (fewer for large planes), or, for channels shown
   together, two blocks of up to 8 channels and slice 1's, within an eighth of Fiji's memory, if that is more.
-  Where a TIFF's directories lie is looked up once, until its file changes.
 - To make room for an image the plugin may run a Java collection. With G1 it keeps the heap at its size (the JVM flag
   `MaxHeapFreeRatio` is 100 meanwhile, then what it was), so closed images' memory serves the next.
 - A save holds a run of planes, not a copy of the image: about 1 GB (TIFF) to 5 GB (Zarr) beside Fiji's
-  memory; a Zarr save holds at least 256 planes, about 17 GB for planes of 8192 × 4096 16-bit pixels.
+  memory; for Zarr at least 256 planes (17 GB at 8192 × 4096 16-bit pixels).
   Saving a virtual stack as TIFF reads the next run while one is written: 2 GB, only if that is free beside all
-  the heap may still grow by (or else runs of half the size).
+  the heap may still grow by (else runs of half the size).
 - Once the window is open, a thread unpacks the natives to a temporary folder (else the first use does), reads
   a tiny TIFF there (`WarmUp`) and readies `FastDrawing`: images (not RGB) opened later, of 131,072 pixels a
   plane or more, are drawn by every core, as ImageJ would.
 - Copies of such images' whole planes (Duplicate) use every core from the 4th in a row on: arrays for up to 16
-  planes are made ahead per copying thread, in all at most a 16th of the heap or 512 MB, dropped after a second or
+  planes are made ahead per copying thread, at most a 16th of the heap or 512 MB, dropped after a second or
   when memory is needed.
 
 ### Limits and pitfalls
@@ -186,9 +186,9 @@ mvn -B -ntp package -Pnative              # the suite, as CI runs it (costs unde
 python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or newer, seconds
 ```
 
-- A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the
+- A pass is `BUILD SUCCESS` (some tests skip on other systems). Before a commit the
   suite passes with `-Pnative`. There is no linter or formatter: follow the surrounding code.
-- The suite needs no display; unset `DISPLAY` when running remotely (an unreachable X server fails tests).
+- The suite needs no display (`OpeningWindowTest` skips without); unset `DISPLAY` when running remotely (an unreachable X server fails tests).
 - Without `-Pnative` the Java-only tests run and those that need the natives skip (170 run, 71 of them skipped,
   on Linux); `-Dpfv.requireNatives=true` makes the latter fail instead.
 - CI checks the staged natives after zipping them: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
