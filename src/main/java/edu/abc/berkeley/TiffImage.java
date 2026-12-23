@@ -360,11 +360,13 @@ public final class TiffImage {
 			catch (RuntimeException e) {
 				// (read again below, which says what is wrong if anything still is)
 			}
-			// The file changed: its directories are walked, and described again
-			// for the next read, whatever its state says
-			known = null;
 		}
 		Object[] planes = readBy(info, first, last, what);
+		// The file changed, if a walk reads what its places did not: it is
+		// described again for the next read, whatever its state says. (Where
+		// the walk fails too, these slices may be damaged in a file that is as
+		// it was. If it did change, the next read by the places tells.)
+		if (k != null) known = null;
 		if (info[TIFF_IMAGEJ] != 0) checkUnchanged();
 		return planes;
 	}

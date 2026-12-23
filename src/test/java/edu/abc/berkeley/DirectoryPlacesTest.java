@@ -672,6 +672,42 @@ public class DirectoryPlacesTest {
 		}
 	}
 
+	/** Changes that only the links of the slices read, or of the one before them, show. */
+	@Test
+	public void theLinksOfTheSlicesRead() throws Exception {
+		Layout l = gray();
+		int[] swapped = forwards(SLICES);
+		swapped[20] = 25;
+		swapped[25] = 20;
+		for (int[] order : new int[][] { swapped, turned(SLICES) })
+			for (int[] block : new int[][] { { 16, 32 }, { 2, 3 }, { 20, 21 }, { 19, 20 }, { SLICES - 2, SLICES - 1 } }) {
+				File f = TiffFixture.write(file(), l);
+				freeze();
+				TiffImage t = TiffImage.open(f.getPath());
+				replace(f, new Chain(f).order(order).bytes());
+				Object[] planes = t.readBlock(block[0], block[1], null);
+				for (int z = block[0]; z < block[1]; z++)
+					assertPlane((order == swapped ? "swapped" : "turned") + ", block " + block[0] + ", slice " + z, TiffFixture.plane(l, order[z]), planes[z - block[0]]);
+				TiffImage.looked = null;
+			}
+	}
+
+	/** A slice that cannot be read, in a file that stays as it was, does not cost the others their places. */
+	@Test
+	public void aDamagedSliceIsNoChange() throws Exception {
+		Layout l = gray();
+		File f = TiffFixture.write(file(), l);
+		Chain c = new Chain(f);
+		c.b.putInt(c.entry(25, 273) + 8, 0x7ffffff0);   // (where its pixels start)
+		Files.write(f.toPath(), c.bytes());
+		freeze();
+		ParallelVirtualStack s = open(f);
+		assertPlane("before it", TiffFixture.plane(l, 5), s.getPixels(6));
+		assertFails(s, 26);
+		cutLinks(f);
+		for (int z : new int[] { 10, 30 }) assertPlane("not walked, slice " + z, TiffFixture.plane(l, z), s.getPixels(z + 1));
+	}
+
 	/** Whatever lies at an old place, the most entries a count can say included, is no reason to fail or to take memory. */
 	@Test
 	public void anythingAtAnOldPlace() throws Exception {
