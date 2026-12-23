@@ -121,6 +121,24 @@
 		<plugins>
 			<plugin>
 				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-enforcer-plugin</artifactId>
+				<executions>
+					<execution>
+						<id>enforce-rules</id>
+						<configuration>
+							<!-- pom-scijava's rule against snapshot dependencies needs a
+							     class that Maven 3.10.3 removed, and stops the build there;
+							     Maven's own rule against them takes its place. -->
+							<rulesToSkip>requireReproducibleBuilds</rulesToSkip>
+							<rules>
+								<requireReleaseDeps />
+							</rules>
+						</configuration>
+					</execution>
+				</executions>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
 				<artifactId>maven-compiler-plugin</artifactId>
 				<configuration>
 					<compilerArgs>
