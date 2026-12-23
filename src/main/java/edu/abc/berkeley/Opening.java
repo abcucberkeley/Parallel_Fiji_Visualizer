@@ -36,10 +36,10 @@ import ij.process.ImageProcessor;
  * this; only ImageJ's own window, which asks for sizes, labels and the planes
  * it shows, gets it before. A caller that is not known waits.
  * <p>
- * Nothing may hang. The thread that opens the image never waits for the event
- * thread, and needs the image's lock only once nobody waits for it any more;
- * every wait looks whether that thread still lives; and the steps through the
- * image wait before they take the image's lock, not with it.
+ * Nothing may hang. The thread that opens the image waits neither for the event
+ * thread nor for the image's lock; every wait looks whether that thread still
+ * lives; and the steps through the image wait before they take the image's lock,
+ * not with it.
  */
 final class Opening {
 	/** The ImageJ preference: true or false. */
@@ -86,6 +86,8 @@ final class Opening {
 	/** The planes that may be in the heap beside the whole read's, and those of them in the stack. */
 	private final int beside;
 	private int shown;
+	/** The image could not be shown while it was read: that is tried again afterwards. */
+	private boolean showAgain;
 	/** The plane asked for last, the step to it, and how many such steps there were in a row. */
 	private int last = 1, lastStep, travelled;
 
@@ -106,7 +108,9 @@ final class Opening {
 	static Opening begin(int width, int height, long planes, long planeBytes, Supplier<ParallelVirtualStack> source) {
 		if (planes < 2 || planes * planeBytes < least) return null;
 		long each = HeapFit.needed(1, planeBytes);
-		int beside = (int) Math.min(planes, HeapFit.eighth() / each);
+		// (every plane, if there is room, and beside the last of them what the reader
+		// keeps at least: two blocks of up to 8 channels, and slice 1's)
+		int beside = (int) Math.min(planes + 17, HeapFit.eighth() / each);
 		HeapFit.Claim heap = HeapFit.claim(planes, planeBytes, beside * each);
 		if (heap == null) return null;
 		Opening o = null;
@@ -146,7 +150,7 @@ final class Opening {
 			}
 			// ImageJ goes back to the slice it began with while it shows an image. On
 			// the event thread, no step of the user's can come in between
-			EventQueue.invokeLater(Background.reported(() -> show(imp)));
+			showLater(imp);
 			try {
 				if (beforeRead != null) beforeRead.run();
 				whole(read.get());
@@ -163,13 +167,30 @@ final class Opening {
 				throw e;
 			}
 			finally {
-				((Shown) imp).steps(null);
+				// (an image that has ended keeps them: HeapFit is not to ask it for its stack before it is closed)
+				if (!isEnded()) ((Shown) imp).steps(null);
 			}
+			if (showAgain) showLater(imp);
 			return true;
 		}
 		finally {
 			heap.release();
 		}
+	}
+
+	private void showLater(ImagePlus imp) {
+		EventQueue.invokeLater(Background.reported(() -> {
+			try {
+				show(imp);
+			}
+			catch (RuntimeException | Error e) {
+				// (then it is read first and shown afterwards, as without this, which says what is wrong)
+				synchronized (this) {
+					if (state != State.READ) throw e;
+					showAgain = true;
+				}
+			}
+		}));
 	}
 
 	private void show(ImagePlus imp) {
@@ -206,14 +227,18 @@ final class Opening {
 			state = State.VIRTUAL;
 			notifyAll();
 		}
-		// (nobody who has the image's lock waits for this thread any more)
-		synchronized (imp) {
-			if (((Shown) imp).raw() != stack) return true;
-			ImageProcessor ip = imp.getProcessor();
-			double min = ip.getMin(), max = ip.getMax();
-			imp.setStack(early);
-			imp.setDisplayRange(min, max);
-		}
+		// On the event thread, after the image's show(): setStack beside it can end in
+		// a deadlock. Until then this stack reads its planes from the virtual one
+		EventQueue.invokeLater(Background.reported(() -> {
+			synchronized (imp) {
+				if (((Shown) imp).raw() != stack) return; // (closed, or a command gave it another)
+				ImageProcessor ip = imp.getProcessor();
+				double min = ip.getMin(), max = ip.getMax();
+				early.update(ip); // (the LUT)
+				imp.setStack(early);
+				imp.setDisplayRange(min, max);
+			}
+		}));
 		return true;
 	}
 
@@ -233,7 +258,7 @@ final class Opening {
 		return new RuntimeException(Macro.MACRO_CANCELED);
 	}
 
-	private static boolean isCancelled(RuntimeException e) {
+	static boolean isCancelled(RuntimeException e) {
 		return Macro.MACRO_CANCELED.equals(e.getMessage());
 	}
 
@@ -726,6 +751,8 @@ final class Opening {
 		/** The wheel's thread, or null, and the slice it goes to (guarded by this). */
 		private Thread goes;
 		private int target;
+		/** Whether the window has noted channel, slice and frame of target. */
+		private boolean targetNoted;
 		/** Whether the event thread, whose field this is, is in ImageJ's code for the wheel. */
 		private boolean inWheel;
 		/** Whether ImageJ saves the image, which then outlives its window. */
@@ -749,10 +776,13 @@ final class Opening {
 
 		/** setSlice(n). On a closed image it does nothing, as ImageJ's. */
 		void to(int n) {
-			if (EventQueue.isDispatchThread() && inWheel) {
-				later(n);
-				return;
-			}
+			// (the window notes channel, slice and frame before it calls this; a script's setSlice leaves them)
+			boolean noted = imp.getStackIndex(imp.getC(), imp.getZ(), imp.getT()) == n;
+			if (EventQueue.isDispatchThread() && inWheel) later(n, noted);
+			else to(n, noted);
+		}
+
+		private void to(int n, boolean noted) {
 			if (n < 1 || n > imp.getStackSize()) {
 				set.accept(n);
 				return;
@@ -761,8 +791,8 @@ final class Opening {
 			try {
 				fetch(n);
 				synchronized (imp) {
-					// (the window has noted channel, slice and frame before; another step may have come in between)
-					if (imp.isDisplayedHyperStack()) {
+					// (another step may have come in between, or a command that took planes away)
+					if (noted && imp.isDisplayedHyperStack() && n <= imp.getStackSize()) {
 						int[] p = imp.convertIndexToPosition(n);
 						imp.updatePosition(p[0], p[1], p[2]);
 					}
@@ -851,8 +881,9 @@ final class Opening {
 			}
 		}
 
-		private synchronized void later(int n) {
+		private synchronized void later(int n, boolean noted) {
 			target = n;
+			targetNoted = noted;
 			if (goes != null) return;
 			Thread t = new Thread(this, "PFV wheel");
 			t.start();
@@ -864,12 +895,14 @@ final class Opening {
 		public void run() {
 			for (boolean there = false; !there;) {
 				int n;
+				boolean noted;
 				synchronized (this) {
 					n = target;
+					noted = targetNoted;
 				}
 				boolean made = false;
 				try {
-					to(n);
+					to(n, noted);
 					imp.updateStatusbarValue();
 					made = true;
 				}

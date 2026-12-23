@@ -27,6 +27,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -41,6 +42,8 @@ import ij.IJ;
 import ij.ImageJ;
 import ij.ImageListener;
 import ij.ImagePlus;
+import ij.ImageStack;
+import ij.Prefs;
 import ij.WindowManager;
 import ij.plugin.Duplicator;
 
@@ -95,11 +98,14 @@ public class OpeningWindowTest {
 			run("closing", stack, InWindows::closing);
 			run("a read error", stack, InWindows::readError);
 			run("turning virtual", stack, InWindows::turnsVirtual);
+			run("another file after a read error", stack, InWindows::anotherFile);
 			run("a listener", stack, InWindows::listener);
 			run("the wheel", stack, InWindows::wheel);
 			for (String kind : new String[] { "ij", "zarr" }) {
 				String hyper = HeldOpening.write(dir, kind, 3, 60, 500, 400);
 				run("a hyperstack, " + kind, hyper, InWindows::hyperstack);
+				run("short of heap while it is shown, " + kind, hyper, InWindows::shortWhileShown);
+				run("a smaller hyperstack, " + kind, hyper, InWindows::smaller);
 			}
 			FOUND.add("done");
 			Files.write(new File(args[1]).toPath(), FOUND, StandardCharsets.UTF_8);
@@ -255,6 +261,116 @@ public class OpeningWindowTest {
 			o.close();
 		}
 
+		/** Short of heap before its window is there: it turns virtual after the window's making, not beside it, where the two could wait for each other for good. */
+		private static void shortWhileShown() throws Exception {
+			CountDownLatch over = new CountDownLatch(1);
+			ImagePlus[] shown = { null };
+			Opening.least = 1;
+			Prefs.set(Opening.KEY, true);
+			Opening.showsForTests = i -> {
+				shown[0] = i;
+				await(over);
+				check("its stack while it is shown", true, ((Opening.Shown) i).raw() instanceof Opening.Planes);
+				i.show();
+			};
+			Opening.beforeRead = () -> {
+				throw new HeapFit.DoesNotFit("at once");
+			};
+			Future<?> opened = later(() -> HeldOpening.open(path));
+			check("the opening does not wait for the window", true, within(opened, 10000) instanceof ImagePlus);
+			over.countDown();
+			check("the window", "free", onWindows(10000, () -> "free"));
+			check("virtual", true, ((Opening.Shown) shown[0]).raw().isVirtual());
+			check("all planes", sum(today(path)), sum(shown[0]));
+			closed(shown[0]);
+			// ... and as it comes
+			for (int k = 0; k < 24; k++) {
+				int ms = k % 6;
+				Opening.showsForTests = i -> {
+					shown[0] = i;
+					i.show();
+				};
+				Opening.beforeRead = () -> {
+					sleep(ms);
+					throw new HeapFit.DoesNotFit("soon");
+				};
+				if (within(later(() -> HeldOpening.open(path)), 10000) == WAITS || onWindows(10000, () -> "free") == WAITS) {
+					check("short of heap " + ms + " ms after it was to be shown, opening " + k, "shown", WAITS);
+					return;
+				}
+				check("virtual", true, ((Opening.Shown) shown[0]).raw().isVirtual());
+				closed(shown[0]);
+			}
+		}
+
+		private static void closed(ImagePlus imp) throws Exception {
+			EventQueue.invokeAndWait(() -> {
+				imp.changes = false;
+				imp.close();
+			});
+		}
+
+		private static void await(CountDownLatch latch) {
+			try {
+				latch.await(20, TimeUnit.SECONDS);
+			}
+			catch (InterruptedException e) {
+				throw new RuntimeException(e);
+			}
+		}
+
+		private static void sleep(long ms) {
+			try {
+				Thread.sleep(ms);
+			}
+			catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+		}
+
+		/** Another file is opened between a read's error and the closing of that image's window. */
+		private static void anotherFile() throws Exception {
+			HeldOpening o = new HeldOpening(path, new RuntimeException("cannot be read"), true);
+			CountDownLatch free = new CountDownLatch(1);
+			EventQueue.invokeLater(() -> await(free));
+			o.go();
+			check("its window is still there", true, WindowManager.getImage(o.imp.getID()) != null);
+			check("another file", sum(today(path)), within(later(() -> {
+				HeapFit.Claim c = HeapFit.claim(10, 1000);
+				if (c == null) return "no heap for it";
+				c.release();
+				return sum(today(path));
+			}), 5000));
+			free.countDown();
+			settle();
+			check("the window is closed", true, WindowManager.getImage(o.imp.getID()) == null);
+		}
+
+		/** A command makes the hyperstack smaller while a step to one of its last planes is under way. */
+		private static void smaller() throws Exception {
+			HeldOpening o = held();
+			CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
+			Opening.beforePlane = () -> {
+				asked.countDown();
+				await(free);
+			};
+			Future<?> step = later(() -> {
+				o.imp.setPosition(3, 10, 2);
+				return "back";
+			});
+			await(asked);
+			o.go();
+			ImageStack s = HeldOpening.made(12, 500, 400).getStack();
+			check("the command", "made", within(later(() -> {
+				o.imp.setStack(s, 3, 2, 2);
+				return "made";
+			}), 10000));
+			free.countDown();
+			check("the step", "back", within(step, 10000));
+			check("the stack", 12, o.imp.getStackSize());
+			o.close();
+		}
+
 		/** A listener that asks for the stack on the event thread: Fiji's windows stand still until the read ends, and then go on. */
 		private static void listener() throws Exception {
 			AtomicReference<Object> heard = new AtomicReference<Object>("nothing");
@@ -360,6 +476,10 @@ public class OpeningWindowTest {
 			after.close();
 		}
 
+		private static String at(ImagePlus imp) {
+			return imp.getCurrentSlice() + " at " + imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + ", plane " + id(imp.getProcessor());
+		}
+
 		private static void hyperstack() throws Exception {
 			ImagePlus today = today(path);
 			HeldOpening o = held();
@@ -374,6 +494,16 @@ public class OpeningWindowTest {
 			check("sliders", today.getStackIndex(1, 5, 2) - 1 + " " + (today.getStackIndex(2, 5, 2) - 1), there);
 			check("key > changes the channel", today.getStackIndex(3, 5, 2), command(imp, "Next Slice [>]"));
 			check("key <", today.getStackIndex(2, 5, 2), command(imp, "Previous Slice [<]"));
+			// A script's setSlice leaves channel, slice and frame, as on a complete image
+			EventQueue.invokeAndWait(today::show);
+			for (ImagePlus i : new ImagePlus[] { today, imp }) {
+				within(later(() -> {
+					i.setPosition(2, 5, 2);
+					i.setSlice(20);
+					return null;
+				}), 5000);
+			}
+			check("setSlice", at(today), at(imp));
 			check("the display mode", "drawn", onWindows(5000, () -> {
 				imp.setDisplayMode(IJ.GRAYSCALE);
 				imp.setDisplayMode(IJ.COMPOSITE);
@@ -411,6 +541,7 @@ public class OpeningWindowTest {
 			o.go();
 			check("all planes", sum(today), sum(imp));
 			o.close();
+			closed(today);
 		}
 	}
 }

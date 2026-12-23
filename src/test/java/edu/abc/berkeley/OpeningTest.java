@@ -15,6 +15,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
+import java.awt.Color;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
@@ -22,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -37,6 +39,7 @@ import org.junit.rules.Timeout;
 import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
+import ij.Macro;
 import ij.ParallelVirtualStack;
 import ij.Prefs;
 import ij.io.FileSaver;
@@ -46,6 +49,7 @@ import ij.plugin.GaussianBlur3D;
 import ij.plugin.HyperStackConverter;
 import ij.plugin.Slicer;
 import ij.plugin.ZProjector;
+import ij.process.LUT;
 import ij.process.StackConverter;
 import ij.process.StackStatistics;
 
@@ -493,9 +497,11 @@ public class OpeningTest {
 				Future<?> command = later(() -> sum(new Duplicator().run(o.imp)));
 				assertEquals(WAITS, within(command, 300));
 				o.go();
-				assertTrue(raw(o.imp) instanceof ParallelVirtualStack);
+				HeldOpening.settle();
 				assertSame(raw(o.imp), o.imp.getStack());
 				assertEquals(expected, within(command, 20000));
+				HeldOpening.settle();
+				assertTrue(raw(o.imp) instanceof ParallelVirtualStack);
 				assertEquals(200, o.imp.getDisplayRangeMax(), 0);
 				assertEquals(24, within(later(() -> {
 					o.imp.setSlice(25);
@@ -505,6 +511,72 @@ public class OpeningTest {
 				o.close();
 			}
 		}
+	}
+
+	/** ... with the lookup table and the contrast set meanwhile, at every slice. */
+	@Test
+	public void turnsVirtualWithItsLut() throws Exception {
+		for (boolean inverted : new boolean[] { false, true }) {
+			HeldOpening o = new HeldOpening(path, new HeapFit.DoesNotFit("held"), false);
+			if (inverted) o.imp.getProcessor().invertLut();
+			else o.imp.setLut(LUT.createLutFromColor(Color.red));
+			o.imp.setDisplayRange(100, 200);
+			String set = look(o.imp);
+			o.go();
+			HeldOpening.settle();
+			assertTrue(raw(o.imp) instanceof ParallelVirtualStack);
+			assertEquals(set, look(o.imp));
+			o.imp.setSlice(20);
+			assertEquals(set, look(o.imp));
+			o.close();
+		}
+	}
+
+	private static String look(ImagePlus imp) {
+		return Arrays.hashCode(imp.getProcessor().getLut().getBytes()) + " " + imp.getDisplayRangeMin() + "-" + imp.getDisplayRangeMax();
+	}
+
+	/** An image that cannot be shown before it is read is read, and shown then. */
+	@Test
+	public void shownOnceItIsRead() throws Exception {
+		Opening.least = 1;
+		Prefs.set(Opening.KEY, true);
+		CountDownLatch tried = new CountDownLatch(1);
+		List<Boolean> read = Collections.synchronizedList(new ArrayList<Boolean>());
+		Opening.showsForTests = i -> {
+			read.add(!Opening.isRead(i));
+			tried.countDown();
+			if (read.size() == 1) throw new OutOfMemoryError("no room for a window");
+		};
+		Opening.beforeRead = () -> {
+			try {
+				assertTrue(tried.await(20, TimeUnit.SECONDS));
+				HeldOpening.settle();
+			}
+			catch (Exception e) {
+				throw new RuntimeException(e);
+			}
+		};
+		assertEquals(sum(today(path)), within(later(() -> sum(HeldOpening.open(path))), 20000));
+		HeldOpening.settle();
+		assertEquals("[false, true]", read.toString());
+	}
+
+	/** The plugin's save, begun while the image is read, says so when that read fails. */
+	@Test
+	public void theSaveOfAnImageThatCannotBeRead() throws Exception {
+		File t = new File(tmp.getRoot(), "saved.tif");
+		HeldOpening o = new HeldOpening(path, new RuntimeException("cannot be read"), false);
+		Thread save = PWT.save(o.imp, t);
+		save.join(300);
+		assertTrue(save.isAlive());
+		IJ.getErrorMessage(); // (which forgets it)
+		o.go();
+		save.join(5000);
+		assertFalse(save.isAlive());
+		assertFalse(t.exists());
+		String said = IJ.getErrorMessage();
+		assertTrue(said, said != null && said.contains("was not saved as saved.tif"));
 	}
 
 	// --- The file's read-ahead, and the heap ---
@@ -519,6 +591,7 @@ public class OpeningTest {
 		TiffReadAhead.pauseMillis = 200;
 		try {
 			path = HeldOpening.write(tmp.getRoot(), "ij", 1, 20, 1024, 1024);
+			HeapFit.collect(); // (a file that does not fit beside what other tests left in the heap is not read ahead)
 			HeldOpening o = held();
 			within(later(() -> {
 				o.imp.setSlice(12);
@@ -529,6 +602,7 @@ public class OpeningTest {
 			assertFalse(readsAhead());
 			o.close();
 			// ... and any read ends it where no whole one follows
+			HeapFit.collect();
 			TiffImage tiff = TiffImage.open(path);
 			for (int k = 0; !readsAhead() && k < 500; k++) Thread.sleep(2);
 			assertTrue(readsAhead());
@@ -572,6 +646,35 @@ public class OpeningTest {
 		assertTrue(HeapFit.fits(planes, each));
 		assertNull(Opening.begin(1024, 1024, planes, each, () -> null));
 		assertEquals(0, HeapFit.claimed());
+	}
+
+	/** Of an image of few planes every one can be seen early, if the heap has room. */
+	@Test
+	public void fewPlanes() throws Exception {
+		for (int[] n : new int[][] { { 1, 2 }, { 1, 5 }, { 1, 8 }, { 3, 12 }, { 9, 18 } }) {
+			path = HeldOpening.write(tmp.getRoot(), "ij", n[0], n[1], 60, 50);
+			HeldOpening o = held();
+			for (int k = 1; k <= n[1]; k++) {
+				int at = k;
+				assertEquals(n[1] + " planes", at - 1, within(later(() -> {
+					o.imp.setSlice(at);
+					return id(o.imp.getProcessor());
+				}), 5000));
+			}
+			o.go();
+			o.close();
+		}
+	}
+
+	/** An image whose stack cannot be asked for (a closed one, another plugin's) stops no other's opening. */
+	@Test
+	public void anImageThatThrows() {
+		assertEquals(0, HeapFit.heldBy(new ImagePlus("", HeldOpening.made(3, 60, 50).getStack()) {
+			@Override
+			public ImageStack getStack() {
+				throw new RuntimeException(Macro.MACRO_CANCELED);
+			}
+		}));
 	}
 
 	/** Once the heap for the planes shown early is used up, a step waits for the whole read. */

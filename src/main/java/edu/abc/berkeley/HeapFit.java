@@ -212,9 +212,15 @@ public final class HeapFit {
 	static long heldBy(ImagePlus imp) {
 		// (one still being read has claimed its heap; its stack would be waited for)
 		if (Opening.isRead(imp)) return 0;
-		int n = imp.getStackSize();
-		if (n > 1 && imp.getStack().isVirtual()) return 0;
-		return needed(n, (long) imp.getWidth() * imp.getHeight() * imp.getBytesPerPixel());
+		try {
+			int n = imp.getStackSize();
+			if (n > 1 && imp.getStack().isVirtual()) return 0;
+			return needed(n, (long) imp.getWidth() * imp.getHeight() * imp.getBytesPerPixel());
+		}
+		catch (RuntimeException e) {
+			// (closed meanwhile, or another plugin's that fails: the image being opened has no part in it)
+			return 0;
+		}
 	}
 
 	/** The heap the images ImageJ has open take (in windows, or a macro's in batch mode). */

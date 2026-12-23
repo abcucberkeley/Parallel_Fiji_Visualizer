@@ -56,6 +56,12 @@ final class Background {
 			try {
 				write.run();
 			}
+			catch (RuntimeException e) {
+				// (ImageJ shows no message for a command that was cancelled)
+				if (!Opening.isRead(imp) || !Opening.isCancelled(e)) throw e;
+				IJ.error("Parallel Fiji Visualizer", "\"" + imp.getTitle() + "\" was not saved as " + fileName
+					+ ": it was closed, or could not be read, before all of it was there.");
+			}
 			finally {
 				imp.unlock();
 			}
