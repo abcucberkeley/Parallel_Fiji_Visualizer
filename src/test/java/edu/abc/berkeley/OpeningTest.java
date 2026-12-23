@@ -16,7 +16,9 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import java.awt.Color;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.PrintStream;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
@@ -36,12 +38,15 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.junit.rules.Timeout;
 
+import ij.CompositeImage;
 import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
 import ij.Macro;
 import ij.ParallelVirtualStack;
 import ij.Prefs;
+import ij.gui.Overlay;
+import ij.gui.Roi;
 import ij.io.FileSaver;
 import ij.macro.Interpreter;
 import ij.plugin.Duplicator;
@@ -536,6 +541,64 @@ public class OpeningTest {
 		return Arrays.hashCode(imp.getProcessor().getLut().getBytes()) + " " + imp.getDisplayRangeMin() + "-" + imp.getDisplayRangeMax();
 	}
 
+	/** ... with the selection and the overlay, and each channel's own contrast and color. */
+	@Test
+	public void turnsVirtualAsItLooks() throws Exception {
+		path = HeldOpening.write(tmp.getRoot(), "zarr", 3, 60, 60, 50);
+		HeldOpening o = new HeldOpening(path, new HeapFit.DoesNotFit("held"), false);
+		ImagePlus imp = o.imp;
+		assertTrue(imp.isComposite());
+		for (int c = 1; c <= 3; c++) {
+			imp.setPosition(c, 2, 1);
+			((CompositeImage) imp).setChannelColorModel(LUT.createLutFromColor(new Color(80 * c, 10, 20)));
+			imp.setDisplayRange(10 * c, 100 * c);
+		}
+		imp.setPosition(2, 4, 1);
+		imp.setRoi(new Roi(5, 6, 20, 10));
+		imp.setOverlay(new Overlay(new Roi(1, 2, 3, 4)));
+		String set = looks(imp);
+		o.go();
+		HeldOpening.settle();
+		assertTrue(raw(imp) instanceof ParallelVirtualStack);
+		assertEquals(set, looks(imp));
+		imp.setPosition(3, 5, 2);
+		imp.setPosition(2, 4, 1);
+		assertEquals(set, looks(imp));
+		o.close();
+	}
+
+	private static String looks(ImagePlus imp) {
+		StringBuilder b = new StringBuilder().append(imp.getCurrentSlice()).append(' ').append(imp.getRoi()).append(' ').append(imp.getOverlay().get(0)).append(' ').append(look(imp));
+		for (LUT l : imp.getLuts()) b.append(' ').append(l.min).append('-').append(l.max).append(' ').append(Arrays.hashCode(l.getBytes()));
+		return b.toString();
+	}
+
+	/** ... and the Log says why, and what becomes of planes that were changed. */
+	@Test
+	public void theLogOfAnImageThatTurnsVirtual() throws Exception {
+		path = HeldOpening.write(tmp.getRoot(), "ij", 1, 200, 60, 50);
+		HeldOpening o = new HeldOpening(path, new HeapFit.DoesNotFit("held"), false);
+		o.imp.setSlice(3);
+		o.imp.getProcessor().invert();
+		PrintStream out = System.out;
+		ByteArrayOutputStream log = new ByteArrayOutputStream();
+		System.setOut(new PrintStream(log, true)); // (where IJ.log writes without ImageJ's window)
+		try {
+			o.go();
+		}
+		finally {
+			System.setOut(out);
+		}
+		HeldOpening.settle();
+		assertTrue(log.toString(), log.toString().startsWith("ij1.tif: opened as a virtual stack"));
+		assertTrue(log.toString(), log.toString().contains("ran short"));
+		assertTrue(log.toString(), log.toString().trim().endsWith("Changes to its pixels, those made before this too, are lost when the plane is read again"));
+		for (int n = 200; n > 3; n--) o.imp.setSlice(n);
+		o.imp.setSlice(3);
+		assertEquals("they are", 2, id(o.imp.getProcessor()));
+		o.close();
+	}
+
 	/** An image that cannot be shown before it is read is read, and shown then. */
 	@Test
 	public void shownOnceItIsRead() throws Exception {
@@ -560,6 +623,88 @@ public class OpeningTest {
 		assertEquals(sum(today(path)), within(later(() -> sum(HeldOpening.open(path))), 20000));
 		HeldOpening.settle();
 		assertEquals("[false, true]", read.toString());
+	}
+
+	/** ... but not if a script has closed it meanwhile. */
+	@Test
+	public void closedBeforeItIsShown() throws Exception {
+		path = HeldOpening.write(tmp.getRoot(), "ij", 3, 60, 60, 50);
+		Opening.least = 1;
+		Prefs.set(Opening.KEY, true);
+		AtomicInteger shown = new AtomicInteger();
+		CountDownLatch tried = new CountDownLatch(1), closed = new CountDownLatch(1);
+		Opening.showsForTests = i -> {
+			if (shown.incrementAndGet() > 1) return;
+			tried.countDown();
+			throw new OutOfMemoryError("no room for a window");
+		};
+		Opening.beforeRead = () -> {
+			try {
+				assertTrue(tried.await(20, TimeUnit.SECONDS));
+				HeldOpening.settle();
+				// (so that the second show comes after the script)
+				java.awt.EventQueue.invokeLater(() -> {
+					try {
+						closed.await(20, TimeUnit.SECONDS);
+					}
+					catch (InterruptedException e) {
+						throw new RuntimeException(e);
+					}
+				});
+			}
+			catch (Exception e) {
+				throw new RuntimeException(e);
+			}
+		};
+		assertEquals("closed", within(later(() -> {
+			HeldOpening.open(path).flush();
+			closed.countDown();
+			return "closed";
+		}), 20000));
+		HeldOpening.settle();
+		assertEquals(1, shown.get());
+	}
+
+	// --- What the user sees ---
+
+	/** Once something has waited for a second the status line says so; then, or when the image is closed, no more. */
+	@Test
+	public void theWaitIsSaid() throws Exception {
+		for (boolean closes : new boolean[] { false, true }) {
+			HeldOpening o = held();
+			Thread.sleep(1200);
+			assertEquals("nothing waits", "Reading the test (381.5 MB)", o.says());
+			Future<?> command = later(() -> sum(new Duplicator().run(o.imp)));
+			assertEquals(WAITS, within(command, 300));
+			assertEquals("not yet for long", "Reading the test (381.5 MB)", o.says());
+			Thread.sleep(1000);
+			String says = o.says();
+			assertTrue(says, says.matches("Waiting for ij1\\.tif: \\d+ %"));
+			assertEquals("ij1.tif", o.imp.getTitle());
+			ProgressEstimator other = ProgressEstimator.begin("test2", 400_000_000L, 1, "Reading another");
+			assertEquals("another file's read leaves it the line", null, HeldOpening.says(other));
+			if (closes) o.close();
+			else o.go();
+			assertEquals(null, o.says());
+			assertEquals("Reading another (381.5 MB)", HeldOpening.says(other));
+			other.abort();
+			if (closes) o.go();
+			within(command, 5000);
+			if (!closes) o.close();
+		}
+	}
+
+	/** The window's checkbox: off at first, and for the next image. */
+	@Test
+	public void theCheckbox() {
+		assertFalse(DragDropFrame.firstPlaneBox().isSelected());
+		javax.swing.JCheckBox box = DragDropFrame.firstPlaneBox();
+		assertNotNull(box.getToolTipText());
+		box.doClick(0);
+		assertTrue(Opening.isWanted());
+		assertTrue(DragDropFrame.firstPlaneBox().isSelected());
+		box.doClick(0);
+		assertFalse(Opening.isWanted());
 	}
 
 	/** The plugin's save, begun while the image is read, says so when that read fails. */

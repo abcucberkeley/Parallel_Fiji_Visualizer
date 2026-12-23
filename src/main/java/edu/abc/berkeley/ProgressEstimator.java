@@ -96,6 +96,30 @@ public final class ProgressEstimator {
 		return QUIET.get();
 	}
 
+	/** An image whose planes are read behind its first one (see Opening): it says in more places how far that is. */
+	interface Follower {
+		/** The operation begins. */
+		void begins(ProgressEstimator operation);
+
+		/** The operation is at progress (0-1): what the status line is to say in place of the operation's text, or null. On the event thread, ten times a second. */
+		String at(double progress);
+	}
+
+	private static final ThreadLocal<Follower> FOLLOWER = new ThreadLocal<Follower>();
+	/** The operation whose follower has the status line, which the others then leave alone. */
+	private static volatile ProgressEstimator speaks;
+
+	/** What work gives, whose operations follower follows. */
+	static <T> T followed(Follower follower, Supplier<T> work) {
+		FOLLOWER.set(follower);
+		try {
+			return work.get();
+		}
+		finally {
+			FOLLOWER.remove();
+		}
+	}
+
 	/** What operations on a quiet thread get: an estimator that shows nothing. */
 	private static final ProgressEstimator SILENT = new ProgressEstimator();
 
@@ -118,6 +142,7 @@ public final class ProgressEstimator {
 	private final double parallelFrac;
 	private final double estimatedSeconds;
 	private final DoubleSupplier observed;
+	private final Follower follower;
 	private final long startNanos;
 	private final Timer timer;
 	private boolean done = false;
@@ -154,6 +179,7 @@ public final class ProgressEstimator {
 		this.parallelFrac = 1.0;
 		this.estimatedSeconds = 0;
 		this.observed = null;
+		this.follower = null;
 		this.startNanos = 0;
 		this.timer = null;
 		this.done = true;
@@ -166,6 +192,7 @@ public final class ProgressEstimator {
 		this.totalBytes = totalBytes;
 		this.parallelFrac = Math.min(1.0, Math.max(1L, parallelUnits) / (double) CORES);
 		this.observed = observed;
+		this.follower = FOLLOWER.get();
 		final double mbps = Math.max(1.0, Prefs.get(prefsKey, DEFAULT_MBPS));
 		this.estimatedSeconds = OVERHEAD_SECONDS + totalBytes / (mbps * parallelFrac * 1e6);
 		this.startNanos = System.nanoTime();
@@ -173,26 +200,44 @@ public final class ProgressEstimator {
 		IJ.showStatus("!" + statusText);
 		IJ.showProgress(batchProgress(0.0));
 		this.timer = new Timer(TICK_MS, e -> tick());
+		if (follower != null) follower.begins(this);
 		timer.start();
 	}
 
-	private synchronized void tick() {
-		if (done) return;
+	/** Shows how far the operation is, by the clock; what it has the status line say, or null. On the event thread. */
+	String tick() {
+		final double p = progress();
+		// (without this estimator's lock: the title of a window takes the window's)
+		final String said = follower == null ? null : follower.at(p);
+		return show(p, said);
+	}
+
+	private synchronized String show(final double p, final String said) {
+		if (done) return null;
+		if (said != null) speaks = this;
+		else if (speaks == this) speaks = null;
 		// Re-claim the status line every tick. The "!" priority claim is
 		// cooperative and ImageJ silently drops it whenever another thread
 		// shows a plain status (hovering the gaps of the toolbar does), so a
 		// one-time claim can be lost for the rest of the operation. Setting
 		// unchanged text is a no-op, so this neither flickers nor costs.
-		IJ.showStatus("!" + statusText);
+		final String shows = speaks != null && speaks != this ? null : said != null ? said : statusText;
+		if (shows != null) IJ.showStatus("!" + shows);
+		if (p > lastShown) {
+			lastShown = p;
+			IJ.showProgress(batchProgress(p));
+		}
+		return shows;
+	}
+
+	private synchronized double progress() {
+		if (done) return lastShown;
 		final double t = (System.nanoTime() - startNanos) / 1e9;
 		double p = CAP * (1.0 - Math.exp(-EASE * t / estimatedSeconds));
 		if (observed != null) {
 			p = Math.max(p, Math.min(CAP, observed.getAsDouble()));
 		}
-		if (p > lastShown) {
-			lastShown = p;
-			IJ.showProgress(batchProgress(p));
-		}
+		return Math.max(p, lastShown);
 	}
 
 	/** The operation completed: snap to 100% and learn the observed throughput. */
@@ -200,6 +245,7 @@ public final class ProgressEstimator {
 		if (done) return;
 		done = true;
 		timer.stop();
+		if (speaks == this) speaks = null;
 		releaseBar();
 		final double seconds = (System.nanoTime() - startNanos) / 1e9;
 		// Tiny operations are too noisy to learn from.
@@ -221,6 +267,7 @@ public final class ProgressEstimator {
 		if (done) return;
 		done = true;
 		timer.stop();
+		if (speaks == this) speaks = null;
 		releaseBar();
 	}
 

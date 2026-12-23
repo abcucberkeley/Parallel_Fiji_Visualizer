@@ -1,6 +1,9 @@
 package edu.abc.berkeley;
 
+import java.awt.Component;
 import java.awt.EventQueue;
+import java.awt.Graphics;
+import java.awt.Toolkit;
 import java.awt.event.MouseWheelEvent;
 import java.awt.event.MouseWheelListener;
 import java.util.function.Consumer;
@@ -9,6 +12,7 @@ import java.util.function.Supplier;
 
 import ij.CompositeImage;
 import ij.IJ;
+import ij.ImageJ;
 import ij.ImagePlus;
 import ij.ImageStack;
 import ij.Macro;
@@ -41,7 +45,7 @@ import ij.process.ImageProcessor;
  * lives; and the steps through the image wait before they take the image's lock,
  * not with it.
  */
-final class Opening {
+final class Opening implements ProgressEstimator.Follower {
 	/** The ImageJ preference: true or false. */
 	static final String KEY = "pfv.firstPlane";
 
@@ -90,6 +94,16 @@ final class Opening {
 	private boolean showAgain;
 	/** The plane asked for last, the step to it, and how many such steps there were in a row. */
 	private int last = 1, lastStep, travelled;
+	/** The image, once it is shown, and the name of its file. */
+	private volatile ImagePlus image;
+	private String name;
+	/** The whole read's progress. */
+	private volatile ProgressEstimator progress;
+	/** Since when something waits for every plane (System.nanoTime), or 0. */
+	private long waits;
+	/** What the title of the image's window ends in, and the percentage it says (the event thread's). */
+	private String mark = "";
+	private int percent;
 
 	private Opening(int width, int height, int planes, long planeBytes, int beside, HeapFit.Claim heap, ParallelVirtualStack early) {
 		this.stack = new Planes(width, height, planes, this);
@@ -147,16 +161,20 @@ final class Opening {
 			}
 			synchronized (this) {
 				state = State.READ;
+				image = imp;
+				name = title;
 			}
 			// ImageJ goes back to the slice it began with while it shows an image. On
 			// the event thread, no step of the user's can come in between
 			showLater(imp);
 			try {
-				if (beforeRead != null) beforeRead.run();
-				whole(read.get());
+				whole(ProgressEstimator.followed(this, () -> {
+					if (beforeRead != null) beforeRead.run();
+					return read.get();
+				}));
 			}
 			catch (HeapFit.DoesNotFit e) {
-				if (goesVirtual(imp)) FolderPrefetch.log(HeapFit.virtualMessage(title, stack.getSize(), planeBytes, true));
+				if (goesVirtual(imp)) FolderPrefetch.log(HeapFit.virtualMessage(title, stack.getSize(), planeBytes, true) + LOST);
 			}
 			catch (RuntimeException | Error e) {
 				if (!end()) return true; // (the user has closed it: nobody asks any more)
@@ -169,6 +187,7 @@ final class Opening {
 			finally {
 				// (an image that has ended keeps them: HeapFit is not to ask it for its stack before it is closed)
 				if (!isEnded()) ((Shown) imp).steps(null);
+				EventQueue.invokeLater(this::mark);
 			}
 			if (showAgain) showLater(imp);
 			return true;
@@ -197,6 +216,7 @@ final class Opening {
 		synchronized (this) {
 			if (state == State.ENDED) return;
 		}
+		if (imp.getProcessor() == null) return; // (closed since it was read)
 		Consumer<ImagePlus> test = showsForTests;
 		if (test != null) test.accept(imp);
 		else imp.show();
@@ -204,6 +224,7 @@ final class Opening {
 		if (!(w instanceof StackWindow)) return;
 		w.removeMouseWheelListener((StackWindow) w);
 		w.addMouseWheelListener(e -> ((Shown) imp).wheel((StackWindow) w, e));
+		mark();
 	}
 
 	// --- The end of the read ---
@@ -232,12 +253,15 @@ final class Opening {
 		EventQueue.invokeLater(Background.reported(() -> {
 			synchronized (imp) {
 				if (((Shown) imp).raw() != stack) return; // (closed, or a command gave it another)
+				// (closed while a command works on it: this stack goes on for that)
+				if (imp.getWindow() != null && imp.getWindow().isClosed()) return;
 				ImageProcessor ip = imp.getProcessor();
 				double min = ip.getMin(), max = ip.getMax();
 				early.update(ip); // (the LUT)
 				imp.setStack(early);
 				imp.setDisplayRange(min, max);
 			}
+			imp.setTitle(imp.getTitle()); // (its window says "(V)" of a virtual stack)
 		}));
 		return true;
 	}
@@ -271,16 +295,21 @@ final class Opening {
 	}
 
 	/** Waits until every plane is there, or the image has become virtual; throws if it was closed or cannot be read. */
-	private synchronized void awaitWhole() {
+	private void awaitWhole() {
 		if (Thread.currentThread() == opener) return;
 		boolean interrupted = false;
-		while (state == State.READ) {
-			// (with the heap full Java can end a thread without its last lines: see HeapFit)
-			if (!opener.isAlive()) end();
-			else interrupted |= pause(this);
+		while (isRead()) {
+			synchronized (this) {
+				if (state != State.READ) break;
+				if (waits == 0) waits = System.nanoTime();
+				// (with the heap full Java can end a thread without its last lines: see HeapFit)
+				if (!opener.isAlive()) end();
+				else interrupted |= pause(this);
+			}
+			if (EventQueue.isDispatchThread()) drawProgress();
 		}
 		if (interrupted) Thread.currentThread().interrupt();
-		if (state == State.ENDED) throw cancelled();
+		if (isEnded()) throw cancelled();
 	}
 
 	/** Waits on lock, which is held, for a while at most; whether it was interrupted. */
@@ -379,6 +408,70 @@ final class Opening {
 		for (int i = n; i < n + count; i++)
 			if (stack.at(i) == null) return false;
 		return true;
+	}
+
+	// --- What the user sees of the read ---
+
+	/**
+	 * Ends the Log's line on an image that turned virtual. Whether pixels were
+	 * changed is not known (a script need not say so, and to compare them with
+	 * the file takes heap); the planes changed last can still be among those the
+	 * virtual stack keeps.
+	 */
+	static final String LOST = ". Changes to its pixels, those made before this too, are lost when the plane is read again";
+
+	@Override
+	public void begins(ProgressEstimator operation) {
+		progress = operation;
+	}
+
+	/** Notes how far the read is in the window's title, and says in the status line that a command has waited for it for a second. */
+	@Override
+	public String at(double part) {
+		boolean isLong;
+		synchronized (this) {
+			isLong = waits != 0 && System.nanoTime() - waits >= 1_000_000_000L;
+		}
+		if (isEnded()) progress.abort(); // (nobody waits for the rest of a closed image)
+		if (!isRead()) return null;
+		percent = (int) (100 * part);
+		mark();
+		return isLong ? ProgressEstimator.shorten("Waiting for " + name + ": " + percent + " %") : null;
+	}
+
+	/**
+	 * Has the title of the image's window say how much is read, and no more
+	 * once the read is over. The image's own title, which macros, the Window
+	 * menu and saves go by, stays as it is. On the event thread.
+	 */
+	private void mark() {
+		ImageWindow w = image.getWindow();
+		if (w == null || w.isClosed()) return;
+		String shown = w.getTitle(), title = shown;
+		if (title.endsWith(mark)) title = title.substring(0, title.length() - mark.length());
+		// (renamed by another thread between these lines the last time)
+		if (!title.startsWith(image.getTitle())) title = image.getTitle();
+		mark = isRead() ? " (loading " + percent + " %)" : "";
+		if (!shown.equals(title + mark)) w.setTitle(title + mark);
+	}
+
+	/** While the event thread itself waits nothing is drawn: it draws the window's title, the status line and the progress bar here. */
+	private void drawProgress() {
+		ProgressEstimator p = progress;
+		if (p == null) return;
+		p.tick();
+		ImageJ ij = IJ.getInstance();
+		if (ij == null) return;
+		draw(ij.getStatusBar());
+		draw(ij.getProgressBar());
+		Toolkit.getDefaultToolkit().sync();
+	}
+
+	private static void draw(Component c) {
+		Graphics g = c.getGraphics();
+		if (g == null) return; // (it is not on the screen)
+		c.update(g);
+		g.dispose();
 	}
 
 	// --- The stack's gate ---
@@ -563,6 +656,12 @@ final class Opening {
 
 	private static final class Image extends ImagePlus implements Shown {
 		private volatile Steps steps;
+		/** Those the wheel's event began with that the event thread is in. */
+		private Steps wheeled;
+
+		private Steps steps() {
+			return Steps.now(steps, wheeled);
+		}
 
 		@Override
 		public ImageStack raw() {
@@ -576,7 +675,13 @@ final class Opening {
 
 		@Override
 		public void wheel(StackWindow window, MouseWheelEvent e) {
-			Steps.wheel(steps, window, e);
+			wheeled = steps;
+			try {
+				Steps.wheel(wheeled, this, window, e);
+			}
+			finally {
+				wheeled = null;
+			}
 		}
 
 		@Override
@@ -615,16 +720,38 @@ final class Opening {
 
 		@Override
 		public void setSlice(int n) {
-			Steps s = steps;
+			Steps s = steps();
 			if (s != null) s.to(n);
 			else super.setSlice(n);
 		}
 
 		@Override
 		public int getCurrentSlice() {
-			Steps s = steps;
+			Steps s = steps();
 			int n = s == null ? 0 : s.ahead();
 			return n > 0 ? n : super.getCurrentSlice();
+		}
+
+		// (for the wheel's next tick, as getCurrentSlice)
+		@Override
+		public int getChannel() {
+			return Steps.position(steps(), 0, super.getChannel());
+		}
+
+		@Override
+		public int getSlice() {
+			return Steps.position(steps(), 1, super.getSlice());
+		}
+
+		@Override
+		public int getFrame() {
+			return Steps.position(steps(), 2, super.getFrame());
+		}
+
+		@Override
+		public void setTitle(String title) {
+			super.setTitle(title);
+			Steps.mark(steps);
 		}
 
 		@Override
@@ -644,6 +771,12 @@ final class Opening {
 	/** The same as Image, for ImageJ's composites, and what drawing one takes. */
 	private static final class Composite extends CompositeImage implements Shown {
 		private volatile Steps steps;
+		/** Those the wheel's event began with that the event thread is in. */
+		private Steps wheeled;
+
+		private Steps steps() {
+			return Steps.now(steps, wheeled);
+		}
 
 		Composite(ImagePlus imp, int mode) {
 			super(imp, mode);
@@ -661,7 +794,13 @@ final class Opening {
 
 		@Override
 		public void wheel(StackWindow window, MouseWheelEvent e) {
-			Steps.wheel(steps, window, e);
+			wheeled = steps;
+			try {
+				Steps.wheel(wheeled, this, window, e);
+			}
+			finally {
+				wheeled = null;
+			}
 		}
 
 		@Override
@@ -699,16 +838,38 @@ final class Opening {
 
 		@Override
 		public void setSlice(int n) {
-			Steps s = steps;
+			Steps s = steps();
 			if (s != null) s.to(n);
 			else super.setSlice(n);
 		}
 
 		@Override
 		public int getCurrentSlice() {
-			Steps s = steps;
+			Steps s = steps();
 			int n = s == null ? 0 : s.ahead();
 			return n > 0 ? n : super.getCurrentSlice();
+		}
+
+		// (for the wheel's next tick, as getCurrentSlice)
+		@Override
+		public int getChannel() {
+			return Steps.position(steps(), 0, super.getChannel());
+		}
+
+		@Override
+		public int getSlice() {
+			return Steps.position(steps(), 1, super.getSlice());
+		}
+
+		@Override
+		public int getFrame() {
+			return Steps.position(steps(), 2, super.getFrame());
+		}
+
+		@Override
+		public void setTitle(String title) {
+			super.setTitle(title);
+			Steps.mark(steps);
 		}
 
 		@Override
@@ -751,8 +912,6 @@ final class Opening {
 		/** The wheel's thread, or null, and the slice it goes to (guarded by this). */
 		private Thread goes;
 		private int target;
-		/** Whether the window has noted channel, slice and frame of target. */
-		private boolean targetNoted;
 		/** Whether the event thread, whose field this is, is in ImageJ's code for the wheel. */
 		private boolean inWheel;
 		/** Whether ImageJ saves the image, which then outlives its window. */
@@ -778,7 +937,7 @@ final class Opening {
 		void to(int n) {
 			// (the window notes channel, slice and frame before it calls this; a script's setSlice leaves them)
 			boolean noted = imp.getStackIndex(imp.getC(), imp.getZ(), imp.getT()) == n;
-			if (EventQueue.isDispatchThread() && inWheel) later(n, noted);
+			if (EventQueue.isDispatchThread() && inWheel) later(n);
 			else to(n, noted);
 		}
 
@@ -863,14 +1022,40 @@ final class Opening {
 		 * where each tick leads, and a thread of its own goes to where the wheel
 		 * is by then, past the planes in between.
 		 */
-		static void wheel(Steps s, StackWindow window, MouseWheelEvent e) {
-			if (s != null) s.inWheel = true;
-			try {
+		static void wheel(Steps s, ImagePlus imp, StackWindow window, MouseWheelEvent e) {
+			if (s != null) {
+				s.inWheel = true;
+				try {
+					window.mouseWheelMoved(e);
+				}
+				finally {
+					s.inWheel = false;
+				}
+			}
+			// Once it is read, ImageJ makes the step here. It takes the window's lock
+			// and then the image's, where a command that locks or unlocks the image
+			// takes the image's first: each can end up waiting for the other, for
+			// good. So the image's comes first here too (but for zooming, without steps)
+			else if (IJ.shiftKeyDown() || e.isControlDown() && !window.isHyperStack()) window.mouseWheelMoved(e);
+			else synchronized (imp) {
 				window.mouseWheelMoved(e);
 			}
-			finally {
-				if (s != null) s.inWheel = false;
-			}
+		}
+
+		/** The steps of an image that is being read, or that was when the wheel's event began which the event thread is in; else null. */
+		static Steps now(Steps steps, Steps wheeled) {
+			return steps != null || wheeled == null || !EventQueue.isDispatchThread() ? steps : wheeled;
+		}
+
+		/** Channel (axis 0), slice or frame of the slice the wheel is going to, for its next tick; else at. */
+		static int position(Steps s, int axis, int at) {
+			int n = s == null ? 0 : s.ahead();
+			return n > 0 && n <= s.imp.getStackSize() ? s.imp.convertIndexToPosition(n)[axis] : at;
+		}
+
+		/** The title was set, without the mark. */
+		static void mark(Steps s) {
+			if (s != null && EventQueue.isDispatchThread()) s.opening.mark();
 		}
 
 		/** For the next tick of the wheel: the slice it is going to, or 0. */
@@ -881,9 +1066,8 @@ final class Opening {
 			}
 		}
 
-		private synchronized void later(int n, boolean noted) {
+		private synchronized void later(int n) {
 			target = n;
-			targetNoted = noted;
 			if (goes != null) return;
 			Thread t = new Thread(this, "PFV wheel");
 			t.start();
@@ -895,14 +1079,13 @@ final class Opening {
 		public void run() {
 			for (boolean there = false; !there;) {
 				int n;
-				boolean noted;
 				synchronized (this) {
 					n = target;
-					noted = targetNoted;
 				}
 				boolean made = false;
 				try {
-					to(n, noted);
+					// (the window has noted channel, slice and frame, but the step before may have set its own since)
+					to(n, true);
 					imp.updateStatusbarValue();
 					made = true;
 				}

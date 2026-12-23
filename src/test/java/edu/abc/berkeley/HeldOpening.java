@@ -42,6 +42,8 @@ final class HeldOpening {
 	/** The opening thread's work. */
 	final Future<Object> opened;
 	final ImagePlus imp;
+	/** The whole read's progress, about half of it after 10 s. */
+	private volatile ProgressEstimator progress;
 
 	/** Opens the file as one dropped on the plugin's window; fails (or null) is what the whole read throws. windows: with ImageJ's window. */
 	HeldOpening(String path, Throwable fails, boolean windows) throws Exception {
@@ -53,11 +55,15 @@ final class HeldOpening {
 			shown.complete(i);
 		};
 		Opening.beforeRead = () -> {
+			progress = ProgressEstimator.begin("test", 400_000_000L, 1, "Reading the test");
 			try {
 				go.await(60, TimeUnit.SECONDS);
 			}
 			catch (InterruptedException e) {
 				throw new RuntimeException(e);
+			}
+			finally {
+				progress.abort();
 			}
 			if (fails instanceof Error) throw (Error) fails;
 			if (fails != null) throw (RuntimeException) fails;
@@ -95,6 +101,17 @@ final class HeldOpening {
 		Object end = within(opened, 30000);
 		assertTrue("the opening ends", end != WAITS);
 		return end;
+	}
+
+	/** What the read has the status line say now, or null. */
+	String says() throws Exception {
+		return says(progress);
+	}
+
+	static String says(ProgressEstimator progress) throws Exception {
+		String[] says = { null };
+		EventQueue.invokeAndWait(() -> says[0] = progress.tick());
+		return says[0];
 	}
 
 	void close() throws Exception {

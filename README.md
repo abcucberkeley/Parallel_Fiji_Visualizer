@@ -73,6 +73,27 @@ Drag a folder of images onto the plugin window to open it as one stack, or use
 one per line. Unless the files are big, several are read at once, ahead of the
 one being opened; the images are the same, in the same order.
 
+### The first plane at once
+Tick **Show the first plane while the rest is read** in the plugin window, and
+the next TIFF file or Zarr folder of 1 GB or more that you drop on it appears
+with its first plane at once. You can scroll through it, zoom, set the contrast
+and draw selections while the rest is read, and the image is then the same as
+without this setting. Meanwhile:
+
+- the title of its window ends in "(loading 43 %)", an estimate; the image's own
+  name stays as it is;
+- commands that need the whole image (Duplicate, a projection, a save) start by
+  themselves once it is there; after a second the status line says
+  "Waiting for" and the file's name;
+- closing the image ends the commands that wait for it;
+- if memory runs short, the image goes on as a virtual stack, and a line in the
+  **Log** window says so. Changes to its pixels, those made before that too, are
+  then lost when a plane is read again.
+
+The setting is off at first. Folders of images, text lists and scripts open
+images as before. Macros can set it with
+`call("ij.Prefs.set", "pfv.firstPlane", "true");`.
+
 ### Large images and color
 TIFF and Zarr images that do not fit in Fiji's memory (**Edit › Options ›
 Memory & Threads**) open as virtual stacks, which read a block of planes at a

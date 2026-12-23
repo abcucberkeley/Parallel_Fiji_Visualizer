@@ -10,6 +10,7 @@ import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 
 import javax.swing.JButton;
+import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
@@ -17,6 +18,7 @@ import javax.swing.JPanel;
 import javax.swing.SwingConstants;
 
 import ij.IJ;
+import ij.Prefs;
 import ij.io.OpenDialog;
 
 public class DragDropFrame extends JFrame{
@@ -138,6 +140,9 @@ public class DragDropFrame extends JFrame{
 	        c.gridy = 2;
 	        c.gridwidth = 3;
 	        this.add(axesPanel,c);
+
+	        c.gridy = 3;
+	        this.add(firstPlaneBox(),c);
 	        
 
 	        // Create the drag and drop listener
@@ -154,4 +159,12 @@ public class DragDropFrame extends JFrame{
 	        
 
 	    }
+
+	/** The setting of Opening, for the images opened from then on. */
+	static JCheckBox firstPlaneBox() {
+		JCheckBox box = new JCheckBox("Show the first plane while the rest is read", Opening.isWanted());
+		box.setToolTipText("The next TIFF file or Zarr folder of 1 GB or more dropped here shows its first plane at once, and is read to the end behind it.");
+		box.addActionListener(e -> Prefs.set(Opening.KEY, box.isSelected()));
+		return box;
+	}
 }

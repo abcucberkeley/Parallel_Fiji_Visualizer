@@ -92,7 +92,7 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 | Name | Effect |
 |---|---|
 | `pfv.zarrAxisOrder` | ImageJ preference: axis orders for unnamed Zarr arrays, e.g. `yxz, tzyxc`; default `Auto` (guess) |
-| `pfv.firstPlane` | ImageJ preference, on trial: a large dropped image is shown while it is read; default off |
+| `pfv.firstPlane` | ImageJ preference, the window's checkbox: a TIFF or Zarr of 1 GB or more dropped there shows its first plane at once and is read behind it (`Opening`); default off |
 | `-Dpfv.tiffReadAhead=false` | no reading ahead of large TIFFs (default: on) |
 | `-Dpfv.forceVirtual=true` | every image but a folder's opens as a virtual stack |
 | `-Dpfv.folderReaders=<n>` | files of a folder or list read at once (default: by size and count; 1: none ahead) |
@@ -118,8 +118,8 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
 - A virtual stack reads blocks along the axis its planes are asked for in (z, time, or channels shown together)
   and keeps the last ones: at most three blocks of 16 planes (fewer for large planes), or, for channels shown
   together, two blocks of up to 8 channels and slice 1's, within an eighth of Fiji's memory, if that is more.
-- To make room for an image the plugin may run a Java collection. With G1 it keeps the heap at its size (the JVM flag
-  `MaxHeapFreeRatio` is 100 meanwhile, then what it was), so closed images' memory serves the next.
+- To make room for an image the plugin may run a Java collection. With G1 it keeps the heap at its size,
+  so closed images' memory serves the next.
 - A save holds a run of planes, not a copy of the image: about 1 GB (TIFF) to 5 GB (Zarr) beside Fiji's
   memory; for Zarr at least 256 planes (17 GB at 8192 × 4096 16-bit pixels).
   Saving a virtual stack as TIFF reads the next run while one is written: 2 GB, only if that is free beside all
@@ -173,7 +173,7 @@ mvn process-classes -Pnative     # natives only, for IDE runs (after mvn clean, 
 ```
 
 - Costs on 24 cores: the first `-Pnative` build 155 s (empty Maven repository), a repeat 106 s (tests: 80 s), the
-  Java-only build 20 s; largest process 1.5 to 1.6 GB; `target` about 200 MB, the Maven repository 70 MB.
+  Java-only build 20 s; largest process 1.6 GB, `target` 200 MB.
 - `mvn clean` also deletes the native build tree (`target/native-build`): the next `-Pnative` build fetches
   and builds the dependencies again. Without `clean`, a Java-only `package` reuses natives staged before.
 - The native build (`cmake --build --parallel`) takes every core it can.
