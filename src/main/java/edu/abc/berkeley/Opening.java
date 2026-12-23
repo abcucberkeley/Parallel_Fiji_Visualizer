@@ -1027,10 +1027,12 @@ final class Opening implements ProgressEstimator.Follower {
 	 * <p>
 	 * The waits end. A step under way waits for its plane, by its own read of it
 	 * (also after the whole read has ended), and for no command. One that waits
-	 * for the unlock is not under way, so nobody waits for it; and as the image
-	 * was locked after it began, such waits cannot form a circle. (But for a
-	 * command that locks the image then and waits for that very script to end.)
-	 * Closing the image ends them all.
+	 * for the unlock is not under way, so nobody here waits for it. A circle needs
+	 * a command that locks the image while the step is under way, and then wants
+	 * something else that the script holds: another image's lock, a monitor, its
+	 * end. Closing the image ends the waits for the unlock, and those for steps
+	 * too unless a command has the image: then they last as long as the step's
+	 * own read.
 	 */
 	static final class Steps implements Runnable {
 		private final ImagePlus imp;
@@ -1039,6 +1041,8 @@ final class Opening implements ProgressEstimator.Follower {
 		private final IntConsumer set;
 		/** Steps begun and not made yet, and those of them being made (guarded by this). */
 		private int underWay, making;
+		/** Steps refused that wait for the unlock: the image keeps this until they are over (guarded by this). */
+		private int waiting;
 		/** How often the image has been locked, and that as the wheel's last tick began (guarded by this). */
 		private int locks, locksAtTick;
 		/** The read is over. */
@@ -1077,11 +1081,19 @@ final class Opening implements ProgressEstimator.Follower {
 		boolean to(int n) {
 			// (the window notes channel, slice and frame before it calls this; a script's setSlice leaves them)
 			boolean noted = imp.getStackIndex(imp.getC(), imp.getZ(), imp.getT()) == n;
-			for (boolean again = false;; again = true) {
+			for (boolean again = false;;) {
 				int before;
 				synchronized (this) {
 					// (looked at with the count of the locks: a lock from here on refuses it once more)
-					if (again) awaitUnlock();
+					if (again) {
+						awaitUnlock();
+						waiting--;
+						// (a command may go on with a closed image)
+						if (isClosed()) {
+							letGo();
+							return true;
+						}
+					}
 					if (gone) return false;
 					if (EventQueue.isDispatchThread() && inWheel) {
 						later(n);
@@ -1090,14 +1102,17 @@ final class Opening implements ProgressEstimator.Follower {
 					before = locks;
 					underWay++;
 				}
-				boolean refused;
+				again = false;
 				try {
-					refused = !to(n, noted, before);
+					again = !to(n, noted, before) && !isClosed() && !hasWhatCommandsNeed();
 				}
 				finally {
-					ended();
+					synchronized (this) {
+						if (again) waiting++;
+						ended();
+					}
 				}
-				if (!refused || isClosed() || hasWhatCommandsNeed()) return true;
+				if (!again) return true;
 			}
 		}
 
@@ -1135,7 +1150,16 @@ final class Opening implements ProgressEstimator.Follower {
 		/** A step under way, begun when the image had been locked so many times. False if it was refused. */
 		private boolean to(int n, boolean noted, int locksBefore) {
 			try {
-				if (n >= 1 && n <= imp.getStackSize()) fetch(n);
+				boolean there = false;
+				try {
+					if (n >= 1 && n <= imp.getStackSize()) fetch(n);
+					there = true;
+				}
+				finally {
+					if (!there && noted) synchronized (imp) {
+						putBack();
+					}
+				}
 				synchronized (imp) {
 					if (!begins(locksBefore)) {
 						if (noted) putBack();
@@ -1185,7 +1209,7 @@ final class Opening implements ProgressEstimator.Follower {
 		}
 
 		private void letGo() {
-			if (!over || underWay > 0 || inWheel || gone) return;
+			if (!over || underWay > 0 || waiting > 0 || inWheel || gone) return;
 			gone = true;
 			((Shown) imp).steps(null);
 		}
@@ -1249,7 +1273,8 @@ final class Opening implements ProgressEstimator.Follower {
 
 		/** The position, noted for a step that is not made, is the slice's again. The image's monitor is held. */
 		private void putBack() {
-			if (isFlushed() || !imp.isDisplayedHyperStack()) return;
+			// (a command may go on with an image that could not be read)
+			if (!imp.isDisplayedHyperStack()) return;
 			int[] p = imp.convertIndexToPosition(imp.getCurrentSlice());
 			imp.updatePosition(p[0], p[1], p[2]);
 		}

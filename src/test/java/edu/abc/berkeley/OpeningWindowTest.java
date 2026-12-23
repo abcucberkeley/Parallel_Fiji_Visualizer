@@ -122,6 +122,7 @@ public class OpeningWindowTest {
 				run("short of heap while it is shown, " + kind, hyper, InWindows::shortWhileShown);
 				run("a smaller hyperstack, " + kind, hyper, InWindows::smaller);
 				run("closed under a command, " + kind, hyper, InWindows::closedUnderACommand);
+				if (kind.equals("ij")) run("steps as the read ends", hyper, InWindows::stepsAsTheReadEnds);
 			}
 			String deep = new File(dir, "deep.tif").getPath();
 			ImagePlus imp = HeldOpening.made(120, 210, 131);
@@ -667,7 +668,7 @@ public class OpeningWindowTest {
 				await(free);
 			};
 			Future<?> step = later(() -> {
-				p.imp.setSlice(9);
+				p.imp.setPosition(1, 9, 1);
 				return "over";
 			});
 			await(asked);
@@ -676,9 +677,116 @@ public class OpeningWindowTest {
 			check("the step waits for the command", WAITS, within(step, 200));
 			closed(p.imp);
 			check("the step of a closed image", "over", within(step, 5000));
+			check("the command that goes on with it", "1 1 1 at 1, plane 0", standsAt(p.imp));
 			Opening.beforePlane = null;
 			p.imp.unlock();
 			p.go();
+		}
+
+		/** Position, slice and plane. */
+		private static String standsAt(ImagePlus imp) {
+			return imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + " at " + imp.getCurrentSlice() + ", plane " + id(imp.getProcessor());
+		}
+
+		/** A step to channel 1, slice 9 of a hyperstack (its 25th plane), by a script or the slider. */
+		private static Future<?> step(ImagePlus imp, boolean slider) throws Exception {
+			if (!slider) return later(() -> {
+				imp.setPosition(1, 9, 1);
+				return "over";
+			});
+			java.lang.reflect.Field t = StackWindow.class.getDeclaredField("thread");
+			t.setAccessible(true);
+			Thread listens = (Thread) t.get(imp.getWindow());
+			// (what the slider says before its thread waits for it is lost, in ImageJ alone too)
+			for (int k = 0; listens.getState() != Thread.State.WAITING && k < 2000; k++) sleep(5);
+			check("the slider's thread", Thread.State.WAITING, listens.getState());
+			java.lang.reflect.Field f = StackWindow.class.getDeclaredField("zSelector");
+			f.setAccessible(true);
+			java.awt.Adjustable z = (java.awt.Adjustable) f.get(imp.getWindow());
+			EventQueue.invokeAndWait(() -> {
+				z.setValue(9);
+				((StackWindow) imp.getWindow()).adjustmentValueChanged(new java.awt.event.AdjustmentEvent(z, 0, java.awt.event.AdjustmentEvent.TRACK, 9));
+			});
+			return null;
+		}
+
+		/** Position and slice of a hyperstack stay together, however its read ends and wherever a step is by then. */
+		private static void stepsAsTheReadEnds() throws Exception {
+			byte[] file = Files.readAllBytes(new File(path).toPath());
+			String start = "1 1 1 at 1, plane 0";
+			for (boolean slider : new boolean[] { false, true }) for (String end : new String[] { "read", "virtual", "failed" })
+				for (String when : new String[] { "under way", "refused", "waiting", "made" }) {
+					String what = "a step by " + (slider ? "the slider" : "a script") + ", " + when + " as the image is " + end;
+					Throwable fails = end.equals("read") ? null : end.equals("virtual") ? new HeapFit.DoesNotFit("held") : new RuntimeException("cannot be read");
+					HeldOpening o = new HeldOpening(path, fails, true);
+					ImagePlus imp = o.imp;
+					CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
+					Opening.beforePlane = () -> {
+						asked.countDown();
+						await(free);
+					};
+					Future<?> step = step(imp, slider);
+					check(what + ", it begins", true, asked.await(20, TimeUnit.SECONDS));
+					boolean locked = !when.equals("under way") && !when.equals("made");
+					if (locked) onWindows(5000, () -> imp.lock());
+					if (when.equals("refused") || when.equals("under way")) o.go();
+					free.countDown();
+					if (locked) {
+						Thread.sleep(200);
+						check(what + ", under the lock", start, standsAt(imp));
+					}
+					if (when.equals("made")) for (int k = 0; imp.getCurrentSlice() == 1 && k < 500; k++) sleep(10);
+					if (when.equals("waiting") || when.equals("made")) o.go();
+					settle();
+					if (locked) {
+						check(what + ", after the read", start, standsAt(imp));
+						imp.unlock();
+					}
+					if (step != null) check(what + ", the script", "over", within(step, 5000));
+					Opening.beforePlane = null;
+					if (end.equals("failed")) {
+						settle();
+						if (locked) {
+							Thread.sleep(100);
+							check(what + ", not made", start, standsAt(imp));
+						}
+						continue;
+					}
+					for (int k = 0; imp.getCurrentSlice() == 1 && k < 500; k++) sleep(10);
+					settle();
+					check(what, "1 9 1 at 25, plane 24", standsAt(imp));
+					later(() -> {
+						imp.setC(2);
+						return null;
+					}).get(10, TimeUnit.SECONDS);
+					check(what + ", then channel 2", "2 9 1 at 26, plane 25", standsAt(imp));
+					o.close();
+				}
+			// The step's plane cannot be read: the image fails while a command has it, or turns virtual and its file is gone
+			for (boolean virtual : new boolean[] { false, true }) {
+				String what = "a step whose plane cannot be read, " + (virtual ? "virtual" : "failed");
+				HeldOpening o = new HeldOpening(path, virtual ? new HeapFit.DoesNotFit("held") : new RuntimeException("cannot be read"), true);
+				CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
+				Opening.beforePlane = () -> {
+					asked.countDown();
+					await(free);
+				};
+				if (!virtual) o.imp.lock();
+				Future<?> step = step(o.imp, false);
+				check(what + ", it begins", true, asked.await(20, TimeUnit.SECONDS));
+				if (virtual) check("the file is away", true, new File(path).delete());
+				o.go();
+				free.countDown();
+				Object ends = within(step, 5000);
+				check(what + ", it ends", true, virtual ? ends instanceof RuntimeException : "over".equals(ends));
+				check(what, start, standsAt(o.imp));
+				Opening.beforePlane = null;
+				if (virtual) {
+					Files.write(new File(path).toPath(), file);
+					o.close();
+				}
+				else o.imp.unlock();
+			}
 		}
 
 		/** Once the image is read: a command locks or unlocks the image, which takes the image's lock and then the window's, in the middle of a tick, which takes both too. */
