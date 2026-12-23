@@ -18,6 +18,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -244,6 +245,64 @@ public class FolderPrefetchTest {
 			assertEquals(kind, "micron", imp.getCalibration().getUnit());
 			// The TIFF holds the pixel size as a fraction, so it reads back close to what was saved
 			assertEquals(kind, 0.108, imp.getCalibration().pixelWidth, 1e-6);
+		}
+	}
+
+	/**
+	 * A file that opens as a virtual stack for want of memory gives the folder
+	 * the same planes, slice labels and display range as one in memory: one of
+	 * the files, and all of them.
+	 */
+	@Test
+	public void filesThatOpenVirtualGiveTheSameFolder() throws Exception {
+		for (String kind : new String[] { "plain", "labels", "single", "labelled single", "signed", "other type", "channels", "color", "rgb", "zarr" }) {
+			File dir = tmp.newFolder("virtual " + kind);
+			boolean single = kind.endsWith("single");
+			for (int f = 0; f < 5; f++) {
+				File file = new File(dir, "f" + f + ".tif");
+				// Every plane of a range of its own
+				ImageStack stack = new ImageStack(W, H);
+				for (int z = 0; z < (single ? 1 : 4); z++) {
+					ImageProcessor ip = kind.equals("other type") && f != 2 ? new ByteProcessor(W, H) : new ShortProcessor(W, H);
+					for (int i = 0; i < W * H; i++) ip.set(i, 20 + 5 * f + 11 * z + i % (30 + 13 * z));
+					stack.addSlice(kind.startsWith("label") ? z == 2 ? "a label longer than 15 characters" : "p" + z : null, ip);
+				}
+				ImagePlus imp = new ImagePlus("f" + f, stack);
+				if (kind.equals("channels")) {
+					imp.setDimensions(2, 2, 1);
+					imp = new CompositeImage(imp, IJ.COMPOSITE);
+					imp.setDisplayRange(3, 99);
+				}
+				if (kind.equals("signed")) TiffFixture.write(file, new TiffFixture.Layout(16, 2, 1).size(W, H, 3));
+				else if (kind.equals("color")) TiffFixture.write(file, W, H, 2, 3, false);
+				else if (kind.equals("rgb")) TiffFixture.write(file, new TiffFixture.Layout(8, 1, 3).size(W, H, 3));
+				else if (kind.equals("plain")) new ParallelWriteNative().parallelWriteTiff(file.getPath(), shortSlices(f, 4), W, H, 4, 16);
+				else if (kind.equals("zarr")) ZarrFixture.writeV2(new File(dir, "f" + f), new long[] { H, W, 4 }, new long[] { 16, 16, 2 }, 'F', null);
+				else assertTrue(new FileSaver(imp).saveAsTiff(file.getPath()));
+			}
+			ImagePlus inMemory = open(dir, 1);
+			System.setProperty("pfv.forceVirtual", "true");
+			try {
+				assertSameImage(kind + ", every file virtual", inMemory, open(dir, 1));
+				assertSameImage(kind + ", every file virtual, read ahead", inMemory, open(dir, 3));
+			}
+			finally {
+				System.clearProperty("pfv.forceVirtual");
+			}
+			if (kind.equals("zarr")) continue;
+			// The third file alone: the heap runs short as its planes are allocated
+			PRT.readsForTests = path -> {
+				if (path.endsWith("f2.tif")) HeapFit.failAtForTests = 0;
+			};
+			try {
+				ImagePlus one = open(dir, 1);
+				assertEquals(kind + ": the file did not run short", -1, HeapFit.failAtForTests);
+				assertSameImage(kind + ", one file virtual", inMemory, one);
+			}
+			finally {
+				PRT.readsForTests = null;
+				HeapFit.failAtForTests = -1;
+			}
 		}
 	}
 
@@ -485,7 +544,7 @@ public class FolderPrefetchTest {
 	 */
 	@Test
 	public void readingAheadStaysWithinItsMemory() throws Exception {
-		FolderPrefetch.macDiskForTests = false;
+		FolderPrefetch.macDiskForTests = p -> false;
 		File dir = tmp.newFolder("compressed");
 		int w = 1024, h = 1024, n = 150;
 		String[] names = new String[n];
@@ -534,7 +593,7 @@ public class FolderPrefetchTest {
 		String[] paths = new String[names.length];
 		for (int i = 0; i < paths.length; i++) paths[i] = new File(dir, names[i]).getPath();
 		for (boolean mac : new boolean[] { true, false }) {
-			FolderPrefetch.macDiskForTests = mac;
+			FolderPrefetch.macDiskForTests = p -> mac;
 			for (boolean list : new boolean[] { false, true }) {
 				try (FolderPrefetch p = list ? FolderPrefetch.startList(paths, 10, 64L << 30) : FolderPrefetch.start(dir.getPath(), names, first, 10, 64L << 30)) {
 					for (int i = 0; i < names.length; i++) assertNotNull(p.take(i));
@@ -552,7 +611,7 @@ public class FolderPrefetchTest {
 		}
 		assertTrue("the test's files are compressed", new File(paths[0]).length() < 1 << 20);
 		first = TiffImage.open(paths[0]);
-		FolderPrefetch.macDiskForTests = true;
+		FolderPrefetch.macDiskForTests = p -> true;
 		for (boolean list : new boolean[] { false, true }) {
 			try (FolderPrefetch p = list ? FolderPrefetch.startList(paths, 10, 64L << 30) : FolderPrefetch.start(compressed.getPath(), names, first, 10, 64L << 30)) {
 				for (int i = 0; i < names.length; i++) assertNotNull(p.take(i));
@@ -561,10 +620,33 @@ public class FolderPrefetchTest {
 		}
 	}
 
+	/** A list of files from several places goes by where most of them are, whichever is first; each is asked about once. */
+	@Test
+	public void aListOfSeveralPlacesGoesByMostOfItsFiles() throws Exception {
+		File dir = tmp.newFolder("places");
+		String[] names = numbered(dir, 64), paths = new String[names.length];
+		for (int i = 0; i < paths.length; i++) paths[i] = new File(dir, names[i]).getPath();
+		for (int onMac : new int[] { 1, 32, 33, 63 }) {
+			for (boolean first : new boolean[] { true, false }) {
+				Set<String> mac = new HashSet<String>(java.util.Arrays.asList(java.util.Arrays.copyOfRange(paths, first ? 0 : 64 - onMac, first ? onMac : 64)));
+				AtomicInteger asked = new AtomicInteger();
+				FolderPrefetch.macDiskForTests = path -> {
+					asked.incrementAndGet();
+					return mac.contains(path);
+				};
+				try (FolderPrefetch p = FolderPrefetch.startList(paths, 10, 64L << 30)) {
+					for (int i = 0; i < paths.length; i++) assertNotNull(p.take(i));
+					assertEquals("readers, " + onMac + " of 64 on a Mac's disk, those first: " + first, onMac > 32 ? 5 : 32, p.readersNow());
+				}
+				assertEquals("asked", paths.length, asked.get());
+			}
+		}
+	}
+
 	/** A folder of few small files gets one reader for 8 of them, and never fewer than it begins with; a list, and bigger files, as many as ever. */
 	@Test
 	public void fewSmallFilesGetFewReaders() throws Exception {
-		FolderPrefetch.macDiskForTests = false;
+		FolderPrefetch.macDiskForTests = p -> false;
 		File dir = tmp.newFolder("few");
 		String[] names = numbered(dir, 200), paths = new String[60];
 		for (int i = 0; i < paths.length; i++) paths[i] = new File(dir, names[i]).getPath();
@@ -601,7 +683,7 @@ public class FolderPrefetchTest {
 	 */
 	@Test
 	public void theReadersGrowAndShrink() throws Exception {
-		FolderPrefetch.macDiskForTests = false;
+		FolderPrefetch.macDiskForTests = p -> false;
 		File dir = tmp.newFolder("grows");
 		String[] names = new String[150];
 		ParallelWriteNative writer = new ParallelWriteNative();
@@ -672,7 +754,7 @@ public class FolderPrefetchTest {
 	@Test
 	public void closingStopsTheReaders() throws Exception {
 		// (on a Mac's disk and up to 3 cores nothing is read ahead of small files)
-		FolderPrefetch.macDiskForTests = false;
+		FolderPrefetch.macDiskForTests = p -> false;
 		File dir = tmp.newFolder("closed");
 		String[] names = new String[400];
 		new ParallelWriteNative().parallelWriteTiff(new File(dir, "f000.tif").getPath(), shortSlices(0, 1), W, H, 1, 16);

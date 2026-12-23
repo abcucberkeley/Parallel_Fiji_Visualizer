@@ -1,16 +1,24 @@
 package edu.abc.berkeley;
 
 import static edu.abc.berkeley.ParallelReadNative.TIFF_BITS;
+import static edu.abc.berkeley.ParallelReadNative.TIFF_COMPRESSION;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_DATA_OFFSET;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_HEIGHT;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_IMAGEJ;
+import static edu.abc.berkeley.ParallelReadNative.TIFF_PLANAR;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_SAMPLES;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_SAMPLE_FORMAT;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_SLICES;
+import static edu.abc.berkeley.ParallelReadNative.TIFF_TILED;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_WIDTH;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -199,6 +207,38 @@ public final class TiffImage {
 			// The file has been read, or cannot be
 			if (ahead != null && readAhead.compareAndSet(ahead, null)) ahead.close();
 		}
+	}
+
+	/** What tells a file from the one of that name before a change of it, as last compared with info; null before. */
+	private volatile List<Object> compared = null;
+
+	/**
+	 * Throws if the file, open as a virtual stack, has become an image of
+	 * another size, type or layout (it was saved over, say): to be called
+	 * after each read, before its planes are shown. An ImageJ stack's slices
+	 * are read from where the file says they start now, but in the size they
+	 * had when it was opened, and would show scrambled. A file that only grows, or is cut short, passes:
+	 * its slices are where they were, and a read past its end fails. cpp-tiff
+	 * compares each directory it reads itself, so other files are not looked at.
+	 */
+	public void checkUnchanged() {
+		if (info[TIFF_IMAGEJ] == 0) return;
+		List<Object> now = null;
+		try {
+			BasicFileAttributes a = Files.readAttributes(Paths.get(path), BasicFileAttributes.class);
+			now = Arrays.<Object>asList(a.size(), a.lastModifiedTime(), a.fileKey());
+		}
+		catch (IOException | RuntimeException e) {
+			// (it cannot be told: the file is described again each time)
+		}
+		if (now != null && now.equals(compared)) return;
+		long[] file = new ParallelReadNative().getTiffInfo(path);
+		// (a single plane stays where it is when others are added after it)
+		boolean same = file[TIFF_IMAGEJ] != 0 || claimedSlices <= 1;
+		for (int i : new int[] { TIFF_WIDTH, TIFF_HEIGHT, TIFF_BITS, TIFF_SAMPLES, TIFF_SAMPLE_FORMAT, TIFF_COMPRESSION, TIFF_PLANAR, TIFF_TILED })
+			same &= file[i] == info[i];
+		if (!same) throw new IllegalStateException(title + " has changed since it was opened (it has another size, type or layout now): open it again");
+		compared = now;
 	}
 
 	/** {@link #read(long, long)}, showing the progress bar labeled with what. */

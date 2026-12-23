@@ -30,6 +30,7 @@ import ij.ImageStack;
 import ij.VirtualStack;
 import ij.io.FileInfo;
 import ij.io.FileSaver;
+import ij.plugin.ParallelFolderOpener;
 import ij.process.ShortProcessor;
 
 /**
@@ -222,6 +223,45 @@ public class OwnSourceTest {
 		File other = new File(dir, "g.tif");
 		save(imp, other, false);
 		assertSamePlanes("another file", planes(imp), open(other, false));
+	}
+
+	/** A folder's file is the same file under another name: a hard link to it, or what its symbolic link leads to. */
+	@Test
+	public void aFileOfAFolderIsNotEmptiedThroughALink() throws Exception {
+		File dir = tmp.newFolder("linked"), elsewhere = tmp.newFolder("elsewhere");
+		for (int i = 0; i < 5; i++) assertTrue(IJ.saveAsTiff(image(30, 20, i + 1), new File(dir, "f" + i + ".tif").getPath()));
+		List<File> targets = new ArrayList<File>();
+		try {
+			targets.add(Files.createLink(new File(elsewhere, "hard.tif").toPath(), new File(dir, "f3.tif").toPath()).toFile());
+		}
+		catch (IOException | UnsupportedOperationException e) {
+			// (not every file system has them)
+		}
+		File led = new File(elsewhere, "led to.tif");
+		assertTrue(IJ.saveAsTiff(image(30, 20, 2), led.getPath()));
+		try {
+			Files.createSymbolicLink(new File(dir, "f5.tif").toPath(), led.toPath());
+			targets.add(led);
+		}
+		catch (IOException | UnsupportedOperationException e) {
+			// (Windows lets few users make one)
+		}
+		ImagePlus folder = ParallelFolderOpener.open(dir.getPath(), "virtual", null);
+		assertTrue(folder.getStack().isVirtual());
+		VirtualStack plain = new VirtualStack(30, 20, null, dir.getPath() + File.separator);
+		for (String name : new java.util.TreeSet<String>(java.util.Arrays.asList(dir.list()))) plain.addSlice(name);
+		ImagePlus ofNames = new ImagePlus("folder", plain);
+		ofNames.setFileInfo(folder.getOriginalFileInfo());
+		for (ImagePlus imp : new ImagePlus[] { folder, ofNames }) {
+			// (the plugin leaves an image of ImageJ's to ImageJ's writer, which writes in place)
+			imp.getOriginalFileInfo().description = "ImageJ=1.54f\n";
+			for (File target : targets) assertRefused(imp.getStack().getClass() + ", " + target.getName(), imp, target, target, false);
+			File other = new File(elsewhere, "other.tif");
+			Files.write(other.toPath(), new byte[9]);
+			save(imp, other, false);
+			assertSamePlanes("another file", planes(imp), open(other, false));
+			assertTrue(other.delete());
+		}
 	}
 
 	/** Stacks that name no file, or one that is gone, are saved wherever asked. */

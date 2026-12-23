@@ -10,6 +10,7 @@ import static org.junit.Assert.assertTrue;
 
 import java.awt.EventQueue;
 import java.io.File;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -75,6 +76,74 @@ public class VirtualImageTest {
 		finally {
 			System.clearProperty(FORCE_VIRTUAL);
 		}
+	}
+
+	/**
+	 * A TIFF that changes while it is open as a virtual stack (one still being
+	 * written, cut short, or saved over): each plane is the file's, or fails.
+	 */
+	@Test
+	public void aFileThatChangesShowsNoWrongPlanes() throws Exception {
+		File f = new File(tmp.getRoot(), "changes.tif"), other = new File(tmp.getRoot(), "other.tif");
+		int planes = 6;
+		for (boolean oneBlock : new boolean[] { true, false }) {
+			TiffFixture.write(f, W, H, planes, 1, oneBlock);
+			byte[] whole = Files.readAllBytes(f.toPath());
+			// Cut short: the planes it still holds, none of the others
+			for (int kept : new int[] { 4, 1, 0 }) {
+				ParallelVirtualStack stack = planeByPlane(f, whole);
+				int length = whole.length - (planes - kept) * W * H * 2 + (kept > 0 ? 5 : -whole.length + planes * W * H * 2);
+				Files.write(f.toPath(), Arrays.copyOf(whole, length));
+				for (int n = 1; n <= planes; n++) assertPlane("cut to " + kept + ", one block: " + oneBlock, stack, n, n <= kept);
+				// and whole again
+				Files.write(f.toPath(), whole);
+				for (int n = 1; n <= planes; n++) assertPlane("whole again, one block: " + oneBlock, stack, n, true);
+			}
+			// Grown
+			ParallelVirtualStack grown = planeByPlane(f, whole);
+			assertPlane("before", grown, 1, true);
+			TiffFixture.write(f, W, H, planes + 3, 1, oneBlock);
+			for (int n = 1; n <= planes; n++) assertPlane("grown, one block: " + oneBlock, grown, n, true);
+			assertEquals(planes, grown.getSize());
+			// Saved over with images of another size or layout, with bytes enough for every plane
+			for (int[] size : new int[][] { { H, W }, { 2 * W, H }, { W + 3, H + 5 }, { W, H } }) {
+				for (boolean block : new boolean[] { true, false }) {
+					if (size[0] == W && size[1] == H && (block || !oneBlock)) continue;
+					ParallelVirtualStack stack = planeByPlane(f, whole);
+					assertPlane("before", stack, 1, true);
+					TiffFixture.write(other, size[0], size[1], 2 * planes, 1, block);
+					Files.write(f.toPath(), Files.readAllBytes(other.toPath()));
+					for (int n = 2; n <= planes; n++)
+						assertPlane("one block: " + oneBlock + ", saved over by " + size[0] + " x " + size[1] + ", one block: " + block, stack, n, false);
+				}
+			}
+		}
+		// A plane of an ImageJ file with one directory is where it was when more are added
+		ParallelVirtualStack first = planeByPlane(TiffFixture.write(f, W, H, 1, 1, true), Files.readAllBytes(f.toPath()));
+		TiffFixture.write(f, W, H, 4, 1, false);
+		assertPlane("a second directory", first, 1, true);
+	}
+
+	/** The file f with these bytes, as a virtual stack that reads each plane when it is asked for. */
+	private static ParallelVirtualStack planeByPlane(File f, byte[] bytes) throws Exception {
+		Files.write(f.toPath(), bytes);
+		ParallelVirtualStack stack = new ParallelVirtualStack(TiffImage.open(f.getPath()));
+		stack.setMaxBlockPlanes(1);
+		stack.setReadAhead(false);
+		return stack;
+	}
+
+	private static void assertPlane(String what, ParallelVirtualStack stack, int n, boolean reads) {
+		short[] p;
+		try {
+			p = (short[]) stack.getPixels(n);
+		}
+		catch (RuntimeException e) {
+			assertFalse(what + ", plane " + n + ": " + e, reads);
+			return;
+		}
+		assertTrue(what + ": plane " + n + " did not fail", reads);
+		assertArrayEquals(what + ", plane " + n, TiffFixture.plane(W, H, n - 1, 0), p);
 	}
 
 	private static short[] plane(ImagePlus imp, int n) {

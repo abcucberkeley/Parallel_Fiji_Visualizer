@@ -14,8 +14,11 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFileAttributes;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.swing.JFileChooser;
 
@@ -255,19 +258,34 @@ public class PWT {
 	/** Whether target is one of the files of a folder that the stack shows. */
 	private static boolean isFileOf(VirtualStack stack, File target) {
 		try {
-			String folder = stack.getDirectory(), last = null;
+			String folder = stack.getDirectory();
+			// (the slices of one file have one name: looked at once)
+			Set<String> names = new LinkedHashSet<String>();
 			for(int i = 1, n = stack.getSize(); folder != null && i <= n; i++) {
 				String name = stack.getFileName(i);
-				// (the slices of one file have one name: looked at once)
-				if(name == null || name.equals(last)) continue;
-				last = name;
-				if(name.equalsIgnoreCase(target.getName()) && isOrIsIn(new File(folder, name), target)) return true;
+				if(name != null && names.add(name) && name.equalsIgnoreCase(target.getName()) && isOrIsIn(new File(folder, name), target)) return true;
 			}
+			// Under another name it can be one of them too: through a link, symbolic or hard
+			String[] files = names.toArray(new String[0]);
+			AtomicBoolean same = new AtomicBoolean();
+			FolderPrefetch.lookUp(files.length, i -> {
+				if(!same.get() && isSame(new File(folder, files[i]), target)) same.set(true);
+			});
+			return same.get();
 		}
 		catch(RuntimeException e) {
 			// (a stack of no files has no names to give)
 		}
 		return false;
+	}
+
+	private static boolean isSame(File a, File b) {
+		try {
+			return Files.isSameFile(a.toPath(), b.toPath());
+		}
+		catch(IOException | RuntimeException e) {
+			return false; // (gone, or it cannot be looked at)
+		}
 	}
 
 	/** Whether target, which exists, is source or a folder that source is in, whatever way either is spelled. */

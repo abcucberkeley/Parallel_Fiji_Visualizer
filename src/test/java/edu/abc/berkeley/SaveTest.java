@@ -9,6 +9,8 @@ import static org.junit.Assert.fail;
 
 import java.io.File;
 
+import java.util.concurrent.CountDownLatch;
+
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -104,6 +106,38 @@ public class SaveTest {
 		finally {
 			imp.unlock();
 		}
+	}
+
+	/** While a long save runs, a second one is refused at once and closing the image returns at once: neither waits for it. */
+	@Test(timeout = 60000)
+	public void nothingWaitsForALongSave() throws Exception {
+		ImagePlus imp = stack(2);
+		CountDownLatch writing = new CountDownLatch(1), end = new CountDownLatch(1);
+		Thread save = Background.save(imp, "long", () -> {
+			writing.countDown();
+			try {
+				end.await();
+			}
+			catch (InterruptedException e) {
+				// ends
+			}
+		});
+		try {
+			writing.await();
+			boolean[] wrote = new boolean[1];
+			finish(Background.save(imp, "second", () -> wrote[0] = true));
+			assertFalse("saved an image in use", wrote[0]);
+			imp.setSlice(2);
+			imp.close();
+			imp.flush();
+			assertTrue("the save ended", save.isAlive());
+			assertNotNull("closing the image emptied it while it was saved", imp.getStack().getPixels(1));
+		}
+		finally {
+			end.countDown();
+		}
+		finish(save);
+		assertFalse("the image was left locked", imp.isLocked());
 	}
 
 	/** A save that fails (its error shown in a dialog) leaves the image unlocked. */

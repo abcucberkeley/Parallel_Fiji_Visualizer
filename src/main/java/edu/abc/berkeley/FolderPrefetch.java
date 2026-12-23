@@ -16,6 +16,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntConsumer;
 import java.util.function.IntPredicate;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import ij.IJ;
@@ -125,8 +126,8 @@ public final class FolderPrefetch implements AutoCloseable {
 	static volatile IntPredicate losesForTests = null;
 	/** For tests: called with each file's index as a reader opens it; what it throws fails the file. */
 	static volatile IntConsumer readsForTests = null;
-	/** For tests: whether the files count as being on a Mac's disk, or null to ask the system. */
-	static volatile Boolean macDiskForTests = null;
+	/** For tests: whether a file (its path) counts as being on a Mac's disk, or null to ask the system. */
+	static volatile Predicate<String> macDiskForTests = null;
 	/** For tests: no reader thread can be made any more. */
 	static volatile boolean noThreadsForTests = false;
 
@@ -229,7 +230,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			ours[i] = !"RoiSet.zip".equals(files[i]) && (PRT.isTiff(files[i]) || ZarrMetadata.isZarr(f));
 			if (ours[i] && !f.isDirectory()) stored[i] = f.length();
 		});
-		return start(paths, ours, stored, described, described != null ? Arrays.asList(files).indexOf(described.title) : -1, false, cores, maxHeap);
+		return start(paths, ours, stored, null, described, described != null ? Arrays.asList(files).indexOf(described.title) : -1, false, cores, maxHeap);
 	}
 
 	/**
@@ -247,17 +248,23 @@ public final class FolderPrefetch implements AutoCloseable {
 		if (paths.length < 3 || ImagePlus.getStaticGlobalCalibration() != null) return null;
 		final boolean[] ours = new boolean[paths.length];
 		final long[] stored = new long[paths.length];
+		final boolean[] mac = new boolean[paths.length];
 		lookUp(paths.length, i -> {
 			File f = new File(paths[i]);
 			ours[i] = true;
 			if (!f.isDirectory()) stored[i] = f.length();
+			mac[i] = onMacDisk(paths[i]);
 		});
-		return start(paths, ours, stored, null, -1, true, cores, maxHeap);
+		return start(paths, ours, stored, mac, null, -1, true, cores, maxHeap);
 	}
 
-	/** described is the file at index at (-1: of none, and it tells nothing). */
-	private static FolderPrefetch start(String[] paths, boolean[] ours, long[] stored, TiffImage described, int at, boolean list, int cores,
-		long maxHeap)
+	/**
+	 * described is the file at index at (-1: of none, and it tells nothing).
+	 * mac tells which files are on a Mac's disk, where most of them must be
+	 * for the list to count as there; null: the first file's folder tells.
+	 */
+	private static FolderPrefetch start(String[] paths, boolean[] ours, long[] stored, boolean[] mac, TiffImage described, int at, boolean list,
+		int cores, long maxHeap)
 	{
 		int count = 0;
 		for (boolean o : ours)
@@ -278,10 +285,13 @@ public final class FolderPrefetch implements AutoCloseable {
 		boolean tells = at >= 0 && ours[at];
 		long imageBytes = tells ? described.planeBytes() : 0;
 		long imageHeap = tells ? HeapFit.needed(described.planes(), described.bytesPerPlane()) : 0;
-		String first = null;
-		for (int i = 0; first == null; i++)
-			if (ours[i]) first = paths[i];
-		boolean macDisk = onMacDisk(first);
+		int onMac = 0, first = -1;
+		for (int i = 0; i < paths.length; i++) {
+			if (!ours[i]) continue;
+			if (first < 0) first = i;
+			if (mac != null && mac[i]) onMac++;
+		}
+		boolean macDisk = mac != null ? 2 * onMac > count : onMacDisk(paths[first]);
 		int few = fewReaders(size, cores, maxHeap), readers = readers(size, imageBytes, imageHeap, count, cores, maxHeap, macDisk && !list);
 		if (!list && Math.max(size, imageBytes) <= 1L << 20) readers = Math.max(few, Math.min(readers, count / FILES_EACH));
 		// (what a list's images hold shows later: see manyReaders. A short
@@ -317,7 +327,8 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * gone.)
 	 */
 	static boolean onMacDisk(String path) {
-		if (macDiskForTests != null) return macDiskForTests;
+		Predicate<String> test = macDiskForTests;
+		if (test != null) return test.test(path);
 		if (!System.getProperty("os.name", "").startsWith("Mac")) return false;
 		try {
 			return deviceType(path) == deviceType("/");

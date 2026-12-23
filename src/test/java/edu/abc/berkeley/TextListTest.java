@@ -12,6 +12,7 @@ import java.io.PrintStream;
 import java.io.RandomAccessFile;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -237,7 +238,7 @@ public class TextListTest {
 	@Test
 	public void aFileThatCannotBeOpened() throws Exception {
 		// (on a Mac's disk and up to 3 cores only two small files are read ahead)
-		FolderPrefetch.macDiskForTests = false;
+		FolderPrefetch.macDiskForTests = p -> false;
 		for (String kind : new String[] { "missing.tif", "missing.zarr", "text.tif" }) {
 			List<String> lines = new ArrayList<String>();
 			for (int k = 0; k < 20; k++)
@@ -292,6 +293,42 @@ public class TextListTest {
 			List<Boolean> virtual = virtual(assertSameAsOneAfterAnother(lines));
 			if (room == 0) assertFalse("room for none", virtual.contains(false) && !virtual.get(23));
 			else assertTrue(room + ": " + virtual, virtual.contains(true) && virtual.contains(false));
+		}
+	}
+
+	/**
+	 * An image that the heap has no room for even as a virtual stack ends the
+	 * import, as in 1.6.4: the images before it stay, and the error names it.
+	 */
+	@Test
+	public void anImageThereIsNoMemoryForAtAll() throws Exception {
+		for (int n : new int[] { 2, 12 }) { // (two files are not read ahead)
+			List<String> lines = new ArrayList<String>();
+			for (int k = 0; k < n; k++) {
+				int side = k == n / 2 ? 96 : 64;
+				lines.add(new File(tmp.getRoot(), n + "n" + k + ".tif").getPath());
+				new ParallelWriteNative().parallelWriteTiff(lines.get(k), new short[2][side * side], side, side, 2, 16);
+			}
+			// No plane of that image's size can be allocated
+			HeapFit.allocatedForTests = new ArrayList<WeakReference<Object>>() {
+				@Override
+				public boolean add(WeakReference<Object> plane) {
+					Object p = plane.get();
+					if (p instanceof short[] && ((short[]) p).length == 96 * 96) throw new OutOfMemoryError("Java heap space");
+					return true;
+				}
+			};
+			Shown s;
+			try {
+				s = imported(lines);
+			}
+			finally {
+				HeapFit.allocatedForTests = null;
+			}
+			assertEquals("images", n / 2, s.images.size());
+			for (int k = 0; k < n / 2; k++) assertEquals(new File(lines.get(k)).getName(), s.images.get(k).getTitle());
+			assertNotNull("no error", s.thrown);
+			assertTrue(s.thrown, s.thrown.contains(lines.get(n / 2) + " was not opened: Fiji's memory is full."));
 		}
 	}
 

@@ -524,7 +524,7 @@ public class ParallelFolderOpener implements PlugIn {
 						if (useInfo(info))
 							label += "\n" + info;
 					} else if (imp.getStackSize()>0) {
-						String sliceLabel = imp.getStack().getSliceLabel(1);
+						String sliceLabel = sliceLabel(imp, imp.getStack(), 1);
 						if (useInfo(sliceLabel))
 							label =  sliceLabel;
 					}
@@ -551,18 +551,22 @@ public class ParallelFolderOpener implements PlugIn {
 					else
 						((VirtualStack)stack).addSlice(files[i]);
 				} else {
+					// PFV: the plane a file's virtual stack shows (null: the file is in memory)
+					ImageProcessor shown = inputStack instanceof ParallelVirtualStack ? imp.getProcessor() : null;
 					for (int slice=1; slice<=stackSize; slice++) {
 						int bitDepth2 = imp.getBitDepth();
 						String label2 = label;
 						ImageProcessor ip = null;
 						if (stackSize>1) {
-							String sliceLabel = inputStack.getSliceLabel(slice);
+							String sliceLabel = sliceLabel(imp, inputStack, slice);
 							if (sliceLabel!=null && sliceLabel.length()<=15)
 								label2 += ":"+sliceLabel;
 							else if (label2!=null && !label2.equals(""))
 								label2 += ":"+slice;
 						}
 						ip = inputStack.getProcessor(slice);
+						if (shown!=null)
+							showAsInMemory(ip, shown);
 						if (convertToRGB) {
 							ip = ip.convertToRGB();
 							bitDepth2 = 24;
@@ -732,6 +736,31 @@ public class ParallelFolderOpener implements PlugIn {
 		}
 	}
 	
+	/**
+	 * PFV: the label the image's slice has when the image is in memory. A file
+	 * that opened as a virtual stack for want of memory has the labels only in
+	 * its description, as ParallelVirtualStack keeps none.
+	 */
+	private static String sliceLabel(ImagePlus imp, ImageStack stack, int slice) {
+		if (!(stack instanceof ParallelVirtualStack)) return stack.getSliceLabel(slice);
+		FileInfo info = imp.getOriginalFileInfo();
+		String[] labels = info!=null ? info.sliceLabels : null;
+		return labels!=null && labels.length<=stack.getSize() && slice<=labels.length ? labels[slice-1] : null;
+	}
+
+	/**
+	 * PFV: gives a virtual stack's plane what ImageJ's stack in memory gives
+	 * each of its planes: the display range and calibration table of the plane
+	 * the image shows. (The folder's range, and its conversions to another
+	 * type, go by them.)
+	 */
+	private static void showAsInMemory(ImageProcessor ip, ImageProcessor shown) {
+		if (!(ip instanceof ColorProcessor))
+			ip.setMinAndMax(shown.getMin(), shown.getMax());
+		if (shown.getCalibrationTable()!=null)
+			ip.setCalibrationTable(shown.getCalibrationTable());
+	}
+
 	private void openAsSeparateImages(ImagePlus imp) {
 		VirtualStack stack = (VirtualStack)imp.getStack();
 		String dir = stack.getDirectory();

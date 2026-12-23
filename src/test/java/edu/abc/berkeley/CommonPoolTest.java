@@ -109,6 +109,59 @@ public class CommonPoolTest {
 		assertTrue(helper.ended());
 	}
 
+	/**
+	 * A thread can also lose the helper's end and live on (a task of another
+	 * plugin that joined and caught the error, a thread that is not the
+	 * pool's): the caller does not wait for it. One still at work it does.
+	 */
+	@Test(timeout = 60000)
+	public void aLivingThreadsLostWorkIsOver() throws Exception {
+		long before = HeapFit.stackNanos;
+		HeapFit.stackNanos = 20_000_000L;
+		CountDownLatch begun = new CountDownLatch(1), over = new CountDownLatch(1);
+		Thread worker = new Thread(() -> {
+			HeapFit.Helper h = new HeapFit.Helper(() -> begun.countDown(), Thread.currentThread());
+			h.compute();
+			try {
+				over.await();
+			}
+			catch (InterruptedException e) {
+				// ends
+			}
+		});
+		try {
+			worker.start();
+			begun.await();
+			// Begun by the worker, which is at something else by now and will never say that it is done
+			HeapFit.Helper lost = new HeapFit.Helper(() -> { }, Thread.currentThread());
+			lost.by = worker;
+			assertFalse("the thread lives", lost.ended());
+			assertFalse("interrupted", lost.await());
+
+			// At work through many looks at its stack
+			AtomicBoolean done = new AtomicBoolean();
+			HeapFit.Helper busy = new HeapFit.Helper(() -> {
+				try {
+					Thread.sleep(500);
+				}
+				catch (InterruptedException e) {
+					throw new RuntimeException(e);
+				}
+				done.set(true);
+			}, Thread.currentThread());
+			Thread works = new Thread(() -> busy.compute());
+			works.start();
+			while (busy.by == null) Thread.yield();
+			Thread.currentThread().interrupt();
+			assertTrue("the interrupt was not told", busy.await());
+			assertTrue("not waited for", done.get());
+		}
+		finally {
+			HeapFit.stackNanos = before;
+			over.countDown();
+		}
+	}
+
 	/** What fails in a helper or the caller is thrown once the others are done; an interrupt is kept. */
 	@Test(timeout = 60000)
 	public void failuresAndInterruptsReachTheCaller() {

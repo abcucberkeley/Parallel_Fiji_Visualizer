@@ -49,13 +49,22 @@ public class IFTL {
 			for (int i = 0; i < image.length; i++) {
 				String line = lines.get(i);
 				if (!image[i]) IJ.log(line + " is not a TIFF file (.tif or .tiff) or a Zarr folder; skipped.");
-				else if (prefetch != null) {
-					ProgressEstimator.batchItem(taken + 1);
-					ImagePlus imp = prefetch.take(taken++);
-					imp.show();
+				else {
+					try {
+						if (prefetch != null) {
+							ProgressEstimator.batchItem(taken + 1);
+							ImagePlus imp = prefetch.take(taken++);
+							imp.show();
+						}
+						else if (PRT.isTiff(line)) new PRT(line);
+						else new PRZ(line);
+					}
+					catch (OutOfMemoryError e) {
+						// Not even as a virtual stack: the import ends here, the images before it stay
+						throw new RuntimeException(line + " was not opened: Fiji's memory is full.\n"
+							+ "The list's images before it are open, those after it are not. Close images, and import the rest", e);
+					}
 				}
-				else if (PRT.isTiff(line)) new PRT(line);
-				else new PRZ(line);
 			}
 		}
 		finally {

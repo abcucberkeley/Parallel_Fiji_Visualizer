@@ -428,7 +428,7 @@ public final class HeapFit {
 	/** Guards collector. */
 	private static final Object RATIO = new Object();
 	/**
-	 * The thread that runs collectKeepingTheHeap (the flag MaxHeapFreeRatio may
+	 * The thread that runs a Collector (the flag MaxHeapFreeRatio may
 	 * not be the user's then), or null. With the heap full the JVM can end
 	 * compiled methods without running their finally blocks
 	 * ("OutOfMemoryError: failed reallocation of scalar replaced objects"), so
@@ -444,6 +444,8 @@ public final class HeapFit {
 	private static volatile String notSetBack = null;
 	/** Counts G1's full collections; null where System.gc() does not run one, or that cannot be told. */
 	static final GarbageCollectorMXBean FULL = fullCollections();
+	/** Where collections are not counted: when the last one that System.gc() returned from was asked for. */
+	private static volatile long uncounted = System.nanoTime();
 	/**
 	 * How long a collection that the JVM does not run is asked for again, and
 	 * the time between the tries; and how long a call waits at most, also for
@@ -469,42 +471,49 @@ public final class HeapFit {
 	 * and the callers wait for the count, two seconds at most: what fits only
 	 * after a collection then does not. Threads that ask at once share a
 	 * collection: any that ran since a thread asked has seen its garbage.
+	 * <p>
+	 * Other collectors' collections are not counted, and the flag is not
+	 * theirs. System.gc() is called once, on the thread of its own too: Java
+	 * 21's parallel and serial collectors do not return either while critical
+	 * sections overlap, and the caller may be ImageJ's event thread.
 	 */
 	public static void collect() {
-		if (FULL == null) System.gc();
-		else {
-			long asked = System.nanoTime(), before = FULL.getCollectionCount();
-			Thread mine = null;
-			boolean interrupted = false, noThread = false;
-			// Not a java.util.concurrent lock: waiting for one allocates, and the heap may be full
-			synchronized (RATIO) {
-				for (;;) {
-					boolean collecting = collector != null && collector.isAlive(), ran = FULL.getCollectionCount() != before;
-					long waited = System.nanoTime() - asked;
-					// Its own thread has the flag to set back yet
-					if (ran && !(collecting && collector == mine) || waited >= WAIT_NANOS) break;
-					if (!collecting) {
-						if (waited >= ASK_NANOS) break;
-						mine = startCollector();
-						noThread = mine == null;
-						if (noThread) break;
-						collector = mine;
-					}
-					try {
-						RATIO.wait(10);
-					}
-					catch (InterruptedException e) {
-						interrupted = true;
-					}
+		long asked = System.nanoTime(), before = FULL == null ? 0 : FULL.getCollectionCount();
+		Thread mine = null;
+		boolean interrupted = false, noThread = false;
+		// Not a java.util.concurrent lock: waiting for one allocates, and the heap may be full
+		synchronized (RATIO) {
+			for (;;) {
+				boolean collecting = collector != null && collector.isAlive();
+				boolean ran = FULL == null ? uncounted - asked >= 0 : FULL.getCollectionCount() != before;
+				long waited = System.nanoTime() - asked;
+				// Its own thread has the flag to set back yet
+				if (ran && !(collecting && collector == mine) || waited >= WAIT_NANOS) break;
+				if (!collecting) {
+					// (not counted: another caller's, asked for before, may have taken this long)
+					if (FULL != null && waited >= ASK_NANOS) break;
+					mine = startCollector();
+					noThread = mine == null;
+					if (noThread) break;
+					collector = mine;
+				}
+				try {
+					RATIO.wait(10);
+				}
+				catch (InterruptedException e) {
+					interrupted = true;
 				}
 			}
-			if (noThread) System.gc();
-			if (interrupted) Thread.currentThread().interrupt();
 		}
+		if (noThread) System.gc();
+		if (interrupted) Thread.currentThread().interrupt();
 		settle();
 	}
 
-	/** Runs collectKeepingTheHeap once. (Not a lambda: one first linked with the heap full fails for good.) */
+	/**
+	 * Runs collectKeepingTheHeap once, or where collections are not counted,
+	 * System.gc(). (Not a lambda: one first linked with the heap full fails for good.)
+	 */
 	private static final class Collector extends Thread {
 		Collector() {
 			super("PFV collection");
@@ -514,7 +523,12 @@ public final class HeapFit {
 		@Override
 		public void run() {
 			try {
-				collectKeepingTheHeap(System.nanoTime(), FULL.getCollectionCount());
+				long now = System.nanoTime();
+				if (FULL != null) collectKeepingTheHeap(now, FULL.getCollectionCount());
+				else {
+					gc();
+					uncounted = now;
+				}
 			}
 			catch (OutOfMemoryError e) {
 				// the callers see whether a collection ran
@@ -528,6 +542,13 @@ public final class HeapFit {
 				}
 			}
 		}
+	}
+
+	/** System.gc(), or what a test runs in its place. */
+	private static void gc() {
+		Runnable test = gcForTests;
+		if (test != null) test.run();
+		else System.gc();
 	}
 
 	/** A Collector, started, or null when there is no thread to be had. RATIO held. */
@@ -555,9 +576,7 @@ public final class HeapFit {
 				setVmOption(MAX_FREE, "100");
 			}
 			for (;;) {
-				Runnable gc = gcForTests;
-				if (gc != null) gc.run();
-				else System.gc();
+				gc();
 				if (FULL.getCollectionCount() != before || System.nanoTime() - asked > ASK_NANOS) break;
 				LockSupport.parkNanos(PARK_NANOS);
 			}
@@ -802,6 +821,43 @@ public final class HeapFit {
 		boolean ended() {
 			return done || isDone() || !by.isAlive();
 		}
+
+		/**
+		 * Whether the thread that began the work has left it, also where Java
+		 * dropped its end and the thread lives on (what it ran the helper from
+		 * may catch the error: a task that joins others, or a thread that is
+		 * not the pool's). Such a thread is not the plugin's and cannot note
+		 * what it does next, as FolderPrefetch's readers do, but its stack
+		 * tells: by is set inside compute, which is on it until the work is
+		 * over. The stack is asked for at a safepoint: not at every look.
+		 */
+		private boolean left() {
+			try {
+				StackTraceElement[] stack = by.getStackTrace();
+				for (StackTraceElement e : stack)
+					if (e.getMethodName().equals("compute") && e.getClassName().equals(Helper.class.getName())) return false;
+				// (none is given of a thread that has ended, or that could not be asked)
+				return stack.length > 0;
+			}
+			catch (OutOfMemoryError | SecurityException e) {
+				return false; // at a later look
+			}
+		}
+
+		/** Waits until the work, which was begun, is over; returns whether the calling thread was interrupted meanwhile. */
+		boolean await() {
+			boolean interrupted = false;
+			long asked = System.nanoTime();
+			while (!ended()) {
+				LockSupport.parkNanos(LOOK_NANOS);
+				// (an interrupted thread does not park)
+				if (Thread.interrupted()) interrupted = true;
+				if (System.nanoTime() - asked < stackNanos) continue;
+				if (left()) break;
+				asked = System.nanoTime();
+			}
+			return interrupted;
+		}
 	}
 
 	/**
@@ -813,6 +869,8 @@ public final class HeapFit {
 
 	/** How long fromAllCores waits before it looks at the helpers again, unless one wakes it. */
 	private static final long LOOK_NANOS = 10_000_000L;
+	/** How long before it looks at the stack of a helper's thread, and between two such looks (settable for tests). */
+	static volatile long stackNanos = 1_000_000_000L;
 
 	/**
 	 * Runs work, which shares out its planes itself, on this thread and on
@@ -857,11 +915,7 @@ public final class HeapFit {
 		boolean interrupted = false;
 		for (Helper h : helpers) {
 			if (h == null) continue;
-			while (!h.ended()) {
-				LockSupport.parkNanos(LOOK_NANOS);
-				// (an interrupted thread does not park)
-				if (Thread.interrupted()) interrupted = true;
-			}
+			if (h.await()) interrupted = true;
 			if (failure == null) failure = h.failure;
 		}
 		if (interrupted) Thread.currentThread().interrupt();

@@ -909,6 +909,71 @@ public class MemoryFallbackTest {
 	}
 
 	/**
+	 * With a collector whose collections are not counted (Java 8's default, and a small computer's), a System.gc()
+	 * that does not return is not waited for either (Java 21's of these does not while critical sections overlap),
+	 * and each thread's garbage is gone when its call returns.
+	 */
+	@Test
+	public void collectionsThatAreNotCountedAreNotWaitedForLongEither() throws Exception {
+		List<String> command = new ArrayList<String>(Arrays.asList(new File(System.getProperty("java.home"), "bin/java").getPath(),
+			"-Xmx128m", "-XX:+UseParallelGC", "-Djava.awt.headless=true", "-cp", System.getProperty("java.class.path"), Uncounted.class.getName()));
+		File log = new File(tmp.getRoot(), "uncounted.log");
+		Process child = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log).start();
+		boolean ended = child.waitFor(120, TimeUnit.SECONDS);
+		if (!ended) child.destroyForcibly().waitFor();
+		String out = new String(java.nio.file.Files.readAllBytes(log.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+		assertTrue("did not end in 120 s:\n" + out, ended);
+		assertEquals(out, 0, child.exitValue());
+	}
+
+	/** The Java process of the test above. */
+	public static final class Uncounted {
+		public static void main(String[] args) throws Exception {
+			assertNull("collections are counted", HeapFit.FULL);
+			// Several at once: each finds its own garbage gone
+			List<Throwable> failed = Collections.synchronizedList(new ArrayList<Throwable>());
+			Thread[] threads = new Thread[6];
+			for (int t = 0; t < threads.length; t++) {
+				threads[t] = new Thread(() -> {
+					try {
+						for (int i = 0; i < 20; i++) {
+							WeakReference<Object> mine = new WeakReference<Object>(new byte[100_000]);
+							HeapFit.collect();
+							assertNull("garbage left", mine.get());
+						}
+					}
+					catch (Throwable e) {
+						failed.add(e);
+					}
+				});
+				threads[t].start();
+			}
+			for (Thread t : threads) t.join();
+			assertEquals(new ArrayList<Throwable>(), failed);
+			CountDownLatch returns = new CountDownLatch(1);
+			AtomicInteger calls = new AtomicInteger();
+			HeapFit.gcForTests = () -> {
+				calls.incrementAndGet();
+				try {
+					returns.await();
+				}
+				catch (InterruptedException e) {
+					// the test is over
+				}
+			};
+			HeapFit.collect();
+			HeapFit.collect();
+			assertEquals("calls of a System.gc() that does not return", 1, calls.get());
+			HeapFit.gcForTests = null;
+			returns.countDown();
+			WeakReference<Object> dropped = new WeakReference<Object>(new byte[100]);
+			HeapFit.collect();
+			assertNull("nothing collected afterwards", dropped.get());
+			System.exit(0);
+		}
+	}
+
+	/**
 	 * With the heap full the JVM can end a compiled method without running its finally blocks. A collection cut
 	 * short so costs the session nothing: its thread has ended, the next collection takes over, and the flag gets
 	 * the user's value back, not the plugin's 100.
