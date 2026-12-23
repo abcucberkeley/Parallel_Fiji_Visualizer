@@ -58,7 +58,7 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 ```
 
 - Close the window, or quit Fiji, to stop it. Only the window needs a display: under `--headless`, the
-  `run(...)` above fails with a `HeadlessException`; scripts that call the readers work.
+  `run(...)` above fails with a `HeadlessException` (Fiji still exits 0); scripts that call the readers work.
 - Messages (an image opened as a virtual stack and why, files skipped or ending early) go to ImageJ's Log
   window; errors of the window's opens and saves show in a dialog.
   Settings, and learned read and write speeds (`pfv.rate2.*`), are kept in ImageJ's preferences.
@@ -72,11 +72,12 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
   opens the files and Zarr folders listed in a text file, one per line. "Zarr axis order" sets the order
   of unnamed Zarr axes.
 - **Macros** can only open the window (`run(...)` above) and set the axis order:
-  `call("ij.Prefs.set", "pfv.zarrAxisOrder", "tzyxc");` (under `--headless` it lasts for that run only: no
-  preferences file is written). Opening or saving a given path from a macro is not offered.
+  `call("ij.Prefs.set", "pfv.zarrAxisOrder", "tzyxc");` (under `--headless`,
+  for that run only). Opening or saving a given path from a macro is not offered.
 - **Scripts** (Groovy, Jython and the like in Fiji, also under `--headless`) can call the readers in the
   package `edu.abc.berkeley`: `new PRT(path, false).getImp()` opens a TIFF (as `pfv_check.groovy` above) and
-  `new PRZ(path, false).getImp()` a Zarr folder; `true` also shows the image. Saving is only through the window.
+  `new PRZ(path, false).getImp()` a Zarr folder; `true` also shows the image;
+  `ij.plugin.ParallelFolderOpener.open(path, null)` a folder. Saving is only through the window.
 - `PRZ(path, startX, startY, startZ, endX, endY, endZ, show)` reads a window: X is the rows (y) and Y the
   columns (x), ends are exclusive, and -1 means the end of the image. Every channel and time point is read.
 - Unnamed Zarr axes are guessed (`README.md`, "Opening Zarr"): Zarr v2 in MATLAB's order (y, x, z, c, t),
@@ -91,22 +92,24 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 | Name | Effect |
 |---|---|
 | `pfv.zarrAxisOrder` | ImageJ preference: axis orders for unnamed Zarr arrays, e.g. `yxz, tzyxc`; default `Auto` (guess) |
-| `-Dpfv.tiffReadAhead=false` | Java system property: no reading ahead of large TIFFs (default: on) |
-| `-Dpfv.forceVirtual=true` | Java system property: every image opens as a virtual stack (the tests use it) |
-| `-Dpfv.folderReaders=<n>` | Java system property: files of a folder read at once (default: by size and count; 1: none ahead) |
-| `-Dpfv.natives.dir=<folder>` | Java system property: load the native libraries from that folder instead of the jar |
+| `-Dpfv.tiffReadAhead=false` | no reading ahead of large TIFFs (default: on) |
+| `-Dpfv.forceVirtual=true` | every image but a folder's opens as a virtual stack |
+| `-Dpfv.folderReaders=<n>` | files of a folder or list read at once (default: by size and count; 1: none ahead) |
+| `-Dpfv.natives.dir=<folder>` | load the native libraries from that folder instead of the jar |
 | `-Dpfv.requireNatives=true` | tests: a test that needs the natives fails instead of skipping when they cannot load; `-Pnative` sets it |
 | `-Dnative.build.dir=<folder>` | Maven property: where the CMake build tree goes (default `target/native-build`) |
 | `PFV_TIMING` | any value: timing lines of the reads and writes on standard error |
+
+Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`.
 
 ### Threads and memory
 
 - Native reads and writes use OpenMP: OpenMP's default thread count, every core unless `OMP_NUM_THREADS` was
   set when Fiji started. A TIFF read uses at most about one thread per MiB it reads, so small reads use fewer.
 - Opening a folder reads up to 8 files at once (at most half the cores). Of small files it reads more after about 16:
-  up to 64 of up to 1 MB (twice the cores, at most one for 8 files; not on a Mac's disk), 8 to 32 of up to 16 MB (one
+  32 to 64 of up to 1 MB (twice the cores, at most one for 8 files; not on a Mac's disk), 8 to 32 of up to 16 MB (one
   per core), fewer when those read ahead would pass 4 GiB or an eighth of the heap. Each reader thread's OpenMP count
-  is cores ÷ readers, at least 1, whatever `OMP_NUM_THREADS` says. Entries are looked up 16 at a time.
+  is cores ÷ readers, at least 1, whatever `OMP_NUM_THREADS` says.
 - A text list's files are read so too (no limit by 8), after the first two, and shown in the list's order; one at a
   time while they are big, once the heap is nearly full, and while ImageJ has a global calibration.
 - An image that does not fit in Fiji's memory opens as a virtual stack, read a block of planes at a time; one
@@ -130,7 +133,7 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
   `ImageJTiffWriter`, or ImageJ's `FileSaver` under 512 MB), and RGB cannot be saved as Zarr. Complex Zarr arrays do not open.
   Intel Macs are not supported. A jar built from a clone holds the natives of its own system only.
 - Saves write under a temporary name next to the chosen one and rename it when complete, except these: ImageJ's
-  format (above) goes straight to the chosen file, and Save as Zarr into a folder that already holds an array
+  format (above) goes straight to the chosen file, and Save as Zarr into a folder that is not empty
   writes in place, so a failed save leaves it partly overwritten. Both refuse a virtual stack's own source.
 - A missing or unloadable native library raises `UnsatisfiedLinkError` with what was looked for and where.
 - An ImageJ stack whose file is shorter than its slices (`images=` in its description) opens the slices the file
@@ -181,11 +184,11 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 
 - A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the
   suite passes with `-Pnative`. There is no linter or formatter: keep the surrounding code's style.
-- The suite needs no display; unset `DISPLAY` when running it remotely (an unreachable X server fails 6 tests).
+- The suite needs no display; unset `DISPLAY` when running it remotely (an unreachable X server fails tests).
 - Without `-Pnative` the Java-only tests run and those that need the natives skip (143 run, 66 of them skipped,
   on Linux); `-Dpfv.requireNatives=true` makes the latter fail instead. Commits still need the `-Pnative` suite.
 - CI checks the staged natives after zipping them: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
-  then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (and the other checks in `.github/scripts/`).
+  then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (the others, with their arguments: `tests.yml`).
 
 ### Tests that CI does not run
 

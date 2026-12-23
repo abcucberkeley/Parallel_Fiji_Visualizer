@@ -50,8 +50,9 @@ plugin opens:
 Axis names come from the metadata: Zarr v3 `dimension_names`, xarray's
 `_ARRAY_DIMENSIONS`, or the OME-Zarr axes. Arrays without names are read as:
 - **Zarr v2:** MATLAB's order (y, x, z, c, t), as PetaKit5D and this plugin
-  write them. Chunks of 1 on the first axes mean NumPy's order (t, c, z, y, x)
-  instead, and so does C storage order for 4D and 5D arrays.
+  write them. A chunk size of 1 on the first axis but not on the last means
+  NumPy's order (t, c, z, y, x) instead. When the chunks do not tell, so does C
+  storage order for 4D and 5D arrays.
 - **Zarr v3:** (t, z, y, x, c), or (t, c, z, y, x) when the last axis is longer than 8,
   so arrays with more than 8 channels last need their axis names (or the
   **Zarr axis order** below).
