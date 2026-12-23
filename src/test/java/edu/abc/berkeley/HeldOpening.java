@@ -75,9 +75,9 @@ final class HeldOpening {
 			if (fails != null) throw (RuntimeException) fails;
 		};
 		opened = later(() -> open(path));
-		for (int k = 0; !shown.isDone() && k < 400; k++) {
+		for (int k = 0; !shown.isDone() && k < 10000; k++) {
 			if (opened.isDone()) throw new AssertionError("not opened with its first plane: " + within(opened, 1));
-			Thread.sleep(50);
+			Thread.sleep(2);
 		}
 		imp = shown.get(1, TimeUnit.SECONDS);
 		settle();

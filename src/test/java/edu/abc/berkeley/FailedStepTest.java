@@ -83,12 +83,7 @@ public class FailedStepTest {
 	public void listen() throws Exception {
 		assumeTrue("(with a display, made without its constructor, a window would be drawn)", GraphicsEnvironment.isHeadless());
 		assumeTrue(IJ.getInstance() == null);
-		// The commands of the keys, which ImageJ finds by its menus (none without a display)
-		commands = Menus.getCommands();
-		Hashtable<String, String> table = new Hashtable<String, String>();
-		table.put("Next Slice [>]", "ij.plugin.Animator(\"next\")");
-		table.put("Previous Slice [<]", "ij.plugin.Animator(\"previous\")");
-		set(Menus.class, null, "pluginsTable", table);
+		commands = keys();
 		System.setOut(new PrintStream(said, true));
 		System.setErr(new PrintStream(new ByteArrayOutputStream(), true));
 		handler = Thread.getDefaultUncaughtExceptionHandler();
@@ -104,25 +99,28 @@ public class FailedStepTest {
 		HeldOpening.asOutsideTests();
 		set(Menus.class, null, "pluginsTable", commands);
 		IJ.setKeyUp(IJ.ALL_KEYS);
-		if (window == null) return;
-		set(StackWindow.class, window, "done", true);
-		synchronized (window) {
-			window.notify();
-		}
-		slider.join(5000);
-		windows().clear();
-		WindowManager.setTempCurrentImage(null);
+		if (window != null) end(window);
 	}
 
 	// --- The window ---
 
-	private static Field field(Class<?> c, String name) throws Exception {
+	/** The commands of the keys and the wheel, which ImageJ finds by its menus (none without a display); those that were there. */
+	static Hashtable<?, ?> keys() throws Exception {
+		Hashtable<?, ?> before = Menus.getCommands();
+		Hashtable<String, String> table = new Hashtable<String, String>();
+		table.put("Next Slice [>]", "ij.plugin.Animator(\"next\")");
+		table.put("Previous Slice [<]", "ij.plugin.Animator(\"previous\")");
+		set(Menus.class, null, "pluginsTable", table);
+		return before;
+	}
+
+	static Field field(Class<?> c, String name) throws Exception {
 		Field f = c.getDeclaredField(name);
 		f.setAccessible(true);
 		return f;
 	}
 
-	private static void set(Class<?> c, Object o, String name, Object value) throws Exception {
+	static void set(Class<?> c, Object o, String name, Object value) throws Exception {
 		field(c, name).set(o, value);
 	}
 
@@ -131,7 +129,7 @@ public class FailedStepTest {
 		return (Vector<Object>) field(WindowManager.class, "imageList").get(null);
 	}
 
-	private static <T> T bare(Class<T> c) throws Exception {
+	static <T> T bare(Class<T> c) throws Exception {
 		Class<?> unsafe = Class.forName("sun.misc.Unsafe");
 		return c.cast(unsafe.getMethod("allocateInstance", Class.class).invoke(field(unsafe, "theUnsafe").get(null), c));
 	}
@@ -147,8 +145,13 @@ public class FailedStepTest {
 
 	/** Shows imp in a window of ImageJ's class, with the thread that follows its sliders. */
 	private void show(ImagePlus imp) throws Exception {
+		window = windowOf(imp);
+		slider = (Thread) field(StackWindow.class, "thread").get(window);
+	}
+
+	static StackWindow windowOf(ImagePlus imp) throws Exception {
 		boolean hyper = imp.getOpenAsHyperStack();
-		window = bare(QuietWindow.class);
+		StackWindow window = bare(QuietWindow.class);
 		set(ImageWindow.class, window, "imp", imp);
 		QuietCanvas canvas = bare(QuietCanvas.class);
 		set(ij.gui.ImageCanvas.class, canvas, "srcRect", new Rectangle(W, H));
@@ -160,15 +163,27 @@ public class FailedStepTest {
 		set(StackWindow.class, window, "hyperStack", hyper);
 		for (String at : new String[] { "c", "z", "t" }) set(StackWindow.class, window, at, 1);
 		if (c > 1) set(StackWindow.class, window, "cSelector", slider(c));
-		set(StackWindow.class, window, "zSelector", slider(z));
+		if (z > 1) set(StackWindow.class, window, "zSelector", slider(z));
 		if (t > 1) set(StackWindow.class, window, "tSelector", slider(t));
 		set(ImagePlus.class, imp, "win", window);
 		windows().add(window);
 		WindowManager.setTempCurrentImage(imp);
-		slider = new Thread(window, "zSelector");
+		Thread slider = new Thread(window, "zSelector");
 		set(StackWindow.class, window, "thread", slider);
 		slider.start();
 		until(() -> slider.getState() == Thread.State.WAITING);
+		return window;
+	}
+
+	/** Ends the window's thread. */
+	static void end(StackWindow window) throws Exception {
+		set(StackWindow.class, window, "done", true);
+		synchronized (window) {
+			window.notify();
+		}
+		((Thread) field(StackWindow.class, "thread").get(window)).join(5000);
+		windows().clear();
+		WindowManager.setTempCurrentImage(null);
 	}
 
 	/** The window's drawing, for which there is no display. */
@@ -202,11 +217,11 @@ public class FailedStepTest {
 		@Override public int getMaximum() { return last + 1; }
 	}
 
-	private interface Condition {
+	interface Condition {
 		boolean holds() throws Exception;
 	}
 
-	private static boolean until(Condition c) throws Exception {
+	static boolean until(Condition c) throws Exception {
 		for (long end = System.nanoTime() + 5000000000L; System.nanoTime() < end; Thread.sleep(2))
 			if (c.holds()) return true;
 		return false;
@@ -224,7 +239,11 @@ public class FailedStepTest {
 
 	private void pull(char axis, int to) throws Exception {
 		assertTrue("the slider's thread has ended", slider.isAlive());
-		ScrollbarWithLabel s = selector(axis);
+		moved(window, selector(axis), to);
+	}
+
+	/** What ImageJ's scrollbar tells its window when it is moved. */
+	static void moved(StackWindow window, ScrollbarWithLabel s, int to) throws Exception {
 		s.setValue(to);
 		window.adjustmentValueChanged(new AdjustmentEvent(bare(QuietBar.class), 0, AdjustmentEvent.TRACK, to) {
 			@Override public Object getSource() { return s; }
@@ -232,7 +251,7 @@ public class FailedStepTest {
 	}
 
 	/** Whether the thread is in a step, where it may wait too (for a lock, or a read). */
-	private static boolean steps(Thread t) {
+	static boolean steps(Thread t) {
 		for (StackTraceElement e : t.getStackTrace()) if (e.getMethodName().equals("setSlice")) return true;
 		return false;
 	}
@@ -250,6 +269,10 @@ public class FailedStepTest {
 	}
 
 	private void tick(int ticks) throws Exception {
+		tick(window, ticks);
+	}
+
+	static void tick(StackWindow window, int ticks) throws Exception {
 		Canvas under = new Canvas();
 		// (an image shown while it is read has its own listener there)
 		MouseWheelListener[] its = window.getMouseWheelListeners();

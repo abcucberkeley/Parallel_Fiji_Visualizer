@@ -798,12 +798,15 @@ final class Opening implements ProgressEstimator.Follower {
 
 		@Override
 		public void setSlice(int n) {
-			Steps s = steps;
-			if (s == null || !s.to(n)) super.setSlice(n);
+			Steps.slide(this, n, slice -> {
+				Steps s = steps;
+				if (s == null || !s.to(slice)) super.setSlice(slice);
+			});
 		}
 
 		@Override
 		public int getCurrentSlice() {
+			if (Steps.asksInVain(steps)) return 0;
 			int n = Steps.ahead(steps);
 			return n > 0 ? n : super.getCurrentSlice();
 		}
@@ -950,12 +953,15 @@ final class Opening implements ProgressEstimator.Follower {
 
 		@Override
 		public void setSlice(int n) {
-			Steps s = steps;
-			if (s == null || !s.to(n)) super.setSlice(n);
+			Steps.slide(this, n, slice -> {
+				Steps s = steps;
+				if (s == null || !s.to(slice)) super.setSlice(slice);
+			});
 		}
 
 		@Override
 		public int getCurrentSlice() {
+			if (Steps.asksInVain(steps)) return 0;
 			int n = Steps.ahead(steps);
 			return n > 0 ? n : super.getCurrentSlice();
 		}
@@ -1043,6 +1049,8 @@ final class Opening implements ProgressEstimator.Follower {
 		private int underWay, making;
 		/** Steps refused that wait for the unlock: the image keeps this until they are over (guarded by this). */
 		private int waiting;
+		/** The steps asked for so far, where the last of them leads, and the latest that was made (guarded by this). */
+		private int asked, leads, latest;
 		/** How often the image has been locked, and that as the wheel's last tick began (guarded by this). */
 		private int locks, locksAtTick;
 		/** The read is over. */
@@ -1056,6 +1064,7 @@ final class Opening implements ProgressEstimator.Follower {
 		private int target;
 		/** How often the image had been locked as the tick to it began. */
 		private int targetLocks;
+		private int targetAsked;
 		/** Whether the event thread is in ImageJ's code for the wheel (guarded by this). */
 		private boolean inWheel;
 		/** Whether ImageJ saves the image, which then outlives its window. */
@@ -1082,6 +1091,11 @@ final class Opening implements ProgressEstimator.Follower {
 			// (the window notes channel, slice and frame before it calls this; a script's setSlice leaves them)
 			// (asked once, as a command can take the window away while the step waits)
 			boolean noted = hasPosition() && imp.getStackIndex(imp.getC(), imp.getZ(), imp.getT()) == n;
+			int number;
+			synchronized (this) {
+				number = ++asked;
+				leads = n;
+			}
 			for (boolean again = false;;) {
 				int before;
 				synchronized (this) {
@@ -1097,7 +1111,7 @@ final class Opening implements ProgressEstimator.Follower {
 					}
 					if (gone) return false;
 					if (EventQueue.isDispatchThread() && inWheel) {
-						later(n);
+						later(n, number);
 						return true;
 					}
 					before = locks;
@@ -1105,7 +1119,7 @@ final class Opening implements ProgressEstimator.Follower {
 				}
 				again = false;
 				try {
-					again = !to(n, noted, before) && !isClosed() && !hasWhatCommandsNeed();
+					again = !to(n, number, noted, before) && !isClosed() && !hasWhatCommandsNeed();
 				}
 				finally {
 					synchronized (this) {
@@ -1113,15 +1127,41 @@ final class Opening implements ProgressEstimator.Follower {
 						ended();
 					}
 				}
-				if (!again) {
-					if (isSliders()) Thread.currentThread().interrupt();
-					return true;
-				}
+				if (!again) return true;
 			}
 		}
 
-		/** Whether channel, slice and frame say which slice the window shows: of a hyperstack, and where one of them counts all slices. */
+		/**
+		 * setSlice(n) by step; on the thread of the window's sliders so that the image
+		 * ends where they do. That thread waits to be told of a movement and misses
+		 * those during a step: the image would stay where the slider was then. It
+		 * goes straight back to that wait, so an interrupt ends the wait at once, and
+		 * does nothing else: the thread looks again. What it finds is the slice of the
+		 * last event, and there is none when a hyperstack's slider goes back to where
+		 * the step was leading. But it has just noted where the sliders are, and that
+		 * counts. Not so a plain stack's slider: ImageJ sets it to the slice of each
+		 * step, back from where the user has it, and it may have noted that.
+		 */
+		static void slide(ImagePlus imp, int n, IntConsumer step) {
+			if (!isSliders()) {
+				step.accept(n);
+				return;
+			}
+			if (imp.isDisplayedHyperStack()) n = imp.getStackIndex(imp.getC(), imp.getZ(), imp.getT());
+			else if (hasPosition(imp) && n <= imp.getStackSize()) {
+				int[] p = imp.convertIndexToPosition(n);
+				imp.updatePosition(p[0], p[1], p[2]);
+			}
+			step.accept(n);
+			Thread.currentThread().interrupt();
+		}
+
 		private boolean hasPosition() {
+			return hasPosition(imp);
+		}
+
+		/** Whether channel, slice and frame say which slice the window shows: of a hyperstack, and where one of them counts all slices. */
+		private static boolean hasPosition(ImagePlus imp) {
 			// (without a window only ImageJ sets them, and to ask for the number of channels can change what it sets)
 			if (imp.getWindow() == null) return false;
 			int size = imp.getStackSize();
@@ -1130,15 +1170,11 @@ final class Opening implements ProgressEstimator.Follower {
 
 		/**
 		 * Whether this step is one that the thread of the window's sliders makes by
-		 * itself. That thread waits to be told of a slider's movement, and misses
-		 * those during a step: the image would stay where the slider was then. It
-		 * only goes back to that wait after the step, so an interrupt ends the wait
-		 * at once, and does nothing else: the thread looks where the sliders are, and
-		 * waits again. Hence exactly these calls, not a listener's or a plugin's on
-		 * the same thread, which could go on to read a file.
+		 * itself. Exactly these calls, not a listener's or a plugin's on the same
+		 * thread, which could go on to read a file that an interrupt closes.
 		 */
 		private static boolean isSliders() {
-			if (EventQueue.isDispatchThread()) return false;
+			if (!Thread.currentThread().getName().equals("zSelector")) return false;
 			StackTraceElement[] calls = new Throwable().getStackTrace();
 			int i = 0;
 			while (i < calls.length && calls[i].getClassName().startsWith(Opening.class.getName())) i++;
@@ -1180,7 +1216,7 @@ final class Opening implements ProgressEstimator.Follower {
 		}
 
 		/** A step under way, begun when the image had been locked so many times. False if it was refused. */
-		private boolean to(int n, boolean noted, int locksBefore) {
+		private boolean to(int n, int number, boolean noted, int locksBefore) {
 			try {
 				boolean there = false;
 				try {
@@ -1193,6 +1229,8 @@ final class Opening implements ProgressEstimator.Follower {
 					}
 				}
 				synchronized (imp) {
+					// (its plane took longer than that of a step asked for later: in their order, the image would be there now too)
+					if (isPassed(number)) return true;
 					if (!begins(locksBefore)) {
 						if (noted) putBack();
 						return false;
@@ -1206,7 +1244,7 @@ final class Opening implements ProgressEstimator.Follower {
 						set.accept(n);
 					}
 					finally {
-						made();
+						made(number);
 					}
 				}
 			}
@@ -1223,7 +1261,12 @@ final class Opening implements ProgressEstimator.Follower {
 			return true;
 		}
 
-		private synchronized void made() {
+		private synchronized boolean isPassed(int number) {
+			return number < latest;
+		}
+
+		private synchronized void made(int number) {
+			latest = number;
 			making--;
 			notifyAll();
 		}
@@ -1244,6 +1287,11 @@ final class Opening implements ProgressEstimator.Follower {
 			if (!over || underWay > 0 || waiting > 0 || inWheel || gone) return;
 			gone = true;
 			((Shown) imp).steps(null);
+		}
+
+		/** ... or waits for the unlock. */
+		private synchronized boolean isToCome() {
+			return underWay + waiting > 0;
 		}
 
 		private synchronized boolean isUnderWay() {
@@ -1383,25 +1431,53 @@ final class Opening implements ProgressEstimator.Follower {
 			if (s != null && EventQueue.isDispatchThread()) s.opening.mark();
 		}
 
-		/** For the next tick of the wheel: the slice it is going to, or 0. Others wait until the steps are made. */
+		/**
+		 * For the next tick of the wheel: where the steps that are to come lead, or 0.
+		 * Others wait until those are made.
+		 */
 		static int ahead(Steps s) {
+			return ahead(s, false);
+		}
+
+		private static int ahead(Steps s, boolean slid) {
 			if (s == null) return 0;
 			awaitOutside(s);
 			if (!EventQueue.isDispatchThread()) return 0;
 			synchronized (s) {
-				return s.inWheel ? s.target : 0;
+				return s.isToCome() && (s.inWheel || slid) ? s.leads : 0;
 			}
 		}
 
-		/** The same as channel (axis 0), slice or frame. */
+		/**
+		 * Whether the window's setPosition asks for the present slice while steps are to
+		 * come: it leaves out a step there, but it is one, after those.
+		 */
+		static boolean asksInVain(Steps s) {
+			return s != null && s.isToCome() && isIn("setPosition");
+		}
+
+		/** Whether it is this method of ImageJ's window that asks the image, and nobody further in. */
+		private static boolean isIn(String method) {
+			StackTraceElement[] calls = new Throwable().getStackTrace();
+			int i = 0;
+			while (i < calls.length && calls[i].getClassName().equals(Steps.class.getName())) i++;
+			// (then the image's method)
+			return ++i < calls.length && calls[i].getClassName().equals("ij.gui.StackWindow") && calls[i].getMethodName().equals(method);
+		}
+
+		/**
+		 * The same as channel (axis 0), slice or frame; also for a movement of a
+		 * hyperstack's slider, which ImageJ leaves out if it leads to the present one.
+		 */
 		static int ahead(Steps s, int axis) {
-			int n = ahead(s);
+			int n = ahead(s, s != null && s.isToCome() && isIn("adjustmentValueChanged"));
 			return n > 0 && n <= s.imp.getStackSize() ? s.imp.convertIndexToPosition(n)[axis] : 0;
 		}
 
 		/** this held. */
-		private void later(int n) {
+		private void later(int n, int number) {
 			target = n;
+			targetAsked = number;
 			targetLocks = locksAtTick;
 			if (goes != null) return;
 			Thread t = new Thread(this, "PFV wheel");
@@ -1413,15 +1489,16 @@ final class Opening implements ProgressEstimator.Follower {
 		@Override
 		public void run() {
 			for (boolean there = false; !there;) {
-				int n, before;
+				int n, number, before;
 				synchronized (this) {
 					n = target;
+					number = targetAsked;
 					before = targetLocks;
 				}
 				boolean made = false;
 				try {
 					// (the window has noted channel, slice and frame, but the step before may have set its own since)
-					to(n, hasPosition(), before);
+					to(n, number, hasPosition(), before);
 					imp.updateStatusbarValue();
 					made = true;
 				}

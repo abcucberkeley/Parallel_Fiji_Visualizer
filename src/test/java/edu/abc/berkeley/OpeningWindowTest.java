@@ -971,7 +971,8 @@ public class OpeningWindowTest {
 			HeldOpening o = held();
 			ImagePlus imp = o.imp;
 			String first = titleOf(imp);
-			check("the title at first: " + first, true, first.matches(Pattern.quote(plain) + " \\(loading \\d %\\)"));
+			// (it goes by the time since the read began: over 10 % on a slow machine)
+			check("the title at first: " + first, true, first.matches(Pattern.quote(plain) + " \\(loading \\d{1,2} %\\)"));
 			Thread.sleep(2500);
 			String then = titleOf(imp);
 			check("the title then: " + then, true, then.matches(Pattern.quote(plain) + " \\(loading \\d+ %\\)") && !then.equals(first));
