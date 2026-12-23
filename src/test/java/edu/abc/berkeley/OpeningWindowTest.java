@@ -12,6 +12,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.fail;
 import static org.junit.Assume.assumeFalse;
 
+import java.awt.Adjustable;
 import java.awt.Button;
 import java.awt.Component;
 import java.awt.Container;
@@ -23,11 +24,13 @@ import java.awt.Toolkit;
 import java.awt.Window;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
+import java.awt.event.AdjustmentEvent;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseWheelEvent;
 import java.awt.event.WindowEvent;
 import java.io.File;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -38,6 +41,7 @@ import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -122,7 +126,10 @@ public class OpeningWindowTest {
 				run("short of heap while it is shown, " + kind, hyper, InWindows::shortWhileShown);
 				run("a smaller hyperstack, " + kind, hyper, InWindows::smaller);
 				run("closed under a command, " + kind, hyper, InWindows::closedUnderACommand);
-				if (kind.equals("ij")) run("steps as the read ends", hyper, InWindows::stepsAsTheReadEnds);
+				if (kind.equals("zarr")) continue;
+				run("steps as the read ends", hyper, InWindows::stepsAsTheReadEnds);
+				run("the slider moves on, a hyperstack", hyper, InWindows::sliderMovesOn);
+				run("the slider moves on", stack, InWindows::sliderMovesOn);
 			}
 			String deep = new File(dir, "deep.tif").getPath();
 			ImagePlus imp = HeldOpening.made(120, 210, 131);
@@ -147,6 +154,8 @@ public class OpeningWindowTest {
 
 		private static void run(String what, String file, Part part) {
 			path = file;
+			// (where Java was, if it crashes)
+			System.out.println("begins: " + what);
 			try {
 				part.run();
 			}
@@ -688,80 +697,200 @@ public class OpeningWindowTest {
 			return imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + " at " + imp.getCurrentSlice() + ", plane " + id(imp.getProcessor());
 		}
 
-		/** A step to channel 1, slice 9 of a hyperstack (its 25th plane), by a script or the slider. */
+		/** A step to channel 1, slice 9, by a script or the slider. */
 		private static Future<?> step(ImagePlus imp, boolean slider) throws Exception {
-			if (!slider) return later(() -> {
+			if (slider) slide(imp, 9);
+			return slider ? null : later(() -> {
 				imp.setPosition(1, 9, 1);
 				return "over";
 			});
-			java.lang.reflect.Field t = StackWindow.class.getDeclaredField("thread");
-			t.setAccessible(true);
-			Thread listens = (Thread) t.get(imp.getWindow());
-			// (what the slider says before its thread waits for it is lost, in ImageJ alone too)
-			for (int k = 0; listens.getState() != Thread.State.WAITING && k < 2000; k++) sleep(5);
-			check("the slider's thread", Thread.State.WAITING, listens.getState());
-			java.lang.reflect.Field f = StackWindow.class.getDeclaredField("zSelector");
-			f.setAccessible(true);
-			java.awt.Adjustable z = (java.awt.Adjustable) f.get(imp.getWindow());
+		}
+
+		/** The slider for the slices is moved. */
+		private static void slide(ImagePlus imp, int to) throws Exception {
+			StackWindow w = (StackWindow) imp.getWindow();
 			EventQueue.invokeAndWait(() -> {
-				z.setValue(9);
-				((StackWindow) imp.getWindow()).adjustmentValueChanged(new java.awt.event.AdjustmentEvent(z, 0, java.awt.event.AdjustmentEvent.TRACK, 9));
+				slider(w).setValue(to);
+				w.adjustmentValueChanged(new AdjustmentEvent(slider(w), 0, AdjustmentEvent.TRACK, to));
 			});
-			return null;
+		}
+
+		private static Adjustable slider(StackWindow w) {
+			return (Adjustable) in(StackWindow.class, w, "zSelector");
+		}
+
+		private static Object in(Class<?> c, Object o, String field) {
+			try {
+				Field f = c.getDeclaredField(field);
+				f.setAccessible(true);
+				return f.get(o);
+			}
+			catch (ReflectiveOperationException e) {
+				throw new RuntimeException(e);
+			}
+		}
+
+		/** What the slider says before its thread waits for it is lost, in ImageJ alone too. */
+		private static Thread sliderListens(ImagePlus imp) {
+			Thread t = (Thread) in(StackWindow.class, imp.getWindow(), "thread");
+			for (int k = 0; t.getState() != Thread.State.WAITING && k < 2000; k++) sleep(5);
+			check("the slider's thread", Thread.State.WAITING, t.getState());
+			return t;
+		}
+
+		/** Whether the image has let go of its Steps, as it does with the last one after the read. */
+		private static void letsGo(String what, ImagePlus imp) {
+			for (int k = 0; in(imp.getClass(), imp, "steps") != null && k < 500; k++) sleep(10);
+			check(what + ", its Steps", null, in(imp.getClass(), imp, "steps"));
+		}
+
+		private static void getsTo(ImagePlus imp, int n) throws Exception {
+			for (int k = 0; imp.getCurrentSlice() != n && k < 500; k++) sleep(10);
+			settle();
+		}
+
+		/** The slider is moved on while a step to where it was takes its time, and rests there: so does the image. */
+		private static void sliderMovesOn() throws Exception {
+			HeldOpening o = held();
+			ImagePlus imp = o.imp;
+			int channels = imp.getNChannels();
+			String what = "the slider, " + channels + " channels";
+			Thread sliders = sliderListens(imp);
+			List<String> interrupted = Collections.synchronizedList(new ArrayList<String>());
+			ImageListener listener = new ImageListener() {
+				@Override
+				public void imageOpened(ImagePlus i) { }
+
+				@Override
+				public void imageClosed(ImagePlus i) { }
+
+				@Override
+				public void imageUpdated(ImagePlus i) {
+					if (Thread.currentThread() == sliders && sliders.isInterrupted()) interrupted.add("a listener");
+				}
+			};
+			ImagePlus.addImageListener(listener);
+			Semaphore asked = new Semaphore(0), free = new Semaphore(0);
+			Opening.beforePlane = () -> {
+				if (Thread.currentThread() != sliders) return;
+				if (sliders.isInterrupted()) interrupted.add("a read");
+				asked.release();
+				free.acquireUninterruptibly();
+			};
+			// Moved on twice in the first step, and once more in the next
+			slide(imp, 3);
+			check(what + ", the first step", true, asked.tryAcquire(20, TimeUnit.SECONDS));
+			slide(imp, 5);
+			slide(imp, 7);
+			free.release();
+			check(what + ", the next step", true, asked.tryAcquire(20, TimeUnit.SECONDS));
+			slide(imp, 8);
+			free.release(1000);
+			int n = 7 * channels + 1;
+			getsTo(imp, n);
+			check(what, "1 8 1 at " + n + ", plane " + (n - 1), standsAt(imp));
+			check(what + ", it stands at", 8, slider((StackWindow) imp.getWindow()).getValue());
+			sliderListens(imp);
+			check(what + ", the interrupt is gone", false, sliders.isInterrupted());
+			// One movement, with nothing after it
+			slide(imp, 4);
+			getsTo(imp, 3 * channels + 1);
+			check(what + ", moved again", 3 * channels + 1, imp.getCurrentSlice());
+			sliderListens(imp);
+			check(what + ", interrupted in", "[]", interrupted.toString());
+			ImagePlus.removeImageListener(listener);
+
+			CountDownLatch reads = new CountDownLatch(1), goes = new CountDownLatch(1);
+			Opening.beforePlane = () -> {
+				reads.countDown();
+				await(goes);
+			};
+			String stood = standsAt(imp);
+			if (channels == 1) {
+				// The window is closed under a command while a step of the slider waits
+				slide(imp, 30);
+				check(what + ", the last step", true, reads.await(20, TimeUnit.SECONDS));
+				onWindows(5000, () -> imp.lock());
+				goes.countDown();
+				Thread.sleep(200);
+				closed(imp);
+				sliders.join(5000);
+				check("the slider's thread of a closed window lives", false, sliders.isAlive());
+				check(what + ", closed", stood, standsAt(imp));
+				imp.unlock();
+				o.go();
+			}
+			else {
+				// A command takes the window away while a script's step waits
+				Future<?> step = step(imp, false);
+				check(what + ", the last step", true, reads.await(20, TimeUnit.SECONDS));
+				onWindows(5000, () -> imp.lock());
+				goes.countDown();
+				check("a step that waits", WAITS, within(step, 200));
+				onWindows(5000, () -> {
+					imp.changes = false;
+					imp.hide();
+					return null;
+				});
+				imp.unlock();
+				check("the step of an image without a window", "over", within(step, 5000));
+				settle();
+				check("without a window", "1 9 1 at 25, plane 24", standsAt(imp));
+				o.go();
+				letsGo("without a window", imp);
+				o.close();
+			}
 		}
 
 		/** Position and slice of a hyperstack stay together, however its read ends and wherever a step is by then. */
 		private static void stepsAsTheReadEnds() throws Exception {
 			byte[] file = Files.readAllBytes(new File(path).toPath());
 			String start = "1 1 1 at 1, plane 0";
-			for (boolean slider : new boolean[] { false, true }) for (String end : new String[] { "read", "virtual", "failed" })
-				for (String when : new String[] { "under way", "refused", "waiting", "made" }) {
-					String what = "a step by " + (slider ? "the slider" : "a script") + ", " + when + " as the image is " + end;
-					Throwable fails = end.equals("read") ? null : end.equals("virtual") ? new HeapFit.DoesNotFit("held") : new RuntimeException("cannot be read");
-					HeldOpening o = new HeldOpening(path, fails, true);
-					ImagePlus imp = o.imp;
-					CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
-					Opening.beforePlane = () -> {
-						asked.countDown();
-						await(free);
-					};
-					Future<?> step = step(imp, slider);
-					check(what + ", it begins", true, asked.await(20, TimeUnit.SECONDS));
-					boolean locked = !when.equals("under way") && !when.equals("made");
-					if (locked) onWindows(5000, () -> imp.lock());
-					if (when.equals("refused") || when.equals("under way")) o.go();
-					free.countDown();
-					if (locked) {
-						Thread.sleep(200);
-						check(what + ", under the lock", start, standsAt(imp));
-					}
-					if (when.equals("made")) for (int k = 0; imp.getCurrentSlice() == 1 && k < 500; k++) sleep(10);
-					if (when.equals("waiting") || when.equals("made")) o.go();
-					settle();
-					if (locked) {
-						check(what + ", after the read", start, standsAt(imp));
-						imp.unlock();
-					}
-					if (step != null) check(what + ", the script", "over", within(step, 5000));
-					Opening.beforePlane = null;
-					if (end.equals("failed")) {
-						settle();
-						if (locked) {
-							Thread.sleep(100);
-							check(what + ", not made", start, standsAt(imp));
-						}
-						continue;
-					}
-					for (int k = 0; imp.getCurrentSlice() == 1 && k < 500; k++) sleep(10);
-					settle();
-					check(what, "1 9 1 at 25, plane 24", standsAt(imp));
-					later(() -> {
-						imp.setC(2);
-						return null;
-					}).get(10, TimeUnit.SECONDS);
-					check(what + ", then channel 2", "2 9 1 at 26, plane 25", standsAt(imp));
-					o.close();
+			// (not each with each: every one opens a window)
+			for (String what : new String[] { "a script's step refused, read", "a script's step waiting, read", "the slider's step waiting, read", "the slider's step under way, read",
+				"a script's step waiting, virtual", "the slider's step refused, virtual", "a script's step waiting, failed", "the slider's step refused, failed" }) {
+				boolean failed = what.endsWith("failed"), locked = !what.contains("under way"), waits = what.contains("waiting");
+				Throwable fails = failed ? new RuntimeException("cannot be read") : what.endsWith("virtual") ? new HeapFit.DoesNotFit("held") : null;
+				HeldOpening o = new HeldOpening(path, fails, true);
+				ImagePlus imp = o.imp;
+				sliderListens(imp);
+				CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
+				Opening.beforePlane = () -> {
+					asked.countDown();
+					await(free);
+				};
+				Future<?> step = step(imp, what.startsWith("the slider"));
+				check(what + ", it begins", true, asked.await(20, TimeUnit.SECONDS));
+				if (locked) onWindows(5000, () -> imp.lock());
+				if (!waits) o.go();
+				free.countDown();
+				if (locked) {
+					Thread.sleep(200);
+					check(what + ", under the lock", start, standsAt(imp));
 				}
+				if (waits) o.go();
+				settle();
+				if (locked) {
+					check(what + ", after the read", start, standsAt(imp));
+					imp.unlock();
+				}
+				if (step != null) check(what + ", the script", "over", within(step, 5000));
+				Opening.beforePlane = null;
+				if (failed) {
+					Thread.sleep(100);
+					check(what + ", not made", start, standsAt(imp));
+					continue;
+				}
+				getsTo(imp, 25);
+				check(what, "1 9 1 at 25, plane 24", standsAt(imp));
+				letsGo(what, imp);
+				later(() -> {
+					imp.setC(2);
+					return null;
+				}).get(10, TimeUnit.SECONDS);
+				check(what + ", then channel 2", "2 9 1 at 26, plane 25", standsAt(imp));
+				o.close();
+			}
 			// The step's plane cannot be read: the image fails while a command has it, or turns virtual and its file is gone
 			for (boolean virtual : new boolean[] { false, true }) {
 				String what = "a step whose plane cannot be read, " + (virtual ? "virtual" : "failed");

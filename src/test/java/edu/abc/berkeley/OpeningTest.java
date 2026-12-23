@@ -582,6 +582,22 @@ public class OpeningTest {
 		}
 	}
 
+	/** A script's step in an image without a window leaves channel, slice and frame as on a complete one, where ImageJ has not looked at its dimensions yet. */
+	@Test
+	public void aStepWithoutAWindowLeavesThePosition() throws Exception {
+		String lzw = HeldOpening.write(tmp.getRoot(), "lzw", 1, 40, 60, 50);
+		ImagePlus today = HeldOpening.today(lzw);
+		HeldOpening o = new HeldOpening(lzw, null, false);
+		for (ImagePlus imp : new ImagePlus[] { today, o.imp }) assertEquals("made", within(later(() -> {
+			imp.setSlice(10);
+			return "made";
+		}), 10000));
+		assertEquals(today.getChannel() + " " + today.getSlice() + " " + today.getFrame(), o.imp.getChannel() + " " + o.imp.getSlice() + " " + o.imp.getFrame());
+		assertEquals(9, id(o.imp.getProcessor()));
+		o.go();
+		o.close();
+	}
+
 	/** A command that waits for a step whose own read of the plane goes on after the whole read: closing the image frees it. */
 	@Test
 	public void closingFreesWhoWaitsForAStep() throws Exception {

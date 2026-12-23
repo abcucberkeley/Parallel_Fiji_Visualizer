@@ -1080,7 +1080,8 @@ final class Opening implements ProgressEstimator.Follower {
 		/** setSlice(n), or false if ImageJ's is to make it: the steps are over. On a closed image it does nothing, as ImageJ's. */
 		boolean to(int n) {
 			// (the window notes channel, slice and frame before it calls this; a script's setSlice leaves them)
-			boolean noted = imp.getStackIndex(imp.getC(), imp.getZ(), imp.getT()) == n;
+			// (asked once, as a command can take the window away while the step waits)
+			boolean noted = hasPosition() && imp.getStackIndex(imp.getC(), imp.getZ(), imp.getT()) == n;
 			for (boolean again = false;;) {
 				int before;
 				synchronized (this) {
@@ -1112,8 +1113,39 @@ final class Opening implements ProgressEstimator.Follower {
 						ended();
 					}
 				}
-				if (!again) return true;
+				if (!again) {
+					if (isSliders()) Thread.currentThread().interrupt();
+					return true;
+				}
 			}
+		}
+
+		/** Whether channel, slice and frame say which slice the window shows: of a hyperstack, and where one of them counts all slices. */
+		private boolean hasPosition() {
+			// (without a window only ImageJ sets them, and to ask for the number of channels can change what it sets)
+			if (imp.getWindow() == null) return false;
+			int size = imp.getStackSize();
+			return imp.isDisplayedHyperStack() || imp.getNChannels() == size || imp.getNSlices() == size || imp.getNFrames() == size;
+		}
+
+		/**
+		 * Whether this step is one that the thread of the window's sliders makes by
+		 * itself. That thread waits to be told of a slider's movement, and misses
+		 * those during a step: the image would stay where the slider was then. It
+		 * only goes back to that wait after the step, so an interrupt ends the wait
+		 * at once, and does nothing else: the thread looks where the sliders are, and
+		 * waits again. Hence exactly these calls, not a listener's or a plugin's on
+		 * the same thread, which could go on to read a file.
+		 */
+		private static boolean isSliders() {
+			if (EventQueue.isDispatchThread()) return false;
+			StackTraceElement[] calls = new Throwable().getStackTrace();
+			int i = 0;
+			while (i < calls.length && calls[i].getClassName().startsWith(Opening.class.getName())) i++;
+			for (String method : new String[] { "setSlice", "run" })
+				if (i == calls.length || !calls[i].getClassName().equals("ij.gui.StackWindow") || !calls[i++].getMethodName().equals(method)) return false;
+			// (nor a window of a plugin that has work of its own after ImageJ's)
+			return i < calls.length && calls[i].getClassName().equals("java.lang.Thread");
 		}
 
 		/** Waits until no command has the image, or it is closed. this held. */
@@ -1167,7 +1199,7 @@ final class Opening implements ProgressEstimator.Follower {
 					}
 					try {
 						// (another step may have come in between, or a command that took planes away)
-						if (noted && imp.isDisplayedHyperStack() && n >= 1 && n <= imp.getStackSize()) {
+						if (noted && n >= 1 && n <= imp.getStackSize()) {
 							int[] p = imp.convertIndexToPosition(n);
 							imp.updatePosition(p[0], p[1], p[2]);
 						}
@@ -1268,14 +1300,15 @@ final class Opening implements ProgressEstimator.Follower {
 		private synchronized void locked() {
 			locks++;
 			// (the window has noted where the steps now given up were to lead)
-			if (underWay > 0 && !inWheel) putBack();
+			if (underWay > 0 && !inWheel && hasPosition()) putBack();
 		}
 
 		/** The position, noted for a step that is not made, is the slice's again. The image's monitor is held. */
 		private void putBack() {
-			// (a command may go on with an image that could not be read)
-			if (!imp.isDisplayedHyperStack()) return;
-			int[] p = imp.convertIndexToPosition(imp.getCurrentSlice());
+			// (a command may go on with an image that could not be read, or has no window any more)
+			int n = imp.getCurrentSlice();
+			if (n < 1 || n > imp.getStackSize()) return;
+			int[] p = imp.convertIndexToPosition(n);
 			imp.updatePosition(p[0], p[1], p[2]);
 		}
 
@@ -1388,7 +1421,7 @@ final class Opening implements ProgressEstimator.Follower {
 				boolean made = false;
 				try {
 					// (the window has noted channel, slice and frame, but the step before may have set its own since)
-					to(n, true, before);
+					to(n, hasPosition(), before);
 					imp.updateStatusbarValue();
 					made = true;
 				}
