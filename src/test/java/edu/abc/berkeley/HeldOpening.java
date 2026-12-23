@@ -16,6 +16,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 import ij.ImagePlus;
 import ij.ImageStack;
@@ -47,11 +48,16 @@ final class HeldOpening {
 
 	/** Opens the file as one dropped on the plugin's window; fails (or null) is what the whole read throws. windows: with ImageJ's window. */
 	HeldOpening(String path, Throwable fails, boolean windows) throws Exception {
+		this(path, fails, windows ? ImagePlus::show : i -> { });
+	}
+
+	/** The same, shown by shows on the event thread. */
+	HeldOpening(String path, Throwable fails, Consumer<ImagePlus> shows) throws Exception {
 		Opening.least = 1;
 		Prefs.set(Opening.KEY, true);
 		CompletableFuture<ImagePlus> shown = new CompletableFuture<ImagePlus>();
 		Opening.showsForTests = i -> {
-			if (windows) i.show();
+			shows.accept(i);
 			shown.complete(i);
 		};
 		Opening.beforeRead = () -> {

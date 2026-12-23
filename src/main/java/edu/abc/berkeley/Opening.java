@@ -269,10 +269,20 @@ final class Opening implements ProgressEstimator.Follower {
 				if (imp.isLocked()) return;
 				// (closed while a command works on it: this stack goes on for that)
 				if (imp.getWindow() != null && imp.getWindow().isClosed()) return;
+				try {
+					early.getPixels(imp.getCurrentSlice());
+				}
+				catch (RuntimeException | OutOfMemoryError e) {
+					// (setStack would fail. This stack goes on, as it reads from the virtual one,
+					// and says so itself to whoever comes to such a plane: once, not here too)
+					return;
+				}
 				ImageProcessor ip = imp.getProcessor();
 				double min = ip.getMin(), max = ip.getMax();
 				early.update(ip); // (the LUT)
-				imp.setStack(early);
+				// (with the range from the start: a command that asks for it just then, as
+				// Duplicate does, would find the plane's own, and could leave that in the image)
+				early.ranged(min, max, () -> imp.setStack(early));
 				imp.setDisplayRange(min, max);
 			}
 			imp.setTitle(imp.getTitle()); // (its window says "(V)" of a virtual stack)
@@ -381,7 +391,10 @@ final class Opening implements ProgressEstimator.Follower {
 			}
 		}
 		catch (RuntimeException | OutOfMemoryError e) {
-			if (alone) throw e;
+			if (alone) {
+				source.tellFailedStep(e);
+				throw e;
+			}
 			awaitWhole();
 			return plane(n);
 		}

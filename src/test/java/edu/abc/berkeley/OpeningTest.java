@@ -707,6 +707,36 @@ public class OpeningTest {
 		}
 	}
 
+	/** ... with its contrast at every moment: a command that asks for the display range just then (Duplicate begins so) finds the user's, not the plane's own, which it could even put back in its place. */
+	@Test
+	public void turnsVirtualWithItsRangeUnderACommand() throws Exception {
+		path = HeldOpening.write(tmp.getRoot(), "ij", 1, 6, 60, 50);
+		Opening.least = 1;
+		Opening.showsForTests = i -> { };
+		TiffImage tiff = TiffImage.open(path);
+		ImagePlus[] imp = { null };
+		List<Object> seen = new ArrayList<Object>();
+		Opening o = Opening.begin(60, 50, 6, 6000, () -> new ParallelVirtualStack(tiff) {
+			// (ImageJ's setStack comes here when the image has the new processor)
+			@Override
+			public void setPixels(Object pixels, int n) {
+				seen.add(within(later(() -> imp[0].getDisplayRangeMin() + " to " + imp[0].getDisplayRangeMax()), 5000));
+			}
+		});
+		assertTrue(o.open(() -> {
+			imp[0] = Opening.image("range", o.stack);
+			imp[0].setDisplayRange(20, 200);
+			return imp[0];
+		}, () -> {
+			throw new HeapFit.DoesNotFit("held");
+		}, "range"));
+		HeldOpening.settle();
+		assertTrue(raw(imp[0]) instanceof ParallelVirtualStack);
+		assertEquals("[20.0 to 200.0]", seen.toString());
+		assertEquals(200, imp[0].getDisplayRangeMax(), 0);
+		imp[0].flush();
+	}
+
 	/** ... with the lookup table and the contrast set meanwhile, at every slice. */
 	@Test
 	public void turnsVirtualWithItsLut() throws Exception {

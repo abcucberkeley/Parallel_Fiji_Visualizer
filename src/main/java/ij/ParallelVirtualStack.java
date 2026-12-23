@@ -82,6 +82,9 @@ public class ParallelVirtualStack extends VirtualStack {
 	private Box planned;                // read around the plane shown when the user stays there, or null
 	private Box failedAhead;            // the last box a read ahead could not read: not tried again
 
+	private volatile Thread ranged;     // the thread that ranged() works for, or null, and its display range
+	private double[] range;
+
 	private final FailedStep failedStep = new FailedStep();   // tells the user of a plane that the window could not show
 
 	// --- The direction of travel, from the planes asked for ---
@@ -866,6 +869,23 @@ public class ParallelVirtualStack extends VirtualStack {
 		return zarr != null || tiff != null;
 	}
 
+	/** Does work, for which the calling thread gets this stack's processors with the display range min to max. */
+	public void ranged(double min, double max, Runnable work) {
+		range = new double[] { min, max };
+		ranged = Thread.currentThread();
+		try {
+			work.run();
+		}
+		finally {
+			ranged = null;
+		}
+	}
+
+	/** After a plane could not be read, because of e: tells the user, if it was for a step of the window's (see FailedStep). */
+	public void tellFailedStep(Throwable e) {
+		if (hasImage()) failedStep.tell(tiff != null ? tiff.title : zarr.title, e);
+	}
+
 	/** Adds an image to the end of the stack. The argument 
 	 * can be a full file path (e.g., "C:/Users/wayne/dir1/image.tif")
 	 * if the 'path' argument in the constructor is "". File names
@@ -998,9 +1018,16 @@ public class ParallelVirtualStack extends VirtualStack {
 			}
 		}
 		catch (RuntimeException | OutOfMemoryError e) {
-			if (hasImage()) failedStep.tell(tiff != null ? tiff.title : zarr.title, e);
+			tellFailedStep(e);
 			throw e;
 		}
+		ImageProcessor ip = processor(pixels, after);
+		double[] range = ranged == Thread.currentThread() ? this.range : null;
+		if (range != null && !(ip instanceof ColorProcessor)) ip.setMinAndMax(range[0], range[1]);
+		return ip;
+	}
+
+	private ImageProcessor processor(Object pixels, int after) {
 		int w = getWidth(), h = getHeight();
 		ImageProcessor fast = FastPlanes.processor(w, h, pixels, getColorModel(), after);
 		if (fast != null)

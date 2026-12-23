@@ -221,13 +221,14 @@ public class OpeningWindowTest {
 			});
 			Dialog d = dialog(5000);
 			check("Duplicate's dialog", true, d != null);
-			if (d != null) EventQueue.invokeAndWait(d::dispose);
+			if (d != null) inItsLoop(d::dispose);
 			within(duplicate, 5000);
 			Future<?> copy = later(() -> sum(new Duplicator().run(imp)));
 			check("Duplicate", WAITS, within(copy, 300));
 			check("the event thread is free", "free", onWindows(1000, () -> "free"));
 			o.go();
 			check("Duplicate's result", sum(today), within(copy, 10000));
+			check("the command whose dialog was closed", null, within(duplicate, 10000));
 			check("all planes", sum(today), sum(imp));
 			o.close();
 		}
@@ -357,7 +358,7 @@ public class OpeningWindowTest {
 			check("the command", sum(today(path)), within(command, 10000));
 			Dialog d = dialog(500);
 			check("an error is shown", null, d == null ? null : d.getTitle());
-			if (d != null) EventQueue.invokeAndWait(d::dispose);
+			if (d != null) inItsLoop(d::dispose);
 		}
 
 		private static void closed(ImagePlus imp) throws Exception {
@@ -792,24 +793,34 @@ public class OpeningWindowTest {
 			for (Component b : c.getComponents()) {
 				if (b instanceof Container && press((Container) b, label)) return true;
 				if (!(b instanceof Button) || !((Button) b).getLabel().trim().equals(label)) continue;
-				press((Button) b, label, System.currentTimeMillis() + 5000);
+				ActionEvent e = new ActionEvent(b, ActionEvent.ACTION_PERFORMED, label);
+				inItsLoop(() -> {
+					for (ActionListener l : ((Button) b).getActionListeners()) l.actionPerformed(e);
+				});
 				return true;
 			}
 			return false;
 		}
 
-		/** Presses it once the dialog's own loop runs: one closed before that, though it shows already, leaves its thread in Dialog.show for good. */
-		private static void press(Button b, String label, long end) {
+		/**
+		 * Closes a dialog, by closes, once its own loop runs. One closed before
+		 * that, though it shows already, leaves its thread in Dialog.show for good,
+		 * and its loop on the event thread, where it would pass for the next one's.
+		 */
+		private static void inItsLoop(Runnable closes) {
+			inItsLoop(closes, System.currentTimeMillis() + 5000);
+		}
+
+		private static void inItsLoop(Runnable closes, long end) {
 			EventQueue.invokeLater(() -> {
 				boolean runs = false;
 				for (StackTraceElement at : new Throwable().getStackTrace()) runs |= at.getClassName().startsWith("java.awt.WaitDispatchSupport");
 				if (!runs && System.currentTimeMillis() < end) {
 					sleep(1);
-					press(b, label, end);
+					inItsLoop(closes, end);
 					return;
 				}
-				ActionEvent e = new ActionEvent(b, ActionEvent.ACTION_PERFORMED, label);
-				for (ActionListener l : b.getActionListeners()) l.actionPerformed(e);
+				closes.run();
 			});
 		}
 
