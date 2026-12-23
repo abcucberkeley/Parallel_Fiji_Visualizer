@@ -85,7 +85,10 @@ without this setting. Meanwhile:
 - commands that need the whole image (Duplicate, a projection, a save) start by
   themselves once it is there; after a second the status line says
   "Waiting for" and the file's name;
-- closing the image ends the commands that wait for it;
+- closing the image ends the commands that wait for it, but for those that lock
+  it (filters, Z Project, saves): the read then goes on to its end for them;
+- if the file changes while it is read, a line in the **Log** window says so
+  (not for chunks of a Zarr written over in folders within its own);
 - if memory runs short, the image goes on as a virtual stack, and a line in the
   **Log** window says so. Changes to its pixels, those made before that too, are
   then lost when a plane is read again.

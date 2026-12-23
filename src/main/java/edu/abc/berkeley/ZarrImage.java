@@ -244,6 +244,13 @@ public final class ZarrImage {
 		return all;
 	}
 
+	/** Whether two of these states tell of a change: what could not be looked at does not. */
+	static boolean differ(List<Object> before, List<Object> now) {
+		for (int i = 0; i < before.size(); i++)
+			if (before.get(i) != null && now.get(i) != null && !before.get(i).equals(now.get(i))) return true;
+		return false;
+	}
+
 	/** {@link #read(long[], long[])}, showing the progress bar labeled with what. */
 	public Object[] read(long[] from, long[] to, String what) {
 		long elements = 1, units = 1;

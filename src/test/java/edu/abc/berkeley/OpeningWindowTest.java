@@ -129,6 +129,7 @@ public class OpeningWindowTest {
 			imp.setOpenAsHyperStack(true);
 			new FileSaver(imp).saveAsTiffStack(deep);
 			run("the wheel over a deep hyperstack", deep, InWindows::wheelOverHyperstack);
+			run("a tick under a command", deep, InWindows::tickUnderACommand);
 			run("the window's title", stack, InWindows::title);
 			run("a wait on the event thread", stack, InWindows::waitOnTheEventThread);
 			run("closing a changed image", stack, InWindows::savedOnClosing);
@@ -366,7 +367,7 @@ public class OpeningWindowTest {
 			});
 		}
 
-		private static void await(CountDownLatch latch) {
+		static void await(CountDownLatch latch) {
 			try {
 				latch.await(20, TimeUnit.SECONDS);
 			}
@@ -402,7 +403,7 @@ public class OpeningWindowTest {
 			check("the window is closed", true, WindowManager.getImage(o.imp.getID()) == null);
 		}
 
-		/** A command makes the hyperstack smaller while a step to one of its last planes is under way. */
+		/** A command on the event thread, which does not wait, makes the hyperstack smaller while a step to one of its last planes is under way. */
 		private static void smaller() throws Exception {
 			HeldOpening o = held();
 			CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
@@ -417,10 +418,10 @@ public class OpeningWindowTest {
 			await(asked);
 			o.go();
 			ImageStack s = HeldOpening.made(12, 500, 400).getStack();
-			check("the command", "made", within(later(() -> {
+			check("the command", "made", onWindows(10000, () -> {
 				o.imp.setStack(s, 3, 2, 2);
 				return "made";
-			}), 10000));
+			}));
 			free.countDown();
 			check("the step", "back", within(step, 10000));
 			check("the stack", 12, o.imp.getStackSize());
@@ -597,6 +598,67 @@ public class OpeningWindowTest {
 			o.close();
 		}
 
+		/** A tick's plane comes when the image is read and a command begins: the tick first, or not at all if the command could not wait. */
+		private static void tickUnderACommand() throws Exception {
+			for (boolean onEventThread : new boolean[] { false, true }) {
+				HeldOpening o = held();
+				ImagePlus imp = o.imp;
+				CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
+				Opening.beforePlane = () -> {
+					asked.countDown();
+					await(free);
+				};
+				tick(imp, 1);
+				await(asked);
+				o.go();
+				Callable<Object> locks = () -> {
+					if (onEventThread) imp.lock();
+					String at = imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + " at " + imp.getCurrentSlice();
+					if (!onEventThread) imp.lock();
+					return at;
+				};
+				Future<?> command = later(() -> onEventThread ? onWindows(5000, locks) : locks.call());
+				if (!onEventThread) check("the command waits for the tick", WAITS, within(command, 200));
+				String at = onEventThread ? "1 1 1 at 1" : "1 2 1 at 2";
+				if (onEventThread) check("the command", at, within(command, 5000));
+				free.countDown();
+				check("the command", at, within(command, 5000));
+				for (int k = 0; wheelGoes() && k < 500; k++) sleep(10);
+				check("under the command", at, imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + " at " + imp.getCurrentSlice());
+				check("its plane", onEventThread ? 0 : 1, id(imp.getProcessor()));
+				tick(imp, 1);
+				settle();
+				check("a tick over the locked image", at, imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + " at " + imp.getCurrentSlice());
+				if (onEventThread) onWindows(5000, () -> {
+					imp.unlock();
+					return null;
+				});
+				else imp.unlock();
+				Opening.beforePlane = null;
+				tick(imp, 1);
+				settle();
+				check("the next tick", onEventThread ? 2 : 3, imp.getCurrentSlice());
+				o.close();
+			}
+			// The command comes between ImageJ's look whether the image is locked and the step
+			HeldOpening o = held();
+			ImagePlus imp = o.imp;
+			StackWindow[] between = { null };
+			EventQueue.invokeAndWait(() -> between[0] = new StackWindow(imp) {
+				@Override
+				public void mouseWheelMoved(MouseWheelEvent e) {
+					check("the command", true, within(later(() -> imp.lock()), 5000));
+					imp.setSlice(9);
+				}
+			});
+			EventQueue.invokeAndWait(() -> ((Opening.Shown) imp).wheel(between[0], null));
+			for (int k = 0; wheelGoes() && k < 500; k++) sleep(10);
+			check("a tick that a command overtook", 1, imp.getCurrentSlice());
+			imp.unlock();
+			o.go();
+			o.close();
+		}
+
 		/** Once the image is read: a command locks or unlocks the image, which takes the image's lock and then the window's, in the middle of a tick, which takes both too. */
 		private static void wheelBesideACommand() throws Exception {
 			HeldOpening o = held();
@@ -617,13 +679,15 @@ public class OpeningWindowTest {
 			check("the event thread", "free", onWindows(5000, () -> "free"));
 			check("the tick", 1, reaches(imp, 2));
 			// Zooming needs no lock of the image, and waits for none
-			CountDownLatch free = new CountDownLatch(1);
+			CountDownLatch has = new CountDownLatch(1), free = new CountDownLatch(1);
 			later(() -> {
 				synchronized (imp) {
+					has.countDown();
 					await(free);
 				}
 				return null;
 			});
+			await(has);
 			double zoom = imp.getCanvas().getMagnification();
 			IJ.setKeyDown(KeyEvent.VK_SHIFT);
 			tick(imp, -1);
@@ -728,13 +792,25 @@ public class OpeningWindowTest {
 			for (Component b : c.getComponents()) {
 				if (b instanceof Container && press((Container) b, label)) return true;
 				if (!(b instanceof Button) || !((Button) b).getLabel().trim().equals(label)) continue;
-				ActionEvent e = new ActionEvent(b, ActionEvent.ACTION_PERFORMED, label);
-				EventQueue.invokeLater(() -> {
-					for (ActionListener l : ((Button) b).getActionListeners()) l.actionPerformed(e);
-				});
+				press((Button) b, label, System.currentTimeMillis() + 5000);
 				return true;
 			}
 			return false;
+		}
+
+		/** Presses it once the dialog's own loop runs: one closed before that, though it shows already, leaves its thread in Dialog.show for good. */
+		private static void press(Button b, String label, long end) {
+			EventQueue.invokeLater(() -> {
+				boolean runs = false;
+				for (StackTraceElement at : new Throwable().getStackTrace()) runs |= at.getClassName().startsWith("java.awt.WaitDispatchSupport");
+				if (!runs && System.currentTimeMillis() < end) {
+					sleep(1);
+					press(b, label, end);
+					return;
+				}
+				ActionEvent e = new ActionEvent(b, ActionEvent.ACTION_PERFORMED, label);
+				for (ActionListener l : b.getActionListeners()) l.actionPerformed(e);
+			});
 		}
 
 		/** The window of a changed image is closed, and "Save changes?" answered with yes: ImageJ saves on a thread of its own, which waits, and Fiji goes on. */

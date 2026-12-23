@@ -6,6 +6,7 @@ import java.awt.Graphics;
 import java.awt.Toolkit;
 import java.awt.event.MouseWheelEvent;
 import java.awt.event.MouseWheelListener;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.Supplier;
@@ -21,6 +22,7 @@ import ij.Prefs;
 import ij.gui.ImageWindow;
 import ij.gui.StackWindow;
 import ij.process.ImageProcessor;
+import ij.process.ImageStatistics;
 
 /**
  * An image that is shown with its first plane while the rest is read behind it
@@ -44,6 +46,8 @@ import ij.process.ImageProcessor;
  * thread nor for the image's lock; every wait looks whether that thread still
  * lives; and the steps through the image wait before they take the image's lock,
  * not with it.
+ * <p>
+ * No step may change the slice of an image that a command has: see {@link Steps}.
  */
 final class Opening implements ProgressEstimator.Follower {
 	/** The ImageJ preference: true or false. */
@@ -151,12 +155,13 @@ final class Opening implements ProgressEstimator.Follower {
 	boolean open(Supplier<ImagePlus> make, Supplier<Object[]> read, String title) {
 		try {
 			ImagePlus imp;
+			Steps steps;
 			try {
 				stack.getPixels(1);
 				imp = make.get();
 				// (its window would wait for every plane, to invert them)
 				if (Prefs.useInvertingLut && imp.getBitDepth() == 8) return false;
-				((Shown) imp).steps(this);
+				steps = ((Shown) imp).steps(this);
 			}
 			catch (RuntimeException | OutOfMemoryError e) {
 				return false;
@@ -188,7 +193,7 @@ final class Opening implements ProgressEstimator.Follower {
 			}
 			finally {
 				// (an image that has ended keeps them: HeapFit is not to ask it for its stack before it is closed)
-				if (!isEnded()) ((Shown) imp).steps(null);
+				if (!isEnded()) steps.readIsOver();
 				EventQueue.invokeLater(this::mark);
 			}
 			if (showAgain) showLater(imp);
@@ -252,9 +257,16 @@ final class Opening implements ProgressEstimator.Follower {
 		}
 		// On the event thread, after the image's show(): setStack beside it can end in
 		// a deadlock. Until then this stack reads its planes from the virtual one
-		EventQueue.invokeLater(Background.reported(() -> {
+		EventQueue.invokeLater(turning(imp));
+		return true;
+	}
+
+	private Runnable turning(ImagePlus imp) {
+		return Background.reported(() -> {
 			synchronized (imp) {
 				if (((Shown) imp).raw() != stack) return; // (closed, or a command gave it another)
+				// (a command has its processor, which setStack replaces: once it is unlocked)
+				if (imp.isLocked()) return;
 				// (closed while a command works on it: this stack goes on for that)
 				if (imp.getWindow() != null && imp.getWindow().isClosed()) return;
 				ImageProcessor ip = imp.getProcessor();
@@ -264,8 +276,15 @@ final class Opening implements ProgressEstimator.Follower {
 				imp.setDisplayRange(min, max);
 			}
 			imp.setTitle(imp.getTitle()); // (its window says "(V)" of a virtual stack)
-		}));
-		return true;
+		});
+	}
+
+	/** imp was unlocked: if it turned virtual while a command had it, it gets its virtual stack now. */
+	private static void unlocked(ImagePlus imp) {
+		if (imp.getStackSize() < 2) return; // (closed)
+		ImageStack s = ((Shown) imp).raw();
+		Opening o = s instanceof Planes ? ((Planes) s).opening : null;
+		if (o != null && o.isVirtual() && !imp.isLocked()) EventQueue.invokeLater(o.turning(imp));
 	}
 
 	/** Ends the waits: the image is closed, or cannot be read. False if its read was over. */
@@ -295,6 +314,10 @@ final class Opening implements ProgressEstimator.Follower {
 
 	private synchronized boolean isEnded() {
 		return state == State.ENDED;
+	}
+
+	private synchronized boolean isVirtual() {
+		return state == State.VIRTUAL;
 	}
 
 	/** Waits until every plane is there, or the image has become virtual; throws if it was closed or cannot be read. */
@@ -630,12 +653,18 @@ final class Opening implements ProgressEstimator.Follower {
 		return false;
 	}
 
+	private static boolean fromHeapFit() {
+		for (StackTraceElement e : new Throwable().getStackTrace())
+			if (e.getClassName().equals(HeapFit.class.getName())) return true;
+		return false;
+	}
+
 	/** ImageJ's image, or its composite, being opened. Once it is read, it is what its superclass is. */
 	interface Shown {
 		/** Its stack, whether it is complete or not. */
 		ImageStack raw();
 
-		/** From now on opening reads it; null: it has been read. */
+		/** From now on opening reads it; null: it has been read, and no step is under way any more. */
 		Steps steps(Opening opening);
 
 		/** The mouse wheel over its window. */
@@ -659,12 +688,6 @@ final class Opening implements ProgressEstimator.Follower {
 
 	private static final class Image extends ImagePlus implements Shown {
 		private volatile Steps steps;
-		/** Those the wheel's event began with that the event thread is in. */
-		private Steps wheeled;
-
-		private Steps steps() {
-			return Steps.now(steps, wheeled);
-		}
 
 		@Override
 		public ImageStack raw() {
@@ -678,27 +701,24 @@ final class Opening implements ProgressEstimator.Follower {
 
 		@Override
 		public void wheel(StackWindow window, MouseWheelEvent e) {
-			wheeled = steps;
-			try {
-				Steps.wheel(wheeled, this, window, e);
-			}
-			finally {
-				wheeled = null;
-			}
+			Steps.wheel(steps, this, window, e);
 		}
 
 		@Override
 		public boolean isRead() {
-			return steps != null;
+			Steps s = steps;
+			return s != null && !s.over;
 		}
 
 		@Override
 		public ImageStack getStack() {
+			Steps.awaitOutside(steps);
 			return handedOut(super.getStack(), ip);
 		}
 
 		@Override
 		public ImageStack getImageStack() {
+			Steps.awaitOutside(steps);
 			return handedOut(super.getImageStack(), ip);
 		}
 
@@ -711,44 +731,62 @@ final class Opening implements ProgressEstimator.Follower {
 		// (synchronized in ImagePlus, but these wait before they take the lock)
 		@Override
 		public boolean lock() {
-			Steps.await(steps);
-			return super.lock();
+			return Steps.lock(steps, super::lock);
 		}
 
 		@Override
 		public boolean lockSilently() {
+			return Steps.lock(steps, super::lockSilently);
+		}
+
+		@Override
+		public void unlock() {
+			super.unlock();
+			unlocked(this);
+		}
+
+		// (they take the processor without getProcessor())
+		@Override
+		public ImageStatistics getRawStatistics() {
 			Steps.await(steps);
-			return super.lockSilently();
+			return super.getRawStatistics();
+		}
+
+		@Override
+		public ImageStatistics getStatistics(int mOptions, int nBins, double histMin, double histMax) {
+			Steps.await(steps);
+			return super.getStatistics(mOptions, nBins, histMin, histMax);
 		}
 
 		@Override
 		public void setSlice(int n) {
-			Steps s = steps();
-			if (s != null) s.to(n);
-			else super.setSlice(n);
+			Steps s = steps;
+			if (s == null || !s.to(n)) super.setSlice(n);
 		}
 
 		@Override
 		public int getCurrentSlice() {
-			Steps s = steps();
-			int n = s == null ? 0 : s.ahead();
+			int n = Steps.ahead(steps);
 			return n > 0 ? n : super.getCurrentSlice();
 		}
 
 		// (for the wheel's next tick, as getCurrentSlice)
 		@Override
 		public int getChannel() {
-			return Steps.position(steps(), 0, super.getChannel());
+			int n = Steps.ahead(steps, 0);
+			return n > 0 ? n : super.getChannel();
 		}
 
 		@Override
 		public int getSlice() {
-			return Steps.position(steps(), 1, super.getSlice());
+			int n = Steps.ahead(steps, 1);
+			return n > 0 ? n : super.getSlice();
 		}
 
 		@Override
 		public int getFrame() {
-			return Steps.position(steps(), 2, super.getFrame());
+			int n = Steps.ahead(steps, 2);
+			return n > 0 ? n : super.getFrame();
 		}
 
 		@Override
@@ -774,12 +812,6 @@ final class Opening implements ProgressEstimator.Follower {
 	/** The same as Image, for ImageJ's composites, and what drawing one takes. */
 	private static final class Composite extends CompositeImage implements Shown {
 		private volatile Steps steps;
-		/** Those the wheel's event began with that the event thread is in. */
-		private Steps wheeled;
-
-		private Steps steps() {
-			return Steps.now(steps, wheeled);
-		}
 
 		Composite(ImagePlus imp, int mode) {
 			super(imp, mode);
@@ -797,27 +829,24 @@ final class Opening implements ProgressEstimator.Follower {
 
 		@Override
 		public void wheel(StackWindow window, MouseWheelEvent e) {
-			wheeled = steps;
-			try {
-				Steps.wheel(wheeled, this, window, e);
-			}
-			finally {
-				wheeled = null;
-			}
+			Steps.wheel(steps, this, window, e);
 		}
 
 		@Override
 		public boolean isRead() {
-			return steps != null;
+			Steps s = steps;
+			return s != null && !s.over;
 		}
 
 		@Override
 		public ImageStack getStack() {
+			Steps.awaitOutside(steps);
 			return handedOut(super.getStack(), ip);
 		}
 
 		@Override
 		public ImageStack getImageStack() {
+			Steps.awaitOutside(steps);
 			return handedOut(super.getImageStack(), ip);
 		}
 
@@ -828,45 +857,69 @@ final class Opening implements ProgressEstimator.Follower {
 		}
 
 		@Override
-		public boolean lock() {
+		public ImageProcessor getChannelProcessor() {
 			Steps.await(steps);
-			return super.lock();
+			return super.getChannelProcessor();
+		}
+
+		@Override
+		public boolean lock() {
+			return Steps.lock(steps, super::lock);
 		}
 
 		@Override
 		public boolean lockSilently() {
+			return Steps.lock(steps, super::lockSilently);
+		}
+
+		@Override
+		public void unlock() {
+			super.unlock();
+			unlocked(this);
+		}
+
+		// (they take the processor without getProcessor())
+		@Override
+		public ImageStatistics getRawStatistics() {
 			Steps.await(steps);
-			return super.lockSilently();
+			return super.getRawStatistics();
+		}
+
+		@Override
+		public ImageStatistics getStatistics(int mOptions, int nBins, double histMin, double histMax) {
+			Steps.await(steps);
+			return super.getStatistics(mOptions, nBins, histMin, histMax);
 		}
 
 		@Override
 		public void setSlice(int n) {
-			Steps s = steps();
-			if (s != null) s.to(n);
-			else super.setSlice(n);
+			Steps s = steps;
+			if (s == null || !s.to(n)) super.setSlice(n);
 		}
 
 		@Override
 		public int getCurrentSlice() {
-			Steps s = steps();
-			int n = s == null ? 0 : s.ahead();
+			int n = Steps.ahead(steps);
 			return n > 0 ? n : super.getCurrentSlice();
 		}
 
 		// (for the wheel's next tick, as getCurrentSlice)
 		@Override
 		public int getChannel() {
-			return Steps.position(steps(), 0, super.getChannel());
+			int n = Steps.ahead(steps, 0);
+			return n > 0 ? n : super.getChannel();
 		}
 
 		@Override
 		public int getSlice() {
-			return Steps.position(steps(), 1, super.getSlice());
+			int n = Steps.ahead(steps, 1);
+			return n > 0 ? n : super.getSlice();
 		}
 
 		@Override
 		public int getFrame() {
-			return Steps.position(steps(), 2, super.getFrame());
+			int n = Steps.ahead(steps, 2);
+			return n > 0 ? n : super.getFrame();
 		}
 
 		@Override
@@ -904,18 +957,35 @@ final class Opening implements ProgressEstimator.Follower {
 	 * lock on the event thread, and a read that failed would leave the pixels of
 	 * the slice before at the new one. So the planes are waited for first, and
 	 * the step is made with them there.
+	 * <p>
+	 * That is later than ImageJ makes it, and it may not come under a command: it
+	 * would put another plane's pixels into the processor the command works on.
+	 * So whoever locks the image, or asks for its processor, stack or slice,
+	 * first waits for the steps under way, also for those that outlast the read.
+	 * A caller that cannot wait (the event thread; one that has the image's or
+	 * the window's monitor, which the step needs) locks it at once, and the
+	 * steps under way are given up. The waits end: a step waits for its plane,
+	 * which the read's end gives it too, and for no command.
 	 */
 	static final class Steps implements Runnable {
 		private final ImagePlus imp;
 		private final Opening opening;
 		/** ImageJ's setSlice. */
 		private final IntConsumer set;
-		/** Steps begun and not made yet (guarded by this). */
-		private int underWay;
+		/** Steps begun and not made yet, and those of them being made (guarded by this). */
+		private int underWay, making;
+		/** How often the image has been locked, and that as the wheel's last tick began (guarded by this). */
+		private int locks, locksAtTick;
+		/** The read is over. */
+		volatile boolean over;
+		/** ... and so are the steps: the image has let go of this (guarded by this). */
+		private boolean gone;
 		/** The wheel's thread, or null, and the slice it goes to (guarded by this). */
 		private Thread goes;
 		private int target;
-		/** Whether the event thread, whose field this is, is in ImageJ's code for the wheel. */
+		/** How often the image had been locked as the tick to it began. */
+		private int targetLocks;
+		/** Whether the event thread is in ImageJ's code for the wheel (guarded by this). */
 		private boolean inWheel;
 		/** Whether ImageJ saves the image, which then outlives its window. */
 		volatile boolean ignoresFlush;
@@ -936,60 +1006,141 @@ final class Opening implements ProgressEstimator.Follower {
 			return imp.getDisplayMode() == IJ.COMPOSITE ? imp.getNChannels() : 1;
 		}
 
-		/** setSlice(n). On a closed image it does nothing, as ImageJ's. */
-		void to(int n) {
+		/** setSlice(n), or false if ImageJ's is to make it: the steps are over. On a closed image it does nothing, as ImageJ's. */
+		boolean to(int n) {
 			// (the window notes channel, slice and frame before it calls this; a script's setSlice leaves them)
 			boolean noted = imp.getStackIndex(imp.getC(), imp.getZ(), imp.getT()) == n;
-			if (EventQueue.isDispatchThread() && inWheel) later(n);
-			else to(n, noted);
+			int before;
+			synchronized (this) {
+				if (gone) return false;
+				if (EventQueue.isDispatchThread() && inWheel) {
+					later(n);
+					return true;
+				}
+				before = locks;
+				underWay++;
+			}
+			try {
+				to(n, noted, before);
+			}
+			finally {
+				ended();
+			}
+			return true;
 		}
 
-		private void to(int n, boolean noted) {
-			if (n < 1 || n > imp.getStackSize()) {
-				set.accept(n);
-				return;
-			}
-			count(1);
+		/** A step under way, begun when the image had been locked so many times. */
+		private void to(int n, boolean noted, int locksBefore) {
 			try {
-				fetch(n);
+				if (n >= 1 && n <= imp.getStackSize()) fetch(n);
 				synchronized (imp) {
-					// (another step may have come in between, or a command that took planes away)
-					if (noted && imp.isDisplayedHyperStack() && n <= imp.getStackSize()) {
-						int[] p = imp.convertIndexToPosition(n);
-						imp.updatePosition(p[0], p[1], p[2]);
+					if (!begins(locksBefore)) return;
+					try {
+						// (another step may have come in between, or a command that took planes away)
+						if (noted && imp.isDisplayedHyperStack() && n >= 1 && n <= imp.getStackSize()) {
+							int[] p = imp.convertIndexToPosition(n);
+							imp.updatePosition(p[0], p[1], p[2]);
+						}
+						set.accept(n);
 					}
-					set.accept(n);
+					finally {
+						made();
+					}
 				}
 			}
 			catch (RuntimeException e) {
 				if (!isCancelled(e)) throw e;
 			}
-			finally {
-				count(-1);
-			}
+		}
+
+		/** Whether a step may be made now: not under a command that locked the image since, nor on a closed image, whose steps are not waited for. */
+		private synchronized boolean begins(int locksBefore) {
+			if (opening.isEnded() || locks != locksBefore && imp.isLocked()) return false;
+			making++;
+			return true;
+		}
+
+		private synchronized void made() {
+			making--;
+			notifyAll();
+		}
+
+		private synchronized void ended() {
+			underWay--;
+			notifyAll();
+			letGo();
+		}
+
+		/** The read is over: with the last step under way, the image is what its superclass is. */
+		synchronized void readIsOver() {
+			over = true;
+			letGo();
+		}
+
+		private void letGo() {
+			if (!over || underWay > 0 || inWheel || gone) return;
+			gone = true;
+			((Shown) imp).steps(null);
 		}
 
 		private synchronized boolean isUnderWay() {
 			return underWay > 0;
 		}
 
-		private synchronized void count(int by) {
-			underWay += by;
-			notifyAll();
+		/** Whether a command that waits for the steps has to go on waiting. */
+		private synchronized boolean holdsUp() {
+			return making > 0 || underWay > 0 && !opening.isEnded();
 		}
 
-		/**
-		 * Waits for the steps under way, as whoever asks for the image's
-		 * processor or locks it would act on the slice before. Not on the event
-		 * thread, nor with the image's lock held, which the step needs.
-		 */
+		/** Whether the calling thread can wait for the steps: see above. */
+		private boolean canWait() {
+			Thread t = Thread.currentThread();
+			ImageWindow w = imp.getWindow();
+			if (EventQueue.isDispatchThread() || Thread.holdsLock(imp) || w != null && Thread.holdsLock(w)) return false;
+			// (it has the image: the steps begun before are given up)
+			if (imp.isLocked() && !imp.isLockedByAnotherThread()) return false;
+			synchronized (this) {
+				return t != goes && (over || t != opening.opener);
+			}
+		}
+
+		/** Waits for the steps under way, if the calling thread can: whoever asks for the image's processor would act on the slice before. */
 		static void await(Steps s) {
-			if (s == null || Thread.currentThread() == s.opening.opener || Thread.holdsLock(s.imp) || EventQueue.isDispatchThread()) return;
+			if (s == null || !s.isUnderWay() || !s.canWait()) return;
 			boolean interrupted = false;
 			synchronized (s) {
-				while (s.underWay > 0 && Thread.currentThread() != s.goes && s.opening.isRead()) interrupted |= pause(s);
+				while (s.holdsUp()) interrupted |= pause(s);
 			}
 			if (interrupted) Thread.currentThread().interrupt();
+		}
+
+		/** The same for what ImageJ's window asks too, on its way to the next step, and HeapFit for another image. */
+		static void awaitOutside(Steps s) {
+			if (s != null && s.isUnderWay() && s.canWait() && !fromWindow() && !fromHeapFit()) await(s);
+		}
+
+		/** What lock gives, one of ImageJ's two: with no step under way, or else those are given up. */
+		static boolean lock(Steps s, BooleanSupplier lock) {
+			if (s == null) return lock.getAsBoolean();
+			boolean waits = s.canWait();
+			for (;;) {
+				await(s);
+				synchronized (s.imp) {
+					if (waits && s.holdsUp()) continue; // (one has begun since)
+					boolean locked = lock.getAsBoolean();
+					if (locked) s.locked();
+					return locked;
+				}
+			}
+		}
+
+		/** The image was locked. Its monitor is held. */
+		private synchronized void locked() {
+			locks++;
+			// (the window has noted where the steps now given up were to lead)
+			if (underWay == 0 || inWheel || !imp.isDisplayedHyperStack()) return;
+			int[] p = imp.convertIndexToPosition(imp.getCurrentSlice());
+			imp.updatePosition(p[0], p[1], p[2]);
 		}
 
 		/** The image is flushed: closed, unless a command or a save goes on with it. */
@@ -1026,13 +1177,12 @@ final class Opening implements ProgressEstimator.Follower {
 		 * is by then, past the planes in between.
 		 */
 		static void wheel(Steps s, ImagePlus imp, StackWindow window, MouseWheelEvent e) {
-			if (s != null) {
-				s.inWheel = true;
+			if (s != null && s.wheels(true)) {
 				try {
 					window.mouseWheelMoved(e);
 				}
 				finally {
-					s.inWheel = false;
+					s.wheels(false);
 				}
 			}
 			// Once it is read, ImageJ makes the step here. It takes the window's lock
@@ -1045,15 +1195,13 @@ final class Opening implements ProgressEstimator.Follower {
 			}
 		}
 
-		/** The steps of an image that is being read, or that was when the wheel's event began which the event thread is in; else null. */
-		static Steps now(Steps steps, Steps wheeled) {
-			return steps != null || wheeled == null || !EventQueue.isDispatchThread() ? steps : wheeled;
-		}
-
-		/** Channel (axis 0), slice or frame of the slice the wheel is going to, for its next tick; else at. */
-		static int position(Steps s, int axis, int at) {
-			int n = s == null ? 0 : s.ahead();
-			return n > 0 && n <= s.imp.getStackSize() ? s.imp.convertIndexToPosition(n)[axis] : at;
+		/** The event thread enters ImageJ's code for the wheel (false: the steps are over), or leaves it. */
+		private synchronized boolean wheels(boolean in) {
+			if (gone) return false;
+			inWheel = in;
+			locksAtTick = locks;
+			letGo();
+			return true;
 		}
 
 		/** The title was set, without the mark. */
@@ -1061,16 +1209,26 @@ final class Opening implements ProgressEstimator.Follower {
 			if (s != null && EventQueue.isDispatchThread()) s.opening.mark();
 		}
 
-		/** For the next tick of the wheel: the slice it is going to, or 0. */
-		int ahead() {
-			if (!EventQueue.isDispatchThread() || !inWheel) return 0;
-			synchronized (this) {
-				return target;
+		/** For the next tick of the wheel: the slice it is going to, or 0. Others wait until the steps are made. */
+		static int ahead(Steps s) {
+			if (s == null) return 0;
+			awaitOutside(s);
+			if (!EventQueue.isDispatchThread()) return 0;
+			synchronized (s) {
+				return s.inWheel ? s.target : 0;
 			}
 		}
 
-		private synchronized void later(int n) {
+		/** The same as channel (axis 0), slice or frame. */
+		static int ahead(Steps s, int axis) {
+			int n = ahead(s);
+			return n > 0 && n <= s.imp.getStackSize() ? s.imp.convertIndexToPosition(n)[axis] : 0;
+		}
+
+		/** this held. */
+		private void later(int n) {
 			target = n;
+			targetLocks = locksAtTick;
 			if (goes != null) return;
 			Thread t = new Thread(this, "PFV wheel");
 			t.start();
@@ -1081,14 +1239,15 @@ final class Opening implements ProgressEstimator.Follower {
 		@Override
 		public void run() {
 			for (boolean there = false; !there;) {
-				int n;
+				int n, before;
 				synchronized (this) {
 					n = target;
+					before = targetLocks;
 				}
 				boolean made = false;
 				try {
 					// (the window has noted channel, slice and frame, but the step before may have set its own since)
-					to(n, true);
+					to(n, true, before);
 					imp.updateStatusbarValue();
 					made = true;
 				}
@@ -1098,7 +1257,7 @@ final class Opening implements ProgressEstimator.Follower {
 						if (there || !made) {
 							target = 0;
 							goes = null;
-							count(-1);
+							ended();
 						}
 					}
 				}

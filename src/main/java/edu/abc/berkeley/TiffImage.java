@@ -439,14 +439,19 @@ public final class TiffImage {
 		Object[] planes = read(0, planes(), what);
 		if (!sameTimes(opened, state())) {
 			if (info[TIFF_IMAGEJ] != 0) checkUnchanged();
-			FolderPrefetch.log(changed(title));
+			logChanged(title, "its file changed");
 		}
 		return planes;
 	}
 
-	/** The Log's line for an image whose file changed while it was read. */
-	static String changed(String name) {
-		return name + ": its file changed while it was read, so some of its planes may be from before the change and others from after it; open it again";
+	/** The Log's line for an image whose file changed (as what says) while it was read. The image is there: a Log that fails does not take it away. */
+	static void logChanged(String name, String what) {
+		try {
+			FolderPrefetch.log(name + ": " + what + " while it was read, so some of its planes may be from before the change and others from after it; open it again");
+		}
+		catch (RuntimeException e) {
+			e.printStackTrace();
+		}
 	}
 
 	/**

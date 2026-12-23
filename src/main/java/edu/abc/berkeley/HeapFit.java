@@ -792,7 +792,9 @@ public final class HeapFit {
 							}
 						}
 						if (!goOn) {
-							ranShort(p, ranShort, canary);
+							// (stopped meanwhile: as above)
+							if (stop != null && stop.isRaised()) ranShort.set(true);
+							else ranShort(p, ranShort, canary);
 							break;
 						}
 					}
@@ -1052,6 +1054,11 @@ public final class HeapFit {
 	private static synchronized SoftReference<byte[]> reserve() {
 		if (reserve.get() == null) reserve = new SoftReference<byte[]>(new byte[(int) reserveBytes() - 64]);
 		return reserve;
+	}
+
+	/** For tests: the reserve every allocation looks at, or null if one has freed it. */
+	static synchronized Object reserveForTests() {
+		return reserve.get();
 	}
 
 	// --- The JVM ---

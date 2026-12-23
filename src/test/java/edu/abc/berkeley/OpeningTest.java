@@ -24,7 +24,9 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -54,6 +56,7 @@ import ij.plugin.GaussianBlur3D;
 import ij.plugin.HyperStackConverter;
 import ij.plugin.Slicer;
 import ij.plugin.ZProjector;
+import ij.process.ImageProcessor;
 import ij.process.LUT;
 import ij.process.StackConverter;
 import ij.process.StackStatistics;
@@ -388,6 +391,189 @@ public class OpeningTest {
 		}
 	}
 
+	/** What a command can begin with, and what it finds then: the slice, by its number or first pixel, or 20 if it only waits. */
+	private interface Begins {
+		Object with(ImagePlus imp);
+	}
+
+	/** setSlice(n), which waits for its plane until free is counted down. */
+	private static Future<?> stepUnderWay(ImagePlus imp, int n, CountDownLatch free) throws Exception {
+		CountDownLatch asked = new CountDownLatch(1);
+		Opening.beforePlane = () -> {
+			asked.countDown();
+			OpeningWindowTest.InWindows.await(free);
+		};
+		Future<?> step = later(() -> {
+			imp.setSlice(n);
+			return "made";
+		});
+		assertTrue("the step is under way", asked.await(10, TimeUnit.SECONDS));
+		return step;
+	}
+
+	/** A step still under way when the read ends is made before a command has the image, whatever that begins with; not while it works on it. */
+	@Test
+	public void aStepThatOutlastsTheRead() throws Exception {
+		Map<String, Begins> all = new LinkedHashMap<String, Begins>();
+		all.put("lock", imp -> imp.lock() ? imp.getCurrentSlice() : -1);
+		all.put("lockSilently", imp -> imp.lockSilently() ? imp.getCurrentSlice() : -1);
+		all.put("getProcessor", imp -> id(imp.getProcessor()) + 1);
+		all.put("getChannelProcessor", imp -> imp.getChannelProcessor() != null ? 20 : -1);
+		all.put("getStack", imp -> imp.getStack().getSize() > 0 ? 20 : -1);
+		all.put("getImageStack", imp -> imp.getImageStack().getSize() > 0 ? 20 : -1);
+		all.put("getCurrentSlice", imp -> imp.getCurrentSlice());
+		all.put("getStatistics", imp -> {
+			imp.setRoi(0, 0, 1, 1);
+			return (int) imp.getStatistics().mean + 1;
+		});
+		all.put("getRawStatistics", imp -> {
+			imp.setRoi(0, 0, 1, 1);
+			return (int) imp.getRawStatistics().mean + 1;
+		});
+		for (int channels : new int[] { 1, 3 }) {
+			path = HeldOpening.write(tmp.getRoot(), "ij", channels, 60, 60, 50);
+			for (Map.Entry<String, Begins> begins : all.entrySet()) {
+				String what = begins.getKey() + ", " + channels + " channels";
+				HeldOpening o = held();
+				if (channels > 1) {
+					// (drawn once, it has a processor for each channel)
+					o.imp.setDisplayMode(IJ.COMPOSITE);
+					((CompositeImage) o.imp).updateImage();
+				}
+				CountDownLatch free = new CountDownLatch(1);
+				Future<?> step = stepUnderWay(o.imp, 20, free);
+				o.go();
+				assertFalse(what, Opening.isRead(o.imp));
+				Future<?> command = later(() -> begins.getValue().with(o.imp));
+				assertEquals(what, WAITS, within(command, 150));
+				assertTrue("another image's opening does not wait", within(later(() -> HeapFit.heldBy(o.imp)), 2000) != WAITS);
+				free.countDown();
+				assertEquals(what, 20, within(command, 5000));
+				assertEquals(what, "made", within(step, 5000));
+				Opening.beforePlane = null;
+				o.imp.unlock();
+				o.close();
+			}
+		}
+	}
+
+	/** ... nor on the thread that opened the image, once it does other work. */
+	@Test
+	public void aStepBesideTheThreadThatOpenedTheImage() throws Exception {
+		HeldOpening o = held();
+		CountDownLatch free = new CountDownLatch(1);
+		Future<?> step = stepUnderWay(o.imp, 20, free);
+		o.go();
+		Thread.sleep(200);
+		// (enough for every thread of the pool that has nothing to do)
+		List<Future<?>> commands = new ArrayList<Future<?>>();
+		for (int k = 0; k < 40; k++) commands.add(later(() -> id(o.imp.getProcessor())));
+		Thread.sleep(200);
+		free.countDown();
+		for (Future<?> command : commands) assertEquals(19, within(command, 5000));
+		assertEquals("made", within(step, 5000));
+		o.close();
+	}
+
+	/** Who cannot wait for a step (the event thread, a thread that holds the image's monitor) has the image at once, and the step is given up; the next ones are made. */
+	@Test
+	public void aStepUnderACommandThatDidNotWait() throws Exception {
+		for (boolean isRead : new boolean[] { false, true }) {
+			for (boolean onEventThread : new boolean[] { false, true }) {
+				String what = (isRead ? "after" : "during") + " the read, " + (onEventThread ? "event thread" : "monitor");
+				HeldOpening o = held();
+				CountDownLatch free = new CountDownLatch(1), over = new CountDownLatch(1), locked = new CountDownLatch(1);
+				Future<?> step = stepUnderWay(o.imp, 20, free);
+				if (isRead) o.go();
+				String[] seen = { "", "" };
+				Future<?> command = later(() -> {
+					Runnable first = () -> {
+						synchronized (o.imp) {
+							assertTrue(o.imp.lock());
+						}
+						seen[0] = id(o.imp.getProcessor()) + " at " + o.imp.getCurrentSlice();
+					}, then = () -> seen[1] = id(o.imp.getProcessor()) + " at " + o.imp.getCurrentSlice();
+					if (onEventThread) java.awt.EventQueue.invokeAndWait(first);
+					else first.run();
+					locked.countDown();
+					over.await(10, TimeUnit.SECONDS);
+					if (onEventThread) java.awt.EventQueue.invokeAndWait(then);
+					else then.run();
+					return seen[0] + ", " + seen[1];
+				});
+				assertTrue(what, locked.await(5, TimeUnit.SECONDS));
+				free.countDown();
+				assertEquals(what, "made", within(step, 5000));
+				over.countDown();
+				assertEquals(what, "0 at 1, 0 at 1", within(command, 5000));
+				o.imp.unlock();
+				Opening.beforePlane = null;
+				o.imp.setSlice(30);
+				assertEquals(what, 29, id(o.imp.getProcessor()));
+				o.go();
+				o.imp.setSlice(31);
+				assertEquals(what, 30, id(o.imp.getProcessor()));
+				o.close();
+			}
+		}
+	}
+
+	/** An image that cannot be read: a command does not wait for a step whose plane does not come, and the step is not made. */
+	@Test
+	public void aStepThatOutlastsAFailedRead() throws Exception {
+		HeldOpening o = new HeldOpening(path, new RuntimeException("cannot be read"), false);
+		CountDownLatch free = new CountDownLatch(1);
+		Future<?> step = stepUnderWay(o.imp, 20, free);
+		o.go();
+		assertEquals(true, within(later(() -> o.imp.lock()), 2000));
+		free.countDown();
+		assertEquals("made", within(step, 5000));
+		assertEquals(1, o.imp.getCurrentSlice());
+		assertEquals(0, id(o.imp.getProcessor()));
+		o.imp.unlock();
+
+		// ... nor is one whose plane is there, but that has not begun with it
+		HeldOpening p = new HeldOpening(path, new RuntimeException("cannot be read"), false);
+		Opening.beforePlane = null;
+		p.imp.setSlice(20);
+		p.imp.setSlice(1);
+		Future<?> late;
+		synchronized (p.imp) {
+			late = later(() -> {
+				p.imp.setSlice(20);
+				return "made";
+			});
+			assertEquals(WAITS, within(late, 300));
+			p.go();
+			assertEquals(0, within(later(() -> id(p.imp.getProcessor())), 2000));
+		}
+		assertEquals("made", within(late, 5000));
+		assertEquals(0, id(p.imp.getProcessor()));
+	}
+
+	/** While a command has the image, it does not turn virtual, which would give it another processor: once it is unlocked. */
+	@Test
+	public void turnsVirtualAfterACommand() throws Exception {
+		HeldOpening o = new HeldOpening(path, new HeapFit.DoesNotFit("held"), false);
+		assertTrue(o.imp.lock());
+		ImageProcessor ip = o.imp.getProcessor();
+		Object pixels = ip.getPixels();
+		o.go();
+		HeldOpening.settle();
+		assertTrue(raw(o.imp) instanceof Opening.Planes);
+		assertTrue("a command that asks for the stack gets the virtual one", o.imp.getStack().isVirtual());
+		assertSame(ip, o.imp.getProcessor());
+		assertSame(pixels, ip.getPixels());
+		o.imp.lock();
+		o.imp.unlock();
+		HeldOpening.settle();
+		assertTrue("locked twice, unlocked once", raw(o.imp) instanceof Opening.Planes);
+		o.imp.unlock();
+		HeldOpening.settle();
+		assertTrue(raw(o.imp) instanceof ParallelVirtualStack);
+		o.close();
+	}
+
 	/** The planes shown early cannot be read (the file is away for a moment): the step waits for the whole read, and nothing is mixed up. */
 	@Test
 	public void theSmallReaderFails() throws Exception {
@@ -402,7 +588,10 @@ public class OpeningTest {
 			return first + " " + id(o.imp.getProcessor());
 		});
 		assertEquals(WAITS, within(steps, 1000));
-		assertEquals("the image stays where it was", 1, o.imp.getCurrentSlice());
+		assertEquals("a command that asks for the slice waits for the step", WAITS, within(later(() -> o.imp.getCurrentSlice()), 200));
+		int[] at = { 0 };
+		java.awt.EventQueue.invokeAndWait(() -> at[0] = o.imp.getCurrentSlice());
+		assertEquals("the image stays where it was", 1, at[0]);
 		assertTrue(away.renameTo(f));
 		o.go();
 		assertEquals("20 4", within(steps, 5000));

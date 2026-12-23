@@ -281,6 +281,58 @@ public class StoppedReadTest {
 		}
 	}
 
+	/** An allocation that is stopped, between two planes or in a collection near the heap's end, leaves the reserve to the other images'. */
+	@Test
+	public void theReserveStays() {
+		HeapFit.shortPlanes(2, 100);
+		Object reserve = HeapFit.reserveForTests();
+		assertTrue(reserve != null);
+		StopFlag between = new StopFlag();
+		assertTrue(doesNotFit(between, 1 << 10, between::raise));
+		assertSame("stopped between two planes", reserve, HeapFit.reserveForTests());
+		StopFlag atTheEnd = new StopFlag();
+		int[] collections = { 0 };
+		HeapFit.gcForTests = () -> {
+			collections[0]++;
+			atTheEnd.raise();
+		};
+		try {
+			// (planes said to be as large as the heap)
+			assertTrue(doesNotFit(atTheEnd, HeapFit.MAX_HEAP, () -> { }));
+		}
+		finally {
+			HeapFit.gcForTests = null;
+		}
+		assertTrue("it was stopped in a collection", collections[0] > 0);
+		assertSame("stopped in a collection", reserve, HeapFit.reserveForTests());
+	}
+
+	private static boolean doesNotFit(StopFlag stop, long planeBytes, Runnable atEachPlane) {
+		try {
+			stop.during(() -> HeapFit.planes(4096, planeBytes, byte[][]::new, i -> {
+				atEachPlane.run();
+				return new byte[1];
+			}));
+			return false;
+		}
+		catch (HeapFit.DoesNotFit e) {
+			return true;
+		}
+	}
+
+	/** A Zarr's folder or file that could not be looked at once has not changed. */
+	@Test
+	public void aStateThatCannotBeRead() throws Exception {
+		ZarrImage zarr = ZarrImage.open(new File(HeldOpening.write(tmp.getRoot(), "zarr", 1, 8, 60, 50)));
+		List<Object> before = zarr.state(), now = new ArrayList<Object>(before);
+		assertFalse(ZarrImage.differ(before, zarr.state()));
+		now.set(0, null);
+		assertFalse(ZarrImage.differ(before, now));
+		assertFalse(ZarrImage.differ(now, before));
+		now.set(1, Arrays.<Object>asList(1L, 2L));
+		assertTrue(ZarrImage.differ(before, now));
+	}
+
 	// --- A file that changes while it is read ---
 
 	@Test
@@ -292,7 +344,8 @@ public class StoppedReadTest {
 			assertEquals(kind + ", its rights changed", "", said(path, () -> new File(path).setWritable(false)));
 			new File(path).setWritable(true);
 			String line = said(path, () -> replace(other, path));
-			assertTrue(kind + ", saved again: " + line, line.contains(new File(path).getName() + ": its file changed while it was read"));
+			String says = kind.equals("zarr") ? "its files changed, or something was put into its folder, while it was read" : "its file changed while it was read";
+			assertTrue(kind + ", saved again: " + line, line.contains(new File(path).getName() + ": " + says));
 			assertEquals("one line: " + line, 1, line.trim().split("\n").length);
 		}
 	}
