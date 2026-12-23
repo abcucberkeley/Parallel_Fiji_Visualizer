@@ -69,7 +69,7 @@ public final class HeapFit {
 	 * maxMemory() and resizes it, and the room an image needs would change
 	 * between two looks.
 	 */
-	private static final long MAX_HEAP = Runtime.getRuntime().maxMemory();
+	static final long MAX_HEAP = Runtime.getRuntime().maxMemory();
 	/** The bytes of an array before its elements: 16 with compressed class pointers, else 24. */
 	static final int HEADER = "true".equals(vmOption("UseCompressedClassPointers")) ? 16 : 24;
 	/**

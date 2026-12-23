@@ -375,7 +375,8 @@ public class SparePlanesTest {
 		// (arrays that have no region of G1 for themselves; 400 are 40 MB, and what other threads use meanwhile moves the room a little)
 		long bytes = 100_000, each = HeapFit.needed(1, bytes), claimed = 800 * each;
 		int all = 1_000_000;
-		assertEquals(Math.min(Runtime.getRuntime().maxMemory() / 16, 512L << 20), HeapFit.spareLimit);
+		// (of the maximum as it was first: Java 8's parallel collector moves it by a few percent as it goes)
+		assertEquals(Math.min(HeapFit.MAX_HEAP / 16, 512L << 20), HeapFit.spareLimit);
 		HeapFit.heapForTests = 1L << 50;
 		assertEquals("the limit", LIMIT / each, HeapFit.spare(all, bytes));
 		assertEquals("as many as wanted", 3, HeapFit.spare(3, bytes));
