@@ -65,7 +65,7 @@ final class WarmUp {
 	private static void names() {
 		String[] names = new String[8];
 		for (int i = 0; i < names.length; i++) names[i] = "Cam" + (i % 2 == 0 ? "A" : "B") + "_ch0_Iter_000" + i / 2 + "_488nm_0x_0y_0z_000" + i / 2 + "t.tif";
-		names = ij.util.StringSorter.sortNumerically(names);
+		names = SeriesLayout.sortNumerically(names);
 		SeriesLayout.detect(names);
 		SeriesLayout.distinguishingNames(names);
 	}
