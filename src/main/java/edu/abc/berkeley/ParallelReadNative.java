@@ -86,8 +86,9 @@ public class ParallelReadNative {
 	/**
 	 * {@link #getTiffInfo}, followed by where each directory of a file of
 	 * several starts. A read given these goes straight to its slices'
-	 * directories instead of walking all those before them, and reads wrong
-	 * pixels if the file has changed since: only for a caller that looks
+	 * directories instead of walking all those before them. It fails if the
+	 * links it looks at show that the file has changed since, which they do not
+	 * always: only for a caller that looks at the file's times as well
 	 * ({@link TiffImage#readBlock}).
 	 */
 	native long[] getTiffInfoAndPlaces(String fileName);

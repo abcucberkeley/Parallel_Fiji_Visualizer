@@ -6,8 +6,8 @@
 // (cpp-tiff's TiffInfo, as a long[] for Java). Every read takes that
 // description back; one that also says where each directory starts
 // (getTiffInfoAndPlaces) spares a read of a few slices of a deep stack the
-// walk to them, but holds only while the file stays as it was (TiffImage.java
-// looks). A read returns ImageJ planes for the file's slices
+// walk to them, but holds only while the file stays as it was: TiffImage.java
+// looks at its times, and the read at its links (placesHold). A read returns ImageJ planes for the file's slices
 // [zStart, zEnd): one per slice, or for images with several samples per pixel
 // one per sample, a slice's samples one after another (as ImageJ orders
 // channels). 8-bit color is instead packed into ImageJ RGB pixels by RGB8.
@@ -78,12 +78,17 @@ double now() {
 	return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-bool infoFromJava(JNIEnv* env, jlongArray a, TiffInfo& info) {
+// The most directories libtiff follows (its TIFF_MAX_DIR_COUNT)
+const jlong mostDirectories = 1048576;
+
+// places: where the directories of the file described start, if a says so. The
+// image may have been opened with more or fewer: info.offsets has one for each
+// of its own, 0 (which cpp-tiff walks to) where the file has none.
+bool infoFromJava(JNIEnv* env, jlongArray a, TiffInfo& info, std::vector<uint64_t>& places) {
 	const jsize length = a == nullptr ? 0 : env->GetArrayLength(a);
 	jlong v[I_COUNT];
 	if (length >= I_COUNT) env->GetLongArrayRegion(a, 0, I_COUNT, v);
-	// (after the fields nothing, or where each directory starts)
-	if (length < I_COUNT || (length > I_COUNT && (jlong)(length - I_COUNT) != v[I_DIRECTORIES])) {
+	if (length < I_COUNT || (length > I_COUNT && (v[I_DIRECTORIES] < 0 || v[I_DIRECTORIES] > mostDirectories))) {
 		pfv::throwRuntime(env, "Invalid TIFF description: get it from getTiffInfo");
 		return false;
 	}
@@ -101,8 +106,10 @@ bool infoFromJava(JNIEnv* env, jlongArray a, TiffInfo& info) {
 	info.imageJ = v[I_IMAGEJ] != 0;
 	info.imageJImages = (uint64_t)v[I_IMAGEJ_IMAGES];
 	if (length > I_COUNT) {
-		info.offsets.resize((size_t)(length - I_COUNT));
-		env->GetLongArrayRegion(a, I_COUNT, length - I_COUNT, reinterpret_cast<jlong*>(info.offsets.data()));
+		places.resize((size_t)(length - I_COUNT));
+		env->GetLongArrayRegion(a, I_COUNT, length - I_COUNT, reinterpret_cast<jlong*>(places.data()));
+		info.offsets = places;
+		info.offsets.resize((size_t)info.directories);
 	}
 	return true;
 }
@@ -145,6 +152,7 @@ void release(void* buf, uint64_t bytes) {
 struct Request {
 	std::string path; // as the libraries open it (see pfv::nativePath)
 	TiffInfo info;
+	std::vector<uint64_t> places; // of the file's directories, if they are not to be walked to
 	uint64_t zStart = 0, slices = 0;
 
 	uint64_t sliceBytes() const { return info.x * info.y * info.samples * (info.bits / 8); }
@@ -155,7 +163,7 @@ struct Request {
 // The read of slices [zStart, zEnd), checked to lie in the file and to have
 // samples elemBytes wide. On failure a Java exception is pending.
 bool request(JNIEnv* env, jstring fileName, jlongArray jInfo, jlong zStart, jlong zEnd, uint64_t elemBytes, Request& r) {
-	if (!infoFromJava(env, jInfo, r.info)) return false;
+	if (!infoFromJava(env, jInfo, r.info, r.places)) return false;
 	if (zStart < 0 || zEnd <= zStart || (uint64_t)zEnd > r.info.z) {
 		pfv::throwRuntime(env, "The slices to read lie outside the TIFF");
 		return false;
@@ -206,6 +214,43 @@ bool hostBigEndian() {
 	uint8_t first;
 	memcpy(&first, &one, 1);
 	return first == 0;
+}
+
+// Whether a directory (of a file of size bytes) starts at at, and links to the
+// one at next (0: is the last). Its entries are only counted, and must lie in
+// the file with the link: anything may be there.
+bool linksTo(pfv::RawFile& f, uint64_t size, bool big, bool be, uint64_t at, uint64_t next) {
+	const unsigned countBytes = big ? 8 : 2, entryBytes = big ? 20 : 12, linkBytes = big ? 8 : 4;
+	uint8_t b[8];
+	if (at == 0 || at > size || size - at < countBytes || !f.readAt(b, countBytes, at)) return false;
+	const uint64_t entries = fromBytes(b, countBytes, be);
+	if (entries == 0 || entries > 65535) return false; // (more libtiff does not take)
+	const uint64_t link = countBytes + entries * entryBytes;
+	return size - at >= link + linkBytes && f.readAt(b, linkBytes, at + link) && fromBytes(b, linkBytes, be) == next;
+}
+
+// Whether the directories of the file's slices [z0, z1) are still at places,
+// where they were when it was described, as far as their links tell: those of
+// the slices and of the one before them; and so that a file whose directories
+// all moved by a whole number of them shows (saved again with a slice less,
+// say), the header's, the first directory's and the last one's. What cannot
+// show is another order, or number, of directories between the second and the
+// one before z0, or between z1 and the last, that leaves all these in place.
+bool placesHold(const std::string& path, const std::vector<uint64_t>& places, uint64_t z0, uint64_t z1) {
+	pfv::RawFile f(path.c_str());
+	const int64_t length = f.isOpen() ? f.size() : -1;
+	uint8_t h[8];
+	if (length < 8 || !f.readAt(h, 8, 0) || h[0] != h[1] || (h[0] != 'I' && h[0] != 'M')) return false;
+	const uint64_t size = (uint64_t)length, n = places.size();
+	const bool be = h[0] == 'M', big = fromBytes(h + 2, 2, be) == 43;
+	if (!big && fromBytes(h + 2, 2, be) != 42) return false;
+	if (big && (fromBytes(h + 4, 2, be) != 8 || !f.readAt(h, 8, 8))) return false;
+	if (z1 > n || n == 0 || (big ? fromBytes(h, 8, be) : fromBytes(h + 4, 4, be)) != places[0]) return false;
+	const auto holds = [&](uint64_t d) { return linksTo(f, size, big, be, places[d], d + 1 < n ? places[d + 1] : 0); };
+	if (!holds(0) || !holds(n - 1)) return false;
+	for (uint64_t d = z0 > 0 ? z0 - 1 : 0; d < z1; d++)
+		if (!holds(d)) return false;
+	return true;
 }
 
 // The first strip's offset and the byte order, from the first directory of a
@@ -590,6 +635,14 @@ bool readSlabs(JNIEnv* env, const Request& r, const ImageJStack& s, Deliver deli
 		tRead += b - a;
 		tDeliver += now() - b;
 	}
+	// After the read, not before: a file put in place of this one before or
+	// during the read is there now, whatever the file system still says of its
+	// times. (What cpp-tiff makes of a wrong place is an error or other pixels,
+	// both dropped here.) TiffImage.java then reads again without places.
+	if (ok && !r.places.empty() && !placesHold(r.path, r.places, r.zStart, r.zStart + r.slices)) {
+		pfv::throwRuntime(env, "The TIFF's directories are no longer where they were");
+		ok = false;
+	}
 	const double t1 = now();
 	release(buf, per * sliceBytes);
 	if (timing())
@@ -774,7 +827,8 @@ namespace {
 
 // One open and one walk of the file's directories; see the top of this file.
 // With places, where each directory starts follows the fields, for a file of
-// several whose directories the walk all found.
+// several whose directories the walk all found, and whose last links to none:
+// placesHold could not tell a file whose links lead back, or nowhere.
 jlongArray describe(JNIEnv* env, jstring fileName, bool places) {
 	pfv::NativePath path;
 	if (!pfv::nativePath(env, fileName, path)) return nullptr;
@@ -799,7 +853,8 @@ jlongArray describe(JNIEnv* env, jstring fileName, bool places) {
 	v[I_IMAGEJ] = info.imageJ ? 1 : 0;
 	v[I_IMAGEJ_IMAGES] = (jlong)info.imageJImages;
 	v[I_DATA_OFFSET] = info.imageJ && info.z > 1 ? imageJDataOffset(path.native) : -1;
-	const jsize n = places && info.directories > 1 && info.offsets.size() == info.directories ? (jsize)info.offsets.size() : 0;
+	const jsize n = places && info.directories > 1 && info.offsets.size() == info.directories
+		&& placesHold(path.native, info.offsets, 0, 1) ? (jsize)info.offsets.size() : 0;
 	jlongArray out = env->NewLongArray(I_COUNT + n);
 	if (out == nullptr) return nullptr;
 	env->SetLongArrayRegion(out, 0, I_COUNT, v);

@@ -91,9 +91,10 @@ public final class TiffImage {
 		this.path = path;
 		this.title = new File(path).getName();
 		List<Object> before = state();
+		boolean settled = settled(before);
 		long[] file = new ParallelReadNative().getTiffInfoAndPlaces(path);
 		this.info = Arrays.copyOf(file, TIFF_FIELDS);
-		keep(before, file, settled(before));
+		keep(before, file, settled);
 		long w = info[TIFF_WIDTH], h = info[TIFF_HEIGHT];
 		if (w * h > Integer.MAX_VALUE - 8)
 			throw new IllegalArgumentException(title + " is too large for ImageJ: its slices are " + w + " x " + h + " pixels");
@@ -257,24 +258,26 @@ public final class TiffImage {
 	 * What tells the file from the one of that name before a change of it: its
 	 * size, times and file key; where the system has it (not Windows) also the
 	 * time of its last change of any kind, which programs that set the other
-	 * times back cannot set. Null if it cannot be told.
+	 * times back do not set (some network file systems, sshfs for one, give the
+	 * time of change for it). Null if it cannot be told.
 	 */
-	private List<Object> state() {
-		List<Object> state = null;
+	static List<Object> state(String path) {
 		try {
 			Path p = Paths.get(path);
 			if (p.getFileSystem().supportedFileAttributeViews().contains("unix")) {
 				Map<String, Object> a = Files.readAttributes(p, "unix:size,lastModifiedTime,creationTime,fileKey,ctime");
-				state = Arrays.asList(a.get("size"), a.get("lastModifiedTime"), a.get("creationTime"), a.get("fileKey"), a.get("ctime"));
+				return Arrays.asList(a.get("size"), a.get("lastModifiedTime"), a.get("creationTime"), a.get("fileKey"), a.get("ctime"));
 			}
-			else {
-				BasicFileAttributes a = Files.readAttributes(p, BasicFileAttributes.class);
-				state = Arrays.<Object>asList(a.size(), a.lastModifiedTime(), a.creationTime(), a.fileKey());
-			}
+			BasicFileAttributes a = Files.readAttributes(p, BasicFileAttributes.class);
+			return Arrays.<Object>asList(a.size(), a.lastModifiedTime(), a.creationTime(), a.fileKey());
 		}
 		catch (IOException | RuntimeException e) {
-			// (it cannot be told)
+			return null;
 		}
+	}
+
+	private List<Object> state() {
+		List<Object> state = state(path);
 		UnaryOperator<List<Object>> as = looked;
 		return as == null ? state : as.apply(state);
 	}
@@ -307,11 +310,9 @@ public final class TiffImage {
 		}
 		long[] by = info;
 		if (info[TIFF_DIRECTORIES] > 1 && file.length > TIFF_FIELDS) {
-			// The image is read as when it was opened, by the places of now; one
-			// left 0, for a directory the file no longer has, is walked to
-			int n = (int) info[TIFF_DIRECTORIES];
-			by = Arrays.copyOf(info, TIFF_FIELDS + n);
-			System.arraycopy(file, TIFF_FIELDS, by, TIFF_FIELDS, Math.min(n, file.length - TIFF_FIELDS));
+			// The image is read as when it was opened, by the places of now
+			by = file.clone();
+			System.arraycopy(info, 0, by, 0, TIFF_FIELDS);
 		}
 		known = new Known(before, by);
 	}
@@ -340,6 +341,11 @@ public final class TiffImage {
 	 * being written): the planes are those of the file as it is now. With
 	 * what, it shows the progress bar.
 	 *
+	 * <p>What tells a change is the file's state before and after the read, and
+	 * for a state that is out of date (a network client keeps it for a while; a
+	 * Windows program's writes may show in the times only once it closes the
+	 * file) the links of the directories, which the read by places looks at.
+	 *
 	 * @throws IllegalStateException if an ImageJ stack's file has become an
 	 * image of another size, type or layout ({@link #checkUnchanged}); cpp-tiff
 	 * compares each directory it reads itself, and fails
@@ -354,7 +360,9 @@ public final class TiffImage {
 			catch (RuntimeException e) {
 				// (read again below, which says what is wrong if anything still is)
 			}
-			// The file changed meanwhile: its directories are walked
+			// The file changed: its directories are walked, and described again
+			// for the next read, whatever its state says
+			known = null;
 		}
 		Object[] planes = readBy(info, first, last, what);
 		if (info[TIFF_IMAGEJ] != 0) checkUnchanged();

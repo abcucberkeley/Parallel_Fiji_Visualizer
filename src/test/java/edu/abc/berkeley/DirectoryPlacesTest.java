@@ -15,6 +15,8 @@ import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Random;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.UnaryOperator;
 
 import org.junit.After;
@@ -35,7 +37,10 @@ import ij.ParallelVirtualStack;
  * links cut after the opening, which stop any walk, while the test hides the
  * change ({@link TiffImage#looked}); that old places are not used, by a file of
  * the same size with its slices in another order, whose directories at the old
- * places are sound ones of other slices.
+ * places are sound ones of other slices. Two things tell a change, the file's
+ * state and its directories' links: tests of the first use an order in which
+ * the links of the slices read are the same ({@link #turned}), tests of the
+ * second a state that never changes ({@link #freeze}).
  */
 public class DirectoryPlacesTest {
 
@@ -156,7 +161,20 @@ public class DirectoryPlacesTest {
 		return order;
 	}
 
-	/** Overwrites f in place with a walk to its third directory and beyond cut off. */
+	/**
+	 * The slices between the second and the last in two runs, the second put
+	 * before the first. The header, the first directory, the last one and all
+	 * within the runs link as before: for most slices only the file's state
+	 * tells that they are others now.
+	 */
+	private static int[] turned(int n) {
+		int[] order = forwards(n);
+		int h = n / 2;
+		for (int i = 2; i < n - 1; i++) order[i] = i <= n - h ? i + h - 2 : i - (n - h - 1);
+		return order;
+	}
+
+	/** Overwrites f in place with a walk to its third directory and beyond cut off (which the links of slices 1 and 2 show: see {@link #assertNotWalked}). */
 	private static void cutLinks(File f) throws IOException {
 		Chain c = new Chain(f);
 		c.set(c.links.get(2), 0);
@@ -167,6 +185,8 @@ public class DirectoryPlacesTest {
 	private void replace(File f, byte[] bytes) throws IOException {
 		File beside = file();
 		Files.write(beside.toPath(), bytes);
+		// (later by more than a step of any clock, which is all that tells where there is no key)
+		if (f.exists()) Files.setLastModifiedTime(beside.toPath(), FileTime.fromMillis(Files.getLastModifiedTime(f.toPath()).toMillis() + 2000));
 		Files.move(beside.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING);
 	}
 
@@ -180,14 +200,21 @@ public class DirectoryPlacesTest {
 		return s;
 	}
 
-	/** Every plane, back and forth, so that none comes from a block kept. */
+	/** Every plane, to and fro so that none comes from a block kept, and first ones whose links {@link #turned} leaves. */
 	private static void assertPlanes(String what, Object[] expected, ParallelVirtualStack s, int[] order) {
 		assertEquals(what, expected.length, s.getSize());
 		int per = expected.length / order.length;
 		for (int k = 0; k < order.length; k++) {
-			int i = k % 2 == 0 ? k / 2 : order.length - 1 - k / 2;
+			int i = (10 + 17 * k) % order.length;
 			for (int c = 0; c < per; c++) assertPlane(what + ", slice " + i + ", sample " + c, expected[order[i] * per + c], s.getPixels(i * per + c + 1));
 		}
+	}
+
+	/** Every slice from from on, once the links were cut. */
+	private static void assertNotWalked(String what, Object[] expected, ParallelVirtualStack s, int[] order, int from) {
+		int per = expected.length / order.length;
+		for (int i = from; i < order.length; i++)
+			for (int c = 0; c < per; c++) assertPlane(what + ", slice " + i + ", sample " + c, expected[order[i] * per + c], s.getPixels(i * per + c + 1));
 	}
 
 	private static void assertPlane(String what, Object expected, Object actual) {
@@ -226,7 +253,7 @@ public class DirectoryPlacesTest {
 			freeze();
 			ParallelVirtualStack s = open(f);
 			cutLinks(f);
-			assertPlanes((String) kind[0], expected((Layout) kind[2]), s, forwards(SLICES));
+			assertNotWalked((String) kind[0], expected((Layout) kind[2]), s, forwards(SLICES), 3);
 		}
 	}
 
@@ -239,7 +266,7 @@ public class DirectoryPlacesTest {
 			ParallelVirtualStack s = new ParallelVirtualStack(TiffImage.open(f.getPath()));
 			s.setReadAhead(false);
 			cutLinks(f);
-			assertPlanes((String) kind[0], expected((Layout) kind[2]), s, forwards(SLICES));
+			assertNotWalked((String) kind[0], expected((Layout) kind[2]), s, forwards(SLICES), 16);
 		}
 	}
 
@@ -252,7 +279,7 @@ public class DirectoryPlacesTest {
 		assertEquals(70000, s.getSize());
 		byte[] whole = Files.readAllBytes(f.toPath());
 		cutLinks(f);
-		int[] some = { 69999, 0, 65535, 2, 65536, 40000, 65537, 1 };
+		int[] some = { 69999, 0, 65535, 3, 65536, 40000, 65537 };
 		for (int z : some) assertPlane("slice " + z, TiffFixture.plane(l, z), s.getPixels(z + 1));
 		// and after a change, walked again
 		TiffImage.looked = null;
@@ -326,13 +353,10 @@ public class DirectoryPlacesTest {
 				if (!key) TiffImage.looked = DirectoryPlacesTest::noKey;
 				ParallelVirtualStack s = open(f);
 				assertPlanes(kind[0] + "", expected, s, forwards(SLICES));
-				byte[] before = Files.readAllBytes(f.toPath()), other = new Chain(f).order(backwards(SLICES)).bytes();
-				FileTime time = Files.getLastModifiedTime(f.toPath());
+				byte[] before = Files.readAllBytes(f.toPath()), other = new Chain(f).order(turned(SLICES)).bytes();
 				replace(f, other);
-				if (!key) Files.setLastModifiedTime(f.toPath(), FileTime.fromMillis(time.toMillis() + 2000));   // the step of a FAT's clock
-				assertPlanes(kind[0] + ", replaced", expected, s, backwards(SLICES));
+				assertPlanes(kind[0] + ", replaced", expected, s, turned(SLICES));
 				replace(f, before);
-				if (!key) Files.setLastModifiedTime(f.toPath(), FileTime.fromMillis(time.toMillis() + 4000));
 				assertPlanes(kind[0] + ", and back", expected, s, forwards(SLICES));
 				TiffImage.looked = null;
 			}
@@ -349,7 +373,7 @@ public class DirectoryPlacesTest {
 		freeze();
 		assertPlane("replaced", TiffFixture.plane(l, SLICES - 20), s.getPixels(21));
 		cutLinks(f);
-		assertPlanes("not walked", expected(l), s, backwards(SLICES));
+		assertNotWalked("not walked", expected(l), s, backwards(SLICES), 3);
 	}
 
 	/** Written over in place, its time of change set back: where the system tells the time of any change. */
@@ -362,9 +386,9 @@ public class DirectoryPlacesTest {
 		ParallelVirtualStack s = open(f);
 		s.getPixels(9);
 		Thread.sleep(50);
-		Files.write(f.toPath(), new Chain(f).order(backwards(SLICES)).bytes());
+		Files.write(f.toPath(), new Chain(f).order(turned(SLICES)).bytes());
 		Files.setLastModifiedTime(f.toPath(), time);
-		assertPlanes("in place", expected(l), s, backwards(SLICES));
+		assertPlanes("in place", expected(l), s, turned(SLICES));
 	}
 
 	/**
@@ -377,20 +401,20 @@ public class DirectoryPlacesTest {
 		TiffImage.seenMillis = SEEN;
 		Layout l = gray();
 		File f = TiffFixture.write(file(), l);
-		byte[] forwards = Files.readAllBytes(f.toPath()), other = new Chain(f).order(backwards(SLICES)).bytes();
+		byte[] forwards = Files.readAllBytes(f.toPath()), other = new Chain(f).order(turned(SLICES)).bytes();
 		freeze();
 		ParallelVirtualStack s = open(f);
 		for (int k = 0; k < 2; k++) {
 			assertPlanes("just written", expected(l), s, forwards(SLICES));
 			Files.write(f.toPath(), other);   // in the same step of the clock
-			assertPlanes("written over at once", expected(l), s, backwards(SLICES));
+			assertPlanes("written over at once", expected(l), s, turned(SLICES));
 			Files.write(f.toPath(), forwards);
 		}
 		// Seen for a while: described once more, and then no longer walked
 		TiffImage.seenMillis = 0;
-		assertPlane("seen for a while", TiffFixture.plane(l, 5), s.getPixels(6));   // (21 is among the planes kept)
+		assertPlane("seen for a while", TiffFixture.plane(l, 5), s.getPixels(6));
 		cutLinks(f);
-		assertPlanes("not walked", expected(l), s, forwards(SLICES));
+		assertNotWalked("not walked", expected(l), s, forwards(SLICES), 3);
 	}
 
 	/** A file whose times are long past is relied on from its opening on; one whose time is ahead, or not told, is not. */
@@ -404,7 +428,7 @@ public class DirectoryPlacesTest {
 			TiffImage.looked = state -> Arrays.<Object>asList(1L, time);
 			ParallelVirtualStack s = open(f);
 			cutLinks(f);
-			if (age == 3600000) assertPlanes("an hour old", expected(l), s, forwards(SLICES));
+			if (age == 3600000) assertNotWalked("an hour old", expected(l), s, forwards(SLICES), 3);
 			else assertFails(s, 21);
 		}
 	}
@@ -417,40 +441,254 @@ public class DirectoryPlacesTest {
 		TiffImage.looked = state -> null;
 		ParallelVirtualStack s = open(f);
 		assertPlanes("not told", expected(l), s, forwards(SLICES));
-		Files.write(f.toPath(), new Chain(f).order(backwards(SLICES)).bytes());
-		assertPlanes("not told, changed", expected(l), s, backwards(SLICES));
+		Files.write(f.toPath(), new Chain(f).order(turned(SLICES)).bytes());
+		assertPlanes("not told, changed", expected(l), s, turned(SLICES));
 	}
 
-	/** The file replaced right after each of the looks in turn: on opening, between a read's first look and the read, and after its last. */
+	/** The file replaced right before or right after each of the looks in turn: on opening, before a read, during one and after it. */
 	@Test
 	public void aRenameBetweenLookAndRead() throws Exception {
 		final Layout l = gray();
+		final int[] turned = turned(SLICES);
 		for (int at = 1; at <= 7; at++)
-			for (final boolean key : new boolean[] { true, false }) {
+			for (int way = 0; way < 4; way++) {
+				final boolean key = way % 2 == 0, seen = way > 1;
 				final File f = TiffFixture.write(file(), l);
 				Files.setLastModifiedTime(f.toPath(), FileTime.fromMillis(System.currentTimeMillis() - 100000));
-				final byte[] other = new Chain(f).order(backwards(SLICES)).bytes();
+				final byte[] other = new Chain(f).order(turned).bytes();
 				final int[] looks = { 0 };
 				final int when = at;
 				TiffImage.looked = state -> {
-					if (++looks[0] == when) try {
-						replace(f, other);
-					}
-					catch (IOException e) {
-						throw new AssertionError(e);
+					if (++looks[0] == when) {
+						put(f, other);
+						if (seen) state = TiffImage.state(f.getPath());
 					}
 					return key ? state : noKey(state);
 				};
 				ParallelVirtualStack s = open(f);
-				for (int z : new int[] { 10, 20, 30 }) {
+				for (int z : new int[] { 10, 25, 30 }) {
 					boolean before = looks[0] < when;
 					Object plane = s.getPixels(z + 1);
-					Object now = TiffFixture.plane(l, SLICES - z), then = TiffFixture.plane(l, z);
-					String what = "replaced at look " + when + (key ? "" : ", without a key") + ", slice " + z;
+					String what = "replaced " + (seen ? "before" : "after") + " look " + when + (key ? "" : ", without a key") + ", slice " + z;
 					// (look 1 is the opening's; then each read has one before it and one after)
-					if (looks[0] < when || (before && when % 2 == 1)) assertPlane(what, then, plane);
-					else assertPlane(what, now, plane);
+					if (looks[0] < when || (before && when % 2 == 1 && !seen)) assertPlane(what, TiffFixture.plane(l, z), plane);
+					else assertPlane(what, TiffFixture.plane(l, turned[z]), plane);
 				}
+			}
+	}
+
+	/** replace, from a look. */
+	private void put(File f, byte[] bytes) {
+		try {
+			replace(f, bytes);
+		}
+		catch (IOException e) {
+			throw new AssertionError(e);
+		}
+	}
+
+	/** A changed file that is replaced again while it is described: the places found are not the new one's. */
+	@Test
+	public void aRenameDuringTheSecondDescription() throws Exception {
+		Layout l = gray();
+		final File f = TiffFixture.write(file(), l);
+		final byte[] forwards = Files.readAllBytes(f.toPath());
+		ParallelVirtualStack s = open(f);
+		assertPlane("first", TiffFixture.plane(l, 3), s.getPixels(4));
+		replace(f, new Chain(f).order(turned(SLICES)).bytes());
+		final int[] looks = { 0 };
+		TiffImage.looked = state -> {
+			if (++looks[0] != 2) return state;   // (1: before the file is described)
+			put(f, forwards);
+			return TiffImage.state(f.getPath());
+		};
+		assertPlane("replaced twice", TiffFixture.plane(l, 10), s.getPixels(11));
+		assertPlane("replaced twice", TiffFixture.plane(l, 25), s.getPixels(26));
+	}
+
+	/** Each state must be seen for a while itself, however long the one before it was. */
+	@Test
+	public void aNewStateIsSeenAnew() throws Exception {
+		TiffImage.seenMillis = 50;
+		Layout l = gray();
+		File f = TiffFixture.write(file(), l);
+		byte[] forwards = Files.readAllBytes(f.toPath());
+		final AtomicReference<List<Object>> state = new AtomicReference<List<Object>>(Arrays.<Object>asList(1L, FileTime.fromMillis(System.currentTimeMillis())));
+		TiffImage.looked = real -> state.get();
+		ParallelVirtualStack s = open(f);
+		Thread.sleep(100);
+		assertPlane("seen for a while", TiffFixture.plane(l, 5), s.getPixels(6));
+		// (a slow machine may see this state for a while too, but only after its first look)
+		Files.write(f.toPath(), new Chain(f).order(turned(SLICES)).bytes());
+		state.set(Arrays.<Object>asList(1L, FileTime.fromMillis(System.currentTimeMillis() + 1000)));
+		assertPlane("changed", TiffFixture.plane(l, turned(SLICES)[10]), s.getPixels(11));
+		Files.write(f.toPath(), forwards);   // in the same step of the clock
+		assertPlane("changed again at once", TiffFixture.plane(l, 25), s.getPixels(26));
+	}
+
+	/** Replaced by a stack of fewer or more slices, whose places are then kept, as many as it has. */
+	@Test
+	public void fewerOrMoreSlices() throws Exception {
+		for (int n : new int[] { 2, SLICES - 1, SLICES + 1, 2 * SLICES }) {
+			Layout l = gray();
+			File f = TiffFixture.write(file(), l);
+			ParallelVirtualStack s = open(f);
+			s.getPixels(9);
+			Layout other = gray().size(13, 7, n);
+			replace(f, Files.readAllBytes(TiffFixture.write(file(), other).toPath()));
+			freeze();
+			assertPlane(n + " slices", TiffFixture.plane(other, 1), s.getPixels(2));
+			if (n == 2) {
+				assertFails(s, 21);
+				assertPlane(n + " slices", TiffFixture.plane(other, 0), s.getPixels(1));
+				continue;
+			}
+			cutLinks(f);
+			for (int z = 3; z < Math.min(n, SLICES); z++) assertPlane(n + " slices, not walked, slice " + z, TiffFixture.plane(other, z), s.getPixels(z + 1));
+			if (n < SLICES) assertFails(s, SLICES);
+		}
+	}
+
+	/** Replaced by a stack of as many pixels a slice, its sides swapped: it cannot be shown in this one, and fails instead of showing scrambled. */
+	@Test
+	public void swappedSides() throws Exception {
+		File f = TiffFixture.write(file(), gray());
+		ParallelVirtualStack s = open(f);
+		s.getPixels(9);
+		replace(f, Files.readAllBytes(TiffFixture.write(file(), gray().size(7, 13, SLICES)).toPath()));
+		for (int n : new int[] { 11, 1, SLICES }) assertFails(s, n);
+	}
+
+	/** Written over by what is no TIFF: the read says so as it did, and the file is read again once it is back. */
+	@Test
+	public void noTiffAnyMore() throws Exception {
+		for (Object[] kind : kinds()) {
+			File f = (File) kind[1];
+			ParallelVirtualStack s = open(f);
+			s.getPixels(9);
+			byte[] whole = Files.readAllBytes(f.toPath()), noise = new byte[whole.length];
+			new Random(5).nextBytes(noise);
+			replace(f, noise);
+			for (int n : new int[] { 21, 1, SLICES }) assertFails(s, n);
+			replace(f, whole);
+			assertPlanes(kind[0] + ", back", expected((Layout) kind[2]), s, forwards(SLICES));
+		}
+	}
+
+	// --- A change that the file's state does not show: its links do ---
+
+	private static final int W = 48, H = 40;
+
+	private static short[] noise(int file, int z) {
+		short[] p = new short[W * H];
+		Random r = new Random(file * 1000L + z);
+		for (int i = 0; i < p.length; i++) p[i] = (short) (100 + r.nextInt(file == 0 ? 60 : 90) + z);
+		return p;
+	}
+
+	private byte[] lzw(int file, int n) throws IOException {
+		Object[] planes = new Object[n];
+		for (int z = 0; z < n; z++) planes[z] = noise(file, z);
+		File f = file();
+		new ParallelWriteNative().parallelWriteTiff(f.getPath(), planes, W, H, n, 16);
+		return Files.readAllBytes(f.toPath());
+	}
+
+	/**
+	 * An uncompressed stack as other programs lay one out. 0: the directories
+	 * first; 1: each slice's data, then its directory; 2: the first directory,
+	 * all data, the other directories, 128 bytes each (30 of them are as long
+	 * as a slice: with one slice less, each is where the 30th after it was).
+	 * With reversed, the last slice is stored first.
+	 */
+	private static byte[] plain(int file, int n, int layout, boolean reversed) {
+		final int ifd = 128, bytes = W * H * 2;
+		int[] at = new int[n], data = new int[n];
+		for (int z = 0; z < n; z++) {
+			int i = reversed ? n - 1 - z : z;
+			at[z] = layout == 0 ? 8 + i * ifd : layout == 1 ? 8 + i * (bytes + ifd) + bytes : i == 0 ? 8 : 8 + ifd + n * bytes + (i - 1) * ifd;
+			data[z] = layout == 0 ? 8 + n * ifd + i * bytes : layout == 1 ? 8 + i * (bytes + ifd) : 8 + ifd + i * bytes;
+		}
+		ByteBuffer b = ByteBuffer.allocate(8 + n * (ifd + bytes)).order(ByteOrder.LITTLE_ENDIAN);
+		b.put((byte) 'I').put((byte) 'I').putShort((short) 42).putInt(at[0]);
+		for (int z = 0; z < n; z++) {
+			int[][] entries = { { 256, 4, W }, { 257, 4, H }, { 258, 3, 16 }, { 259, 3, 1 }, { 262, 3, 1 }, { 273, 4, data[z] }, { 277, 3, 1 }, { 278, 4, H }, { 279, 4, bytes } };
+			b.position(at[z]);
+			b.putShort((short) entries.length);
+			for (int[] e : entries) b.putShort((short) e[0]).putShort((short) e[1]).putInt(1).putInt(e[2]);
+			b.putInt(z + 1 < n ? at[z + 1] : 0);
+			b.position(data[z]);
+			for (short v : noise(file, z)) b.putShort(v);
+		}
+		return b.array();
+	}
+
+	/** Every slice of the file that took first's place is that file's, or an error where it has none, whatever the blocks. */
+	private void assertLinksTell(String what, byte[] first, byte[] then, int slices) throws IOException {
+		final int n = 60;
+		for (int block : new int[] { 1, 16 }) {
+			File f = file();
+			Files.write(f.toPath(), first);
+			freeze();
+			ParallelVirtualStack s = open(f);
+			s.setMaxBlockPlanes(block);
+			assertEquals(what, n, s.getSize());
+			replace(f, then);
+			for (int k = 0; k < n; k++) {
+				int z = k * 37 % n;
+				if (z < (block == 1 ? slices : slices / 16 * 16)) assertPlane(what + ", blocks of " + block + ", slice " + z, noise(1, z), s.getPixels(z + 1));
+				else if (z >= slices) assertFails(s, z + 1);
+			}
+			TiffImage.looked = null;
+		}
+	}
+
+	@Test
+	public void theLinksTellWhatTheLooksDoNot() throws Exception {
+		final int n = 60;
+		for (int layout = 0; layout < 3; layout++) {
+			byte[] first = plain(0, n, layout, false);
+			String what = "layout " + layout;
+			assertLinksTell(what + ", links reversed", first, plain(1, n, layout, true), n);
+			for (int slices : new int[] { n - 1, n, n + 1, 50, 70 }) assertLinksTell(what + ", " + slices + " slices", first, plain(1, slices, layout, false), slices);
+			assertLinksTell(what + " to LZW", first, lzw(1, n), n);
+			assertLinksTell("LZW to " + what, lzw(0, n), plain(1, n, layout, false), n);
+		}
+		for (int slices : new int[] { n - 1, n, 70 }) assertLinksTell("LZW, " + slices + " slices", lzw(0, n), lzw(1, slices), slices);
+	}
+
+	/** In every byte order and size of links; the new places are then kept, though the looks say nothing changed. */
+	@Test
+	public void theLinksOfEveryKind() throws Exception {
+		for (Object[] kind : kinds()) {
+			File f = (File) kind[1];
+			Object[] expected = expected((Layout) kind[2]);
+			freeze();
+			ParallelVirtualStack s = open(f);
+			replace(f, new Chain(f).order(backwards(SLICES)).bytes());
+			assertPlanes(kind[0] + ", replaced", expected, s, backwards(SLICES));
+			cutLinks(f);
+			assertNotWalked(kind[0] + ", not walked", expected, s, backwards(SLICES), 3);
+		}
+	}
+
+	/** Whatever lies at an old place, the most entries a count can say included, is no reason to fail or to take memory. */
+	@Test
+	public void anythingAtAnOldPlace() throws Exception {
+		for (boolean big : new boolean[] { false, true })
+			for (long count : new long[] { -1, Long.MAX_VALUE, 0, 65535, 65536, 1L << 60 }) {
+				Layout l = gray().bigTiff(big, big ? 16 : 4);
+				File f = TiffFixture.write(file(), l);
+				Chain c = new Chain(f);
+				freeze();
+				ParallelVirtualStack s = open(f);
+				// Slice 5 is dropped, and its directory written over
+				c.set(c.links.get(5), c.places.get(6));
+				int at = (int) (long) c.places.get(5);
+				if (big) c.b.putLong(at, count);
+				else c.b.putShort(at, (short) count);
+				Files.write(f.toPath(), c.bytes());
+				for (int z : new int[] { 5, 4, 5, 6 }) assertPlane("count " + count + ", slice " + z, TiffFixture.plane(l, z < 5 ? z : z + 1), s.getPixels(z + 1));
 			}
 	}
 
@@ -462,12 +700,7 @@ public class DirectoryPlacesTest {
 		final byte[] other = Files.readAllBytes(TiffFixture.write(file(), gray().bigTiff(true, 16)).toPath());
 		final int[] looks = { 0 };
 		TiffImage.looked = state -> {
-			if (++looks[0] == 4) try {   // the look before the second read (the first, of slice 0, needs no place)
-				replace(f, other);
-			}
-			catch (IOException e) {
-				throw new AssertionError(e);
-			}
+			if (++looks[0] == 4) put(f, other);   // the look before the second read (the first, of slice 0, needs no place)
 			return state;
 		};
 		assertPlanes("replaced", expected(l), open(f), forwards(SLICES));
@@ -544,7 +777,7 @@ public class DirectoryPlacesTest {
 		assertPlanes("ImageJ", expected(l), s, forwards(SLICES));
 		TiffFixture.write(f, new Layout(16, 1, 1).size(7, 13, SLICES));   // the same size, in the same step of the clock
 		try {
-			s.getPixels(6);   // (21 is among the planes kept)
+			s.getPixels(6);
 			fail("shown scrambled");
 		}
 		catch (IllegalStateException e) {
@@ -552,7 +785,7 @@ public class DirectoryPlacesTest {
 		}
 	}
 
-	/** The description scripts get stays 14 numbers; the natives refuse one of another length. */
+	/** The description scripts get stays 14 numbers; the natives refuse a shorter one, and places that are not the file's. */
 	@Test
 	public void descriptions() throws Exception {
 		File f = TiffFixture.write(file(), gray());
@@ -569,8 +802,19 @@ public class DirectoryPlacesTest {
 				fail("read by " + n + " numbers");
 			}
 			catch (RuntimeException e) {
+				assertTrue(e.getMessage(), e.getMessage().contains(n < ParallelReadNative.TIFF_FIELDS ? "Invalid TIFF description" : "no longer where they were"));
+			}
+		long[] many = places.clone();
+		for (long directories : new long[] { -1, 1048577, Long.MAX_VALUE }) {
+			many[ParallelReadNative.TIFF_DIRECTORIES] = directories;
+			try {
+				r.parallelReadTiffUINT16(f.getPath(), many, 0, 1, null);
+				fail("read as " + directories + " directories");
+			}
+			catch (RuntimeException e) {
 				assertTrue(e.getMessage(), e.getMessage().contains("Invalid TIFF description"));
 			}
+		}
 		for (Layout one : new Layout[] { gray().size(5, 4, 1), new Layout(16, 1, 1).size(5, 4, 3) })
 			assertEquals(ParallelReadNative.TIFF_FIELDS, r.getTiffInfoAndPlaces(TiffFixture.write(file(), one).getPath()).length);
 	}
