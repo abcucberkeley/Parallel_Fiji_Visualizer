@@ -376,6 +376,15 @@ public final class HeapFit {
 		return sum;
 	}
 
+	/** Counts planes the plugin allocated no longer: a few that are dropped at once, which are no image's. */
+	static synchronized void forget(Object[] planes) {
+		for (Allocation a : allocations) {
+			if (a.get() != planes[0]) continue;
+			remove(a);
+			return;
+		}
+	}
+
 	/** The heap of the plugin's allocations not collected yet. */
 	static synchronized long tracked() {
 		return tracked(null);

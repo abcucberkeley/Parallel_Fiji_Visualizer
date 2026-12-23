@@ -36,6 +36,9 @@ final class NativeLibraries {
 
 	private static boolean loaded = false;
 
+	/** The temporary folder that the libraries were unpacked to, which is deleted when Java ends; null if they were not. */
+	static volatile File unpackedTo = null;
+
 	private NativeLibraries() {}
 
 	static synchronized void load() {
@@ -111,6 +114,7 @@ final class NativeLibraries {
 				}
 				System.load(lib.getAbsolutePath());
 			}
+			unpackedTo = extractor.getJniDir();
 		}
 		catch (final IOException e) {
 			final UnsatisfiedLinkError error = new UnsatisfiedLinkError(

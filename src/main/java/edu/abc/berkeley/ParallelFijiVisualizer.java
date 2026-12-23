@@ -51,7 +51,8 @@ public class ParallelFijiVisualizer implements PlugIn {
 	 * What fails here is not said: the first open tries again and explains it,
 	 * as without this thread. So the libraries are loaded by themselves, not by
 	 * a class that needs them, which Java would not initialize a second time.
-	 * Last, what draws large planes is checked and compiled.
+	 * Then what opens a folder is run once, and last, as an image is opened
+	 * before it is drawn, what draws large planes is checked and compiled.
 	 */
 	static Thread prepare() {
 		Thread t = new Thread(() -> {
@@ -59,10 +60,11 @@ public class ParallelFijiVisualizer implements PlugIn {
 				NativeLibraries.load();
 				ParallelReadNative.threadLimit();
 				HeapFit.fits(1, 1);
-				HeapFit.shortPlanes(1, 1);
+				HeapFit.forget(HeapFit.shortPlanes(1, 1));
 				ImageJDescription.read("", 1); // (of no file: null)
 				for (Class<?> c : new Class<?>[] { PRT.class, TiffImage.class, TiffReadAhead.class, ProgressEstimator.class, PRZ.class, ZarrImage.class,
 					ZarrMetadata.class, Json.class }) Class.forName(c.getName());
+				WarmUp.run();
 				FastDrawing.prepare();
 			}
 			catch (Throwable e) {

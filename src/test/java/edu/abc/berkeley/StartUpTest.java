@@ -4,16 +4,24 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.junit.Assume.assumeTrue;
 
 import java.io.File;
 import java.lang.management.ManagementFactory;
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.BeforeClass;
 import org.junit.Rule;
@@ -62,13 +70,118 @@ public class StartUpTest {
 		}
 	}
 
+	/** What ImageJ's classes, and the plugin's progress, keep for the whole of Fiji: image numbers, folders, preferences, the Log, the status line. */
+	private static Map<String, String> state() throws Exception {
+		Map<String, String> state = new TreeMap<String, String>();
+		for (String c : new String[] { "ij.IJ", "ij.ImagePlus", "ij.Macro", "ij.Menus", "ij.Prefs", "ij.WindowManager", "ij.gui.Roi", "ij.gui.Toolbar", "ij.io.FileOpener",
+			"ij.io.OpenDialog", "ij.io.Opener", "ij.io.SaveDialog", "ij.plugin.ParallelFolderOpener", "ij.plugin.frame.Recorder",
+			"edu.abc.berkeley.PRT", "edu.abc.berkeley.ProgressEstimator" }) {
+			for (Field f : Class.forName(c).getDeclaredFields()) {
+				if (!Modifier.isStatic(f.getModifiers()) || f.getType().isArray()) continue;
+				f.setAccessible(true);
+				state.put(c + "." + f.getName(), String.valueOf(f.get(null)));
+			}
+		}
+		return state;
+	}
+
+	/** Runs the start-up thread in a JVM of its own, and prints what it has changed. */
+	public static class Quiet {
+		public static void main(String[] args) throws Exception {
+			if (args[0].equals("quits")) {
+				// Fiji is quit while the file is there: the two readers about to open it wait for the end
+				final AtomicBoolean first = new AtomicBoolean(true);
+				FolderPrefetch.readsForTests = i -> {
+					synchronized (first) {
+						if (first.getAndSet(false)) System.out.println("quits, file there " + new File(NativeLibraries.unpackedTo, WarmUp.FILE).isFile());
+					}
+					System.exit(0);
+				};
+			}
+			// (a file cannot be written over a folder)
+			if (args[0].equals("cannot write")) WarmUp.writesForTests = f -> new File(f, "x").mkdirs();
+			Map<String, String> before = state();
+			ParallelFijiVisualizer.prepare().join();
+			Map<String, String> after = state();
+			after.entrySet().removeAll(before.entrySet());
+			System.out.println("read " + TiffImage.described.get() + ", changed " + after + ", heap " + (HeapFit.claimed() + HeapFit.tracked())
+				+ ", file there " + new File(NativeLibraries.unpackedTo, WarmUp.FILE).isFile() + ", draws " + FastDrawing.compiled);
+			if (args[0].equals("cannot write")) new File(NativeLibraries.unpackedTo, WarmUp.FILE + "/x").delete();
+			System.exit(0);
+		}
+	}
+
+	private static final String READ = "read 4, changed {}, heap 0, file there false, draws true";
+
+	/** A folder for a JVM's temporary files, and that nothing is left in it (on Windows the libraries are, until the next start: they are in use). */
+	private File temporary(String name) throws Exception {
+		File dir = new File(tmp.getRoot(), name);
+		assertTrue(dir.mkdir());
+		return dir;
+	}
+
+	private static void nothingLeft(File dir) {
+		String[] left = dir.list();
+		if (!System.getProperty("os.name").startsWith("Windows")) assertEquals(Arrays.toString(left), 0, left.length);
+		for (String natives : left) assertFalse(natives, new File(dir, natives + "/" + WarmUp.FILE).exists());
+	}
+
+	private List<String> quiet(String how, File temporary) throws Exception {
+		return lines(how, File.createTempFile("quiet", ".txt", tmp.getRoot()), "-Djava.io.tmpdir=" + temporary.getPath(), Quiet.class.getName(), how);
+	}
+
+	/** The start-up thread reads a small folder, and nothing tells of it afterwards. */
+	@Test
+	public void leavesNoTrace() throws Exception {
+		File dir = temporary("tmp");
+		assertEquals(Arrays.asList(READ), quiet("runs", dir));
+		nothingLeft(dir);
+	}
+
+	@Test
+	public void quitWhileItReads() throws Exception {
+		File dir = temporary("tmp");
+		assertEquals(Arrays.asList("quits, file there true"), quiet("quits", dir));
+		nothingLeft(dir);
+	}
+
+	/** A file that cannot be written is not said, and what follows is done. */
+	@Test
+	public void fileThatCannotBeWritten() throws Exception {
+		File dir = temporary("tmp");
+		assertEquals(Arrays.asList(READ.replace("read 4", "read 0")), quiet("cannot write", dir));
+		nothingLeft(dir);
+	}
+
+	/** Two Fijis started at once share the folder of temporary files, here of a user whose name is not ASCII. */
+	@Test
+	public void twoAtOnce() throws Exception {
+		assumeTrue("Java names files in another encoding than UTF-8", File.separatorChar == '\\' || "UTF-8".equals(System.getProperty("sun.jnu.encoding")));
+		File dir = temporary("Zo\u00eb");
+		ExecutorService two = Executors.newFixedThreadPool(2);
+		try {
+			List<Future<List<String>>> said = new ArrayList<Future<List<String>>>();
+			for (int k = 0; k < 2; k++) said.add(two.submit(() -> quiet("runs", dir)));
+			for (Future<List<String>> f : said) assertEquals(Arrays.asList(READ), f.get());
+		}
+		finally {
+			two.shutdownNow();
+		}
+		nothingLeft(dir);
+	}
+
 	private static List<String> firstOpen(String when, String path, File natives) throws Exception {
+		File out = File.createTempFile("first", ".txt", new File(path).getParentFile());
+		if (natives == null) return lines(when, out, FirstOpen.class.getName(), when, path);
+		return lines(when, out, "-Dpfv.natives.dir=" + natives.getPath(), FirstOpen.class.getName(), when, path);
+	}
+
+	/** What a JVM of its own prints (to out), given these arguments after the class path. */
+	private static List<String> lines(String when, File out, String... arguments) throws Exception {
 		File java = new File(System.getProperty("java.home"), "bin/java.exe");
 		if (!java.exists()) java = new File(System.getProperty("java.home"), "bin/java");
-		File out = File.createTempFile("first", ".txt", new File(path).getParentFile());
-		List<String> command = new ArrayList<String>(Arrays.asList(java.getPath(), "-Djava.awt.headless=true"));
-		if (natives != null) command.add("-Dpfv.natives.dir=" + natives.getPath());
-		command.addAll(Arrays.asList("-cp", System.getProperty("java.class.path"), FirstOpen.class.getName(), when, path));
+		List<String> command = new ArrayList<String>(Arrays.asList(java.getPath(), "-Djava.awt.headless=true", "-cp", System.getProperty("java.class.path")));
+		command.addAll(Arrays.asList(arguments));
 		Process p = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(out).start();
 		if (!p.waitFor(60, TimeUnit.SECONDS)) {
 			p.destroyForcibly();

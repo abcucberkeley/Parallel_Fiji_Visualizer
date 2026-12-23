@@ -80,6 +80,8 @@ public final class FolderPrefetch implements AutoCloseable {
 	private final TiffImage described;
 	/** The files of a text list, not of a folder. */
 	private final boolean list;
+	/** The files are read, but no image is made of them (see {@link #rehearse}). */
+	private final boolean rehearsal;
 	/** The Log's lines from opening each file, until it is taken. */
 	private final List<List<String>> lines;
 	/** The last image fit in memory (while they do not, none is read ahead). */
@@ -230,7 +232,24 @@ public final class FolderPrefetch implements AutoCloseable {
 			ours[i] = !"RoiSet.zip".equals(files[i]) && (PRT.isTiff(files[i]) || ZarrMetadata.isZarr(f));
 			if (ours[i] && !f.isDirectory()) stored[i] = f.length();
 		});
-		return start(paths, ours, stored, null, described, described != null ? Arrays.asList(files).indexOf(described.title) : -1, false, cores, maxHeap);
+		return start(paths, ours, stored, null, described, described != null ? Arrays.asList(files).indexOf(described.title) : -1, false, false, cores, maxHeap);
+	}
+
+	/**
+	 * Reads a folder's files as {@link #start} and {@link #take} do, with two
+	 * readers, but makes no images of them, as ImageJ would number those, and
+	 * says nothing: so that what the first folder opened needs is loaded.
+	 */
+	static void rehearse(String directory, String[] files) {
+		String[] paths = new String[files.length];
+		boolean[] ours = new boolean[files.length];
+		for (int i = 0; i < files.length; i++) {
+			paths[i] = directory + File.separator + files[i];
+			ours[i] = true;
+		}
+		try (FolderPrefetch p = start(paths, ours, new long[files.length], null, null, -1, false, true, 4, Runtime.getRuntime().maxMemory())) {
+			for (int i = 0; p != null && i < files.length; i++) p.take(i);
+		}
 	}
 
 	/**
@@ -255,7 +274,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			if (!f.isDirectory()) stored[i] = f.length();
 			mac[i] = onMacDisk(paths[i]);
 		});
-		return start(paths, ours, stored, mac, null, -1, true, cores, maxHeap);
+		return start(paths, ours, stored, mac, null, -1, true, false, cores, maxHeap);
 	}
 
 	/**
@@ -264,7 +283,7 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * for the list to count as there; null: the first file's folder tells.
 	 */
 	private static FolderPrefetch start(String[] paths, boolean[] ours, long[] stored, boolean[] mac, TiffImage described, int at, boolean list,
-		int cores, long maxHeap)
+		boolean rehearsal, int cores, long maxHeap)
 	{
 		int count = 0;
 		for (boolean o : ours)
@@ -316,7 +335,7 @@ public final class FolderPrefetch implements AutoCloseable {
 		catch (Throwable e) {
 			return null;
 		}
-		return new FolderPrefetch(paths, ours, stored, described, list, size, imageHeap, readers, few, maxHeap, cores, macDisk);
+		return new FolderPrefetch(paths, ours, stored, described, list, rehearsal, size, imageHeap, readers, few, maxHeap, cores, macDisk);
 	}
 
 	/**
@@ -420,13 +439,14 @@ public final class FolderPrefetch implements AutoCloseable {
 		return s[s.length / 2];
 	}
 
-	private FolderPrefetch(String[] paths, boolean[] ours, long[] stored, TiffImage described, boolean list, long size, long imageHeap,
+	private FolderPrefetch(String[] paths, boolean[] ours, long[] stored, TiffImage described, boolean list, boolean rehearsal, long size, long imageHeap,
 		int readers, int few, long maxHeap, int cores, boolean macDisk)
 	{
 		this.paths = paths;
 		this.ours = ours;
 		this.described = described;
 		this.list = list;
+		this.rehearsal = rehearsal;
 		this.lines = new ArrayList<List<String>>(java.util.Collections.<List<String>>nCopies(paths.length, null));
 		this.stored = stored;
 		this.size = size;
@@ -535,7 +555,7 @@ public final class FolderPrefetch implements AutoCloseable {
 
 	/** Whether the image opened as a virtual stack for want of memory. */
 	private static boolean isVirtual(ImagePlus imp) {
-		return imp.getStack().isVirtual() && !Boolean.getBoolean("pfv.forceVirtual");
+		return imp != null && imp.getStack().isVirtual() && !Boolean.getBoolean("pfv.forceVirtual");
 	}
 
 	/**
@@ -747,6 +767,15 @@ public final class FolderPrefetch implements AutoCloseable {
 
 	/** Exactly how the folder opener opens a TIFF or Zarr. */
 	private ImagePlus open(int i) {
+		if (rehearsal) {
+			try {
+				WarmUp.read(paths[i]);
+			}
+			catch (OutOfMemoryError e) {
+				// (take would have the heap collected, and try again)
+			}
+			return null;
+		}
 		if (PRT.isTiff(paths[i])) return new PRT(paths[i], false, described).getImp();
 		return new PRZ(paths[i], false).getImp();
 	}
