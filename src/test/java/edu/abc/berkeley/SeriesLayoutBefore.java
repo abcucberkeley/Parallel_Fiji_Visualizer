@@ -10,7 +10,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * SeriesLayout as it was in 1.6.4, kept word for word (without its labels) for
+ * SeriesLayout as it was in 1.6.4, kept word for word for
  * {@link SeriesLayoutTest}: the layouts must stay what it finds.
  */
 final class SeriesLayoutBefore {
@@ -85,6 +85,35 @@ final class SeriesLayoutBefore {
 		return new SeriesLayoutBefore(channelList.toArray(new String[0]), nT, perCell, order);
 	}
 
+	/** The labels. */
+	public static String[] distinguishingNames(String[] names) {
+		String[] out = names.clone();
+		if (names.length < 2) return out;
+		String[][] tokens = new String[names.length][];
+		for (int i = 0; i < names.length; i++) {
+			tokens[i] = names[i].split("_");
+			if (tokens[i].length != tokens[0].length) return out;
+		}
+		boolean[] keep = new boolean[tokens[0].length];
+		int kept = 0;
+		for (int k = 0; k < keep.length; k++) {
+			for (int i = 1; i < names.length && !keep[k]; i++)
+				if (!tokens[i][k].equals(tokens[0][k])) keep[k] = true;
+			if (keep[k]) kept++;
+		}
+		if (kept == 0) return out;
+		for (int i = 0; i < names.length; i++) {
+			StringBuilder b = new StringBuilder();
+			for (int k = 0; k < keep.length; k++) {
+				if (!keep[k]) continue;
+				if (b.length() > 0) b.append('_');
+				b.append(tokens[i][k]);
+			}
+			out[i] = b.toString();
+		}
+		return out;
+	}
+
 	/** The channel tokens of a name joined with "_", or "" when it has none. */
 	static String channelKey(String name) {
 		StringBuilder key = new StringBuilder();
@@ -128,7 +157,7 @@ final class SeriesLayoutBefore {
 		}
 	};
 
-	private static String naturalKey(String s) {
+	static String naturalKey(String s) {
 		StringBuffer out = new StringBuffer();
 		Matcher m = DIGITS.matcher(s);
 		while (m.find()) {

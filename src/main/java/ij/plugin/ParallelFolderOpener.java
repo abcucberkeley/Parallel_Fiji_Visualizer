@@ -299,7 +299,7 @@ public class ParallelFolderOpener implements PlugIn {
 				infoOf = null;
 			}
 			if (sortFileNames || dicomImages || IJ.isMacOSX())
-				list = StringSorter.sortNumerically(list);
+				list = SeriesLayout.sortNumerically(list); // PFV: StringSorter's order, sooner
 
 			if (this.nFiles<1)
 				this.nFiles = list.length;

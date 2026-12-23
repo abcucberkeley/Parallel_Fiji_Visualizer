@@ -16,6 +16,8 @@ import java.util.Random;
 
 import org.junit.Test;
 
+import ij.util.StringSorter;
+
 /** Channel and time point detection from file names (no natives needed). */
 public class SeriesLayoutTest {
 
@@ -204,9 +206,97 @@ public class SeriesLayoutTest {
 		assertTrue("layouts, errors and none were all tried: " + Arrays.toString(found), found[0] > 300 && found[1] > 20 && found[2] > 300);
 	}
 
+	/** What names are made of below: every token the rules know, what nearly is one, and what other alphabets have. */
+	private static final String[] PIECES = { "Cam", "CamA", "CamB", "CamAb", "cam", "C", "c", "ch", "Ch", "xch", "nm", "nmx", "NM", "t", "T", "at", "Iter_", "iter_", "Iter",
+		"_", "_", "_", "__", ".", "-", " ", "x_", "y_", "z", "a", "B", "b", "Z", "[", "tif", ".tif", "stack", "\n", "\r", "\r\n", "\u0085", "\u2028", "\u0000",
+		"\u0663", "\u0661\u0662", "\uFF11", "\u00e9", "\u00c9", "\u00df", "\u0130", "\u0131", "\u212A", "k", "\u03c3", "\u03c2", "\u65e5", "\uD83D\uDD2C",
+		"\uD801\uDC00", "\uD801\uDC28", "\uD801" };
+	private static final String[] TOKENS = { "_Iter_#", "_Iter_#_#", "_CamA", "_CamB", "_ch#", "_#nm", "_c#", "_C#", "_t#", "_T#", "_#t", "_#x_#y_#z", "_#", "#", "_stack#", "_", "" };
+
+	private static String filled(Random r, String token) {
+		StringBuilder b = new StringBuilder();
+		for (char c : token.toCharArray()) {
+			if (c == '#') b.append(number(r, r.nextInt(r.nextBoolean() ? 3 : 120)));
+			else b.append(c);
+		}
+		return b.toString();
+	}
+
+	private static String piece(Random r, boolean ascii) {
+		String p = r.nextInt(3) == 0 ? number(r, r.nextInt(30)) : r.nextInt(3) == 0 ? filled(r, pick(r, TOKENS)) : pick(r, PIECES);
+		return ascii && !p.chars().allMatch(c -> c < 128) ? "_" : p;
+	}
+
+	/** Names of one make, some of whose parts differ from name to name; or of anything at all, empty ones included. */
+	private static String[] anyNames(Random r) {
+		int parts = r.nextInt(9);
+		boolean ascii = r.nextInt(3) > 0;
+		String[] shared = new String[parts];
+		for (int k = 0; k < parts; k++) shared[k] = r.nextInt(3) == 0 ? null : piece(r, ascii);
+		String token = pick(r, TOKENS), end = pick(r, "", ".tif", ".tif", "_", "__", "_a.TIF", "\n", "\r\n", "\n\r", "\u2028");
+		boolean wild = r.nextInt(4) == 0;
+		String[] names = new String[r.nextInt(12) == 0 ? r.nextInt(3) : 2 + r.nextInt(r.nextInt(20) == 0 ? 300 : 25)];
+		for (int i = 0; i < names.length; i++) {
+			StringBuilder b = new StringBuilder();
+			for (int k = wild ? r.nextInt(parts + 1) : 0; k < parts; k++) b.append(shared[k] != null && !wild ? shared[k] : piece(r, ascii));
+			names[i] = b + filled(r, token) + end;
+			int other = i == 0 ? 0 : r.nextInt(12);
+			if (other == 1) names[i] = names[r.nextInt(i)];
+			if (other == 2) names[i] = names[r.nextInt(i)].toUpperCase(Locale.ROOT);
+			if (other == 3) names[i] = names[r.nextInt(i)].toLowerCase(Locale.ROOT);
+			if (other == 4 && r.nextInt(4) == 0) names[i] = pick(r, "", "_", "__");
+			names[i] = new String(names[i]); // (an object of its own: equal names are told apart below)
+		}
+		return names;
+	}
+
+	private static void assertSameObjects(String what, String[] expected, String[] found) {
+		assertArrayEquals(what, expected, found);
+		for (int i = 0; i < expected.length; i++) assertTrue(what + ": another of the equal names at " + i, expected[i] == found[i]);
+	}
+
+	/** Every token, key, order and label is what 1.6.4's expressions and ImageJ's sorter give, over names of many shapes. */
+	@Test
+	public void anyNamesAreReadAsBefore() {
+		Locale before = Locale.getDefault();
+		int channels = 0, times = 0, moved = 0, equal = 0, cut = 0, layouts = 0;
+		try {
+			for (int seed = 0; seed < 3000; seed++) {
+				Locale.setDefault(Locale.forLanguageTag(seed % 10 == 0 ? "ar-EG-u-nu-arab" : seed % 10 == 1 ? "tr-TR" : "en-US"));
+				String[] names = anyNames(new Random(seed)), given = names.clone();
+				String at = "seed " + seed + ": " + Arrays.toString(names);
+				char zero = SeriesLayout.zeroDigit();
+				for (String n : names) {
+					String channel = SeriesLayoutBefore.channelKey(n), time = SeriesLayoutBefore.timeKey(n), token = SeriesLayout.timeToken(n);
+					assertEquals(at, channel, SeriesLayout.channelKey(n));
+					assertEquals(at, time, token == null ? null : SeriesLayout.naturalKey(token, zero));
+					if (!channel.isEmpty()) channels++;
+					if (time != null) times++;
+				}
+				String[] sorted = StringSorter.sortNumerically(names.clone());
+				assertSameObjects(at, sorted, SeriesLayout.sortNumerically(names));
+				if (!Arrays.equals(sorted, names)) moved++;
+				for (int i = 1; i < sorted.length; i++) if (!sorted[i].equals(sorted[i - 1]) && sorted[i].equalsIgnoreCase(sorted[i - 1])) equal++;
+				String[] labels = SeriesLayoutBefore.distinguishingNames(names);
+				assertArrayEquals(at, labels, SeriesLayout.distinguishingNames(names));
+				if (!Arrays.equals(labels, names)) cut++;
+				String layout = describe(names, true);
+				assertEquals(at, layout, describe(names, false));
+				if (!layout.equals("none") && !layout.startsWith("threw")) layouts++;
+				assertSameObjects(at, given, names); // left as they were
+			}
+		}
+		finally {
+			Locale.setDefault(before);
+		}
+		String tried = channels + " channels, " + times + " times, " + moved + " sorted, " + equal + " alike but for case, " + cut + " labels cut, " + layouts + " layouts";
+		assertTrue(tried, channels > 10000 && times > 10000 && moved > 1500 && equal > 3000 && cut > 300 && layouts > 60);
+	}
+
 	/**
 	 * The keys names are sorted by are made once per name, not for every
-	 * comparison: 1.6.4 allocated 23 KB per name here, now 3.5.
+	 * comparison, and without regular expressions: 1.6.4 allocated 23 KB per
+	 * name here, 1.7.0 3.5, now 0.6.
 	 */
 	@Test
 	public void namesAreTakenApartOnce() {
@@ -219,6 +309,6 @@ public class SeriesLayoutTest {
 		SeriesLayout l = SeriesLayout.detect(names);
 		long perName = (threads.getThreadAllocatedBytes(me) - start) / names.length;
 		assertEquals(names.length, l.frames);
-		assertTrue(perName + " bytes allocated per name", perName < 10000);
+		assertTrue(perName + " bytes allocated per name", perName < 1800);
 	}
 }

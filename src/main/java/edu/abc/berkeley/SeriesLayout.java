@@ -1,16 +1,10 @@
 package edu.abc.berkeley;
 
 import java.text.DecimalFormatSymbols;
-import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Works out the channels and time points of a folder of files from their
@@ -23,15 +17,13 @@ import java.util.regex.Pattern;
  * and time point but differ otherwise (tiles) are stacked along z, in tile
  * order. Detection succeeds only when every channel has the same time points
  * and every channel/time point cell holds the same number of files.
+ * <p>
+ * The names are looked through by hand, not with regular expressions: those
+ * took most of the time a folder of 10,000 files spent on its names. Each
+ * method gives the expression it stands for.
  */
 public final class SeriesLayout {
 
-	private static final Pattern CHANNEL = Pattern.compile(
-		"Cam[A-Z](?![A-Za-z])|(?<![A-Za-z])ch\\d+|(?<![A-Za-z0-9])\\d+nm(?![A-Za-z])|(?<![A-Za-z0-9])[cC]\\d+(?![A-Za-z0-9])");
-	private static final Pattern ITER = Pattern.compile("Iter_(\\d+(?:_\\d+)*)");
-	private static final Pattern T_SUFFIX = Pattern.compile("_(\\d+)t(?=\\.|_|$)");
-	private static final Pattern GENERIC_T = Pattern.compile("(?<![A-Za-z0-9])[tT](\\d+)(?![A-Za-z0-9])");
-	private static final Pattern TILE = Pattern.compile("(\\d+)x_(\\d+)y_(\\d+)z");
 	/** The digits a number counts by in natural order: its last 12, padded with zeros. */
 	private static final int KEY_DIGITS = 12;
 
@@ -55,43 +47,134 @@ public final class SeriesLayout {
 	/** The layout of these files, or null if they do not describe channels or time points. */
 	public static SeriesLayout detect(String[] names) {
 		if (names == null || names.length < 2) return null;
-		String[] chan = new String[names.length];
-		String[] time = new String[names.length];
+		final int n = names.length;
+		// Channels and times are numbered as they first appear
+		Map<String, Integer> channelAt = new LinkedHashMap<String, Integer>(), timeAt = new LinkedHashMap<String, Integer>();
+		int[] chan = new int[n];
+		String[] time = new String[n];
 		int withTime = 0;
-		for (int i = 0; i < names.length; i++) {
-			chan[i] = channelKey(names[i]);
-			time[i] = timeKey(names[i]);
+		for (int i = 0; i < n; i++) {
+			chan[i] = indexOf(channelKey(names[i]), channelAt);
+			time[i] = timeToken(names[i]);
 			if (time[i] != null) withTime++;
-			else time[i] = "";
 		}
-		if (withTime != 0 && withTime != names.length) return null; // some files dated, some not
+		if (withTime != 0 && withTime != n) return null; // some files dated, some not
+		final int nC = channelAt.size();
+		if (nC == 1 && withTime == 0) return null;
 
-		Set<String> channelSet = new LinkedHashSet<String>(), timeSet = new LinkedHashSet<String>();
-		Map<String, List<String>> cells = new LinkedHashMap<String, List<String>>();
-		for (int i = 0; i < names.length; i++) {
-			channelSet.add(chan[i]);
-			timeSet.add(time[i]);
-			String cell = chan[i] + " " + time[i];
-			List<String> files = cells.get(cell);
-			if (files == null) cells.put(cell, files = new ArrayList<String>());
-			files.add(names[i]);
-		}
-		final int nC = channelSet.size(), nT = timeSet.size();
+		final char zero = zeroDigit();
+		int[] cell = new int[n];
+		for (int i = 0; i < n && withTime > 0; i++) cell[i] = indexOf(naturalKey(time[i], zero), timeAt);
+		final int nT = Math.max(1, timeAt.size());
 		if (nC == 1 && nT == 1) return null;
-		if (cells.size() != nC * nT) return null; // a channel is missing a time point
-		final int perCell = names.length / cells.size();
-		for (List<String> files : cells.values())
-			if (files.size() != perCell) return null; // uneven cells
+		if ((long) nC * nT > n) return null; // a channel is missing a time point
+		SortKey[] channelList = sortKeys(channelAt.keySet().toArray(new String[0]), 0, nC, false, zero);
+		String[] timeList = timeAt.keySet().toArray(new String[0]); // (natural keys already)
+		Arrays.sort(timeList);
+		int[] channelRank = new int[nC], timeRank = new int[nT];
+		String[] channelNames = new String[nC];
+		for (int c = 0; c < nC; c++) {
+			channelNames[c] = channelList[c].name;
+			channelRank[channelAt.get(channelNames[c])] = c;
+		}
+		for (int t = 0; t < timeList.length; t++) timeRank[timeAt.get(timeList[t])] = t;
 
-		List<String> channelList = sorted(channelSet, false), timeList = sorted(timeSet, false);
-		String[] order = new String[names.length];
-		int k = 0;
-		for (String t : timeList)
-			for (String c : channelList) {
-				List<String> files = cells.get(c + " " + t);
-				for (String f : perCell == 1 ? files : sorted(files, true)) order[k++] = f;
+		// Were a cell short of files, another would have too many
+		final int perCell = n / (nC * nT);
+		int[] held = new int[nC * nT];
+		String[] order = new String[n];
+		for (int i = 0; i < n; i++) {
+			int at = timeRank[cell[i]] * nC + channelRank[chan[i]];
+			if (held[at] == perCell) return null; // uneven cells
+			order[at * perCell + held[at]++] = names[i];
+		}
+		if (perCell > 1)
+			for (int from = 0; from < n; from += perCell) {
+				SortKey[] files = sortKeys(order, from, from + perCell, true, zero);
+				for (int k = 0; k < perCell; k++) order[from + k] = files[k].name;
 			}
-		return new SeriesLayout(channelList.toArray(new String[0]), nT, perCell, order);
+		return new SeriesLayout(channelNames, nT, perCell, order);
+	}
+
+	/** The number of a key: its place among the keys met so far, to which it is added when new. */
+	private static int indexOf(String key, Map<String, Integer> keys) {
+		Integer at = keys.get(key);
+		if (at == null) keys.put(key, at = keys.size());
+		return at;
+	}
+
+	/**
+	 * The names sorted as ImageJ's StringSorter.sortNumerically sorts them: the
+	 * first number of each name padded with zeros to the longest first number,
+	 * the second to the longest second one and so on, upper and lower case
+	 * alike, names that compare equal in their order.
+	 */
+	public static String[] sortNumerically(String[] names) {
+		int[] widest = new int[8];
+		int longest = 0;
+		boolean ascii = true;
+		for (String s : names) {
+			int n = s.length();
+			longest = Math.max(longest, n);
+			for (int i = 0, number = 0; i < n;) {
+				char c = s.charAt(i);
+				if (!isDigit(c)) {
+					if (c >= 128) ascii = false;
+					i++;
+					continue;
+				}
+				int end = digitsEnd(s, i);
+				if (number == widest.length) widest = Arrays.copyOf(widest, 2 * number);
+				widest[number] = Math.max(widest[number], end - i);
+				number++;
+				i = end;
+			}
+		}
+		// Lower case once here rather than at every comparison. Beyond ASCII,
+		// what is alike differs between Java versions: String compares.
+		final boolean lower = ascii;
+		NameKey[] keys = new NameKey[names.length];
+		char[] key = new char[longest + 16];
+		for (int f = 0; f < names.length; f++) {
+			String s = names[f];
+			int n = s.length(), k = 0;
+			for (int i = 0, number = 0; i < n;) {
+				char c = s.charAt(i);
+				int end = i + 1, pad = 0;
+				if (isDigit(c)) {
+					end = digitsEnd(s, i);
+					pad = widest[number++] - (end - i);
+				}
+				else if (lower && c >= 'A' && c <= 'Z') c += 'a' - 'A';
+				if (k + pad + end - i > key.length) key = Arrays.copyOf(key, 2 * (k + pad + end - i));
+				while (pad-- > 0) key[k++] = '0';
+				key[k++] = c;
+				while (++i < end) key[k++] = s.charAt(i);
+			}
+			keys[f] = new NameKey(new String(key, 0, k), s, lower);
+		}
+		Arrays.sort(keys);
+		String[] sorted = new String[names.length];
+		for (int f = 0; f < sorted.length; f++) sorted[f] = keys[f].name;
+		return sorted;
+	}
+
+	/** A name and what sortNumerically compares of it (not with a lambda: a new Java 8 takes 20 ms for its first). */
+	private static final class NameKey implements Comparable<NameKey> {
+		final String key, name;
+		/** Whether the key is in lower case already. */
+		private final boolean lower;
+
+		NameKey(String key, String name, boolean lower) {
+			this.key = key;
+			this.name = name;
+			this.lower = lower;
+		}
+
+		@Override
+		public int compareTo(NameKey o) {
+			return lower ? key.compareTo(o.key) : key.compareToIgnoreCase(o.key);
+		}
 	}
 
 	/**
@@ -105,61 +188,143 @@ public final class SeriesLayout {
 	public static String[] distinguishingNames(String[] names) {
 		String[] out = names.clone();
 		if (names.length < 2) return out;
-		String[][] tokens = new String[names.length][];
-		for (int i = 0; i < names.length; i++) {
-			tokens[i] = names[i].split("_");
-			if (tokens[i].length != tokens[0].length) return out;
-		}
-		boolean[] keep = new boolean[tokens[0].length];
-		int kept = 0;
-		for (int k = 0; k < keep.length; k++) {
-			for (int i = 1; i < names.length && !keep[k]; i++)
-				if (!tokens[i][k].equals(tokens[0][k])) keep[k] = true;
-			if (keep[k]) kept++;
-		}
-		if (kept == 0) return out;
-		for (int i = 0; i < names.length; i++) {
-			StringBuilder b = new StringBuilder();
-			for (int k = 0; k < keep.length; k++) {
-				if (!keep[k]) continue;
-				if (b.length() > 0) b.append('_');
-				b.append(tokens[i][k]);
+		String[] first = names[0].split("_");
+		boolean[] keep = new boolean[first.length];
+		for (int i = 1; i < names.length; i++) {
+			String s = names[i];
+			int end = tokensEnd(s), k = 0;
+			if (end == 0 && !s.isEmpty()) return out; // no token at all
+			for (int from = 0; from <= end; k++) {
+				int to = tokenEnd(s, from, end);
+				if (k == keep.length) return out;
+				if (!keep[k]) keep[k] = to - from != first[k].length() || !s.startsWith(first[k], from);
+				from = to + 1;
 			}
-			out[i] = b.toString();
+			if (k != keep.length) return out;
+		}
+		boolean none = true;
+		for (boolean k : keep) none &= !k;
+		if (none) return out;
+		char[] label = new char[0];
+		for (int i = 0; i < names.length; i++) {
+			String s = names[i];
+			if (label.length < s.length()) label = new char[s.length()];
+			int end = tokensEnd(s), n = 0;
+			for (int from = 0, k = 0; from <= end; k++) {
+				int to = tokenEnd(s, from, end);
+				if (keep[k]) {
+					if (n > 0) label[n++] = '_';
+					s.getChars(from, to, label, n);
+					n += to - from;
+				}
+				from = to + 1;
+			}
+			out[i] = new String(label, 0, n);
 		}
 		return out;
+	}
+
+	/** Where the last token of split("_") ends: it leaves out empty ones at the end. */
+	private static int tokensEnd(String s) {
+		int end = s.length();
+		while (end > 0 && s.charAt(end - 1) == '_') end--;
+		return end;
+	}
+
+	private static int tokenEnd(String s, int from, int end) {
+		int to = s.indexOf('_', from);
+		return to < 0 || to > end ? end : to;
 	}
 
 	/** The channel tokens of a name joined with "_", or "" when it has none. */
 	static String channelKey(String name) {
-		StringBuilder key = new StringBuilder();
-		Matcher m = CHANNEL.matcher(name);
-		while (m.find()) {
-			if (key.length() > 0) key.append('_');
-			key.append(m.group());
+		String one = "";
+		StringBuilder more = null;
+		for (int i = 0, n = name.length(); i < n;) {
+			int end = channelEnd(name, i);
+			if (end < 0) {
+				i++;
+				continue;
+			}
+			String token = name.substring(i, end);
+			if (one.isEmpty()) one = token;
+			else (more == null ? more = new StringBuilder(one) : more).append('_').append(token);
+			i = end;
 		}
-		return key.toString();
+		return more == null ? one : more.toString();
 	}
 
-	/** The time point of a name as a sortable key, or null when it has none. */
-	static String timeKey(String name) {
-		Matcher m = ITER.matcher(name);
-		if (m.find()) return naturalKey(m.group(1));
-		m = T_SUFFIX.matcher(name);
-		if (m.find()) return naturalKey(m.group(1));
-		m = GENERIC_T.matcher(name);
-		if (m.find()) return naturalKey(m.group(1));
+	/**
+	 * Where the channel token that begins at i ends, or -1 if none does:
+	 * <pre>
+	 * Cam[A-Z](?![A-Za-z])
+	 * (?&lt;![A-Za-z])ch\d+
+	 * (?&lt;![A-Za-z0-9])\d+nm(?![A-Za-z])
+	 * (?&lt;![A-Za-z0-9])[cC]\d+(?![A-Za-z0-9])
+	 * </pre>
+	 */
+	private static int channelEnd(String s, int i) {
+		char c = s.charAt(i);
+		if (c != 'c' && c != 'C' && !isDigit(c)) return -1;
+		if (c == 'C' && s.startsWith("am", i + 1)) {
+			char cam = at(s, i + 3);
+			return cam >= 'A' && cam <= 'Z' && !isLetter(at(s, i + 4)) ? i + 4 : -1;
+		}
+		char before = at(s, i - 1);
+		if (isLetter(before)) return -1;
+		if (c == 'c' && at(s, i + 1) == 'h') {
+			int end = digitsEnd(s, i + 2);
+			return end > i + 2 ? end : -1;
+		}
+		if (isDigit(before)) return -1;
+		int end = digitsEnd(s, i + 1);
+		if (isDigit(c)) return s.startsWith("nm", end) && !isLetter(at(s, end + 2)) ? end + 2 : -1;
+		return end > i + 1 && !isLetter(at(s, end)) ? end : -1;
+	}
+
+	/**
+	 * The time point in a name, or null when it has none: group 1 of the first
+	 * of these that is found.
+	 * <pre>
+	 * Iter_(\d+(?:_\d+)*)
+	 * _(\d+)t(?=\.|_|$)
+	 * (?&lt;![A-Za-z0-9])[tT](\d+)(?![A-Za-z0-9])
+	 * </pre>
+	 */
+	static String timeToken(String name) {
+		for (int i = name.indexOf("Iter_"); i >= 0; i = name.indexOf("Iter_", i + 1)) {
+			int from = i + 5, end = digitsEnd(name, from);
+			if (end == from) continue;
+			while (at(name, end) == '_' && isDigit(at(name, end + 1))) end = digitsEnd(name, end + 1);
+			return name.substring(from, end);
+		}
+		for (int i = name.indexOf('_'); i >= 0; i = name.indexOf('_', i + 1)) {
+			int end = digitsEnd(name, i + 1);
+			if (end > i + 1 && at(name, end) == 't' && endsToken(name, end + 1)) return name.substring(i + 1, end);
+		}
+		for (int i = 0; i < name.length(); i++) {
+			char c = name.charAt(i);
+			if (c != 't' && c != 'T' || isLetter(at(name, i - 1)) || isDigit(at(name, i - 1))) continue;
+			int end = digitsEnd(name, i + 1);
+			if (end > i + 1 && !isLetter(at(name, end))) return name.substring(i + 1, end);
+		}
 		return null;
 	}
 
-	/** The names in natural order, or as the files of one cell (byTile). Names that compare equal keep their order. */
-	private static List<String> sorted(Iterable<String> names, boolean byTile) {
-		List<SortKey> keys = new ArrayList<SortKey>();
-		for (String n : names) keys.add(new SortKey(n, byTile));
-		Collections.sort(keys);
-		List<String> out = new ArrayList<String>(keys.size());
-		for (SortKey k : keys) out.add(k.name);
-		return out;
+	/** Whether (?=\.|_|$) holds at i; $ also does before a line end that ends the name. */
+	private static boolean endsToken(String s, int i) {
+		int left = s.length() - i;
+		char c = at(s, i);
+		return left == 0 || c == '.' || c == '_' || left == 1 && "\n\r\u0085\u2028\u2029".indexOf(c) >= 0
+			|| left == 2 && c == '\r' && at(s, i + 1) == '\n';
+	}
+
+	/** The names from..to in natural order, or as the files of one cell (byTile). Names that compare equal keep their order. */
+	private static SortKey[] sortKeys(String[] names, int from, int to, boolean byTile, char zero) {
+		SortKey[] keys = new SortKey[to - from];
+		for (int i = from; i < to; i++) keys[i - from] = new SortKey(names[i], byTile, zero);
+		Arrays.sort(keys);
+		return keys;
 	}
 
 	/**
@@ -170,15 +335,16 @@ public final class SeriesLayout {
 	 */
 	private static final class SortKey implements Comparable<SortKey> {
 		final String name;
-		private final String natural;
+		private final char zero;
+		/** Made when first needed: tiles mostly do without. */
+		private String natural;
 		/** The tile's x, y and z as in the name, or null. */
 		private final String[] tile;
 
-		SortKey(String name, boolean byTile) {
+		SortKey(String name, boolean byTile, char zero) {
 			this.name = name;
-			this.natural = naturalKey(name);
-			Matcher m = byTile ? TILE.matcher(name) : null;
-			this.tile = m != null && m.find() ? new String[] { m.group(1), m.group(2), m.group(3) } : null;
+			this.zero = zero;
+			this.tile = byTile ? tile(name) : null;
 		}
 
 		@Override
@@ -189,8 +355,31 @@ public final class SeriesLayout {
 					if (d != 0) return d;
 				}
 			}
-			return natural.compareTo(o.natural);
+			return natural().compareTo(o.natural());
 		}
+
+		private String natural() {
+			if (natural == null) natural = naturalKey(name, zero);
+			return natural;
+		}
+	}
+
+	/** The groups of the first (\d+)x_(\d+)y_(\d+)z in a name, or null. */
+	private static String[] tile(String s) {
+		for (int i = 0; i < s.length(); i++) {
+			if (!isDigit(s.charAt(i))) continue;
+			int x = digitsEnd(s, i);
+			if (s.startsWith("x_", x)) {
+				int y = digitsEnd(s, x + 2);
+				if (y > x + 2 && s.startsWith("y_", y)) {
+					int z = digitsEnd(s, y + 2);
+					if (z > y + 2 && at(s, z) == 'z')
+						return new String[] { s.substring(i, x), s.substring(x + 2, y), s.substring(y + 2, z) };
+				}
+			}
+			i = x; // (no digit)
+		}
+		return null;
 	}
 
 	/**
@@ -199,10 +388,9 @@ public final class SeriesLayout {
 	 * in the user's language (Arabic ones, say), as they always were here: it
 	 * decides whether a digit sorts before a letter.
 	 */
-	private static String naturalKey(String s) {
+	static String naturalKey(String s, char zero) {
 		int n = s.length();
 		StringBuilder out = new StringBuilder(n + 4 * KEY_DIGITS);
-		char zero = 0;
 		for (int i = 0; i < n;) {
 			char c = s.charAt(i);
 			if (!isDigit(c)) {
@@ -210,9 +398,7 @@ public final class SeriesLayout {
 				i++;
 				continue;
 			}
-			if (zero == 0) zero = DecimalFormatSymbols.getInstance(Locale.getDefault(Locale.Category.FORMAT)).getZeroDigit();
-			int end = i + 1;
-			while (end < n && isDigit(s.charAt(end))) end++;
+			int end = digitsEnd(s, i);
 			int from = Math.max(i, end - KEY_DIGITS);
 			for (int k = end - from; k < KEY_DIGITS; k++) out.append(zero);
 			for (int k = from; k < end; k++) out.append((char) (s.charAt(k) - '0' + zero));
@@ -221,7 +407,27 @@ public final class SeriesLayout {
 		return out.toString();
 	}
 
+	/** The zero of the user's language, for naturalKey. */
+	static char zeroDigit() {
+		return DecimalFormatSymbols.getInstance(Locale.getDefault(Locale.Category.FORMAT)).getZeroDigit();
+	}
+
 	private static boolean isDigit(char c) {
 		return c >= '0' && c <= '9';
+	}
+
+	private static boolean isLetter(char c) {
+		return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z';
+	}
+
+	/** The end of the digits that begin at i, i if there are none. */
+	private static int digitsEnd(String s, int i) {
+		while (i < s.length() && isDigit(s.charAt(i))) i++;
+		return i;
+	}
+
+	/** The character at i, or one that is no letter, digit or sign when s has none there. */
+	private static char at(String s, int i) {
+		return i >= 0 && i < s.length() ? s.charAt(i) : 0;
 	}
 }
