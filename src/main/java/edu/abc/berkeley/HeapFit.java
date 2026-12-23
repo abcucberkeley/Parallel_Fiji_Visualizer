@@ -430,12 +430,15 @@ public final class HeapFit {
 		return Allocator.of(planes, planeBytes).margin + 2 * needed(1, planeBytes);
 	}
 
+	/** The most heap that all arrays made ahead for ImageJ's copies may take together (settable for tests): a 16th of it, or 512 MB. */
+	static volatile long spareLimit = Math.min(MAX_HEAP / 16, 512L << 20);
+
 	/**
 	 * How many of want arrays of planeBytes may be made before they are asked
 	 * for (see SparePlanes): as many as take a quarter of the heap's room at
 	 * most, garbage counted as in use, without the claims of images being
 	 * opened and an eighth of the heap (a virtual stack reads ahead only while
-	 * that is free), and no more than a 16th of the heap or 512 MB.
+	 * that is free), and no more than spareLimit.
 	 */
 	static int spare(int want, long planeBytes) {
 		long array = (HEADER + planeBytes + 7) & ~7L, each = needed(1, planeBytes);
@@ -444,7 +447,7 @@ public final class HeapFit {
 		// (Java 8 leaves out what the last region of an array has free: as if all in use were such planes)
 		if (SIZES_ONLY && each > array) used *= (double) each / array;
 		double room = heap() - used - claimed() - heap() / 8;
-		return (int) Math.max(0, Math.min(want, Math.min(room / 4, Math.min(MAX_HEAP / 16, 512L << 20)) / each));
+		return (int) Math.max(0, Math.min(want, Math.min(room / 4, spareLimit) / each));
 	}
 
 	/** Tens of MB: 32 MB, or a 64th of a small heap (at least 1 MB). */

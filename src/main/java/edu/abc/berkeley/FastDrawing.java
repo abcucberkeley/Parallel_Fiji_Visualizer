@@ -250,12 +250,12 @@ public final class FastDrawing {
 			return to == null ? super.crop() : copy(to);
 		}
 
-		/** What createProcessor and crop make, but for whose array it is. */
+		/** What createProcessor and crop make, but for whose array it is. The pixels come last, as there: the display range may be found again, in the array while it is blank. */
 		private ImageProcessor copy(Object to) {
-			SparePlanes.copy(pixels, to);
 			ImageProcessor ip = new ShortProcessor(width, height, (short[]) to, getColorModel());
 			ip.setMinAndMax(getMin(), getMax());
 			ip.setInterpolationMethod(interpolationMethod);
+			SparePlanes.copy(pixels, to);
 			return ip;
 		}
 	}
@@ -320,10 +320,10 @@ public final class FastDrawing {
 
 		/** What createProcessor and crop make, but for whose array it is. */
 		private ImageProcessor copy(Object to) {
-			SparePlanes.copy(getPixels(), to);
 			ImageProcessor ip = new FloatProcessor(width, height, (float[]) to, getColorModel());
 			ip.setMinAndMax(getMin(), getMax());
 			ip.setInterpolationMethod(interpolationMethod);
+			SparePlanes.copy(getPixels(), to);
 			return ip;
 		}
 	}
@@ -366,10 +366,10 @@ public final class FastDrawing {
 
 		/** What createProcessor and crop make, but for whose array it is. */
 		private ImageProcessor copy(Object to) {
-			SparePlanes.copy(pixels, to);
 			ImageProcessor ip = new ByteProcessor(width, height, (byte[]) to, getColorModel());
 			if (baseCM != null) ip.setMinAndMax(getMin(), getMax());
 			ip.setInterpolationMethod(interpolationMethod);
+			SparePlanes.copy(pixels, to);
 			return ip;
 		}
 	}

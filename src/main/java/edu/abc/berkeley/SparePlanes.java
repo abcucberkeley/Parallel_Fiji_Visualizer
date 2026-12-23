@@ -7,6 +7,7 @@ import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 
 import ij.ImageStack;
 import ij.process.ImageProcessor;
@@ -21,11 +22,12 @@ import ij.process.LUT;
  * plane's pixels are copied when it is asked for, so that no copy is out of
  * date.
  * <p>
- * They must not cost anyone else the heap. They are few, and fewer or none
- * when it is tight (HeapFit.spare); HeapFit counts them, and has them dropped
- * before it says that something does not fit; they are held softly, so that
- * the JVM frees them before it lets any allocation fail; and they are dropped
- * once their thread has copied no plane for a second.
+ * They must not cost anyone else the heap. They are few, in all threads
+ * together, and fewer or none when it is tight (HeapFit.spareLimit, spare);
+ * HeapFit counts them, and has them dropped before it says that something does
+ * not fit; they are held softly, so that the JVM frees them before it lets any
+ * allocation fail; and they are dropped once their thread has copied no plane
+ * for a second.
  */
 final class SparePlanes {
 	/** The copy in a row, and the bytes copied in it (settable for tests), from which on arrays are made ahead: before, ImageJ copies. For less it takes longer to have other cores come. */
@@ -63,6 +65,8 @@ final class SparePlanes {
 	private static final List<Row> ROWS = new ArrayList<Row>();
 	/** Counts the calls of drop(): what is being made meanwhile is not kept. */
 	private static volatile int drops;
+	/** The heap for the arrays being made. Guarded by ROWS. */
+	private static long making;
 	/** Drops the arrays of rows that have ended; null when there are none. Guarded by ROWS. */
 	private static Thread watcher;
 
@@ -73,7 +77,7 @@ final class SparePlanes {
 		if (!checked || pixels == null) return null;
 		int n = ip.getWidth() * ip.getHeight();
 		Rectangle roi = ip.getRoi();
-		if (roi.x != 0 || roi.y != 0 || roi.width != ip.getWidth() || roi.height != ip.getHeight() || ip.getMask() != null || Array.getLength(pixels) != n) return null;
+		if (roi.x != 0 || roi.y != 0 || roi.width != ip.getWidth() || roi.height != ip.getHeight() || ip.getMask() != null) return null;
 		Row row = ROW.get();
 		if (row == null) ROW.set(row = new Row());
 		int want;
@@ -104,9 +108,16 @@ final class SparePlanes {
 
 	/** Makes up to want arrays, keeps them for row but for one, and returns that; null when the heap is too tight. */
 	private static Object make(Row row, final Class<?> type, final int n, int want) {
-		try {
-			final int before = drops, count = HeapFit.spare(want, bytes(type, n));
+		final long each = HeapFit.needed(1, bytes(type, n));
+		final int fits = HeapFit.spare(want, bytes(type, n)), count, before;
+		synchronized (ROWS) {
+			// (of all threads' arrays together)
+			count = (int) Math.min(fits, (HeapFit.spareLimit - heap() - making) / each);
 			if (count < 2) return null;
+			before = drops;
+			making += count * each;
+		}
+		try {
 			final Object[] made = new Object[count];
 			final AtomicInteger next = new AtomicInteger();
 			HeapFit.fromAllCores(Math.min(FastDrawing.cores, count), () -> {
@@ -134,6 +145,12 @@ final class SparePlanes {
 		}
 		catch (OutOfMemoryError e) {
 			return null; // ImageJ's copy needs one array only
+		}
+		finally {
+			synchronized (ROWS) {
+				// (drop() has done it otherwise, also for a thread that Java ended without this: see HeapFit)
+				if (drops == before) making -= count * each;
+			}
 		}
 	}
 
@@ -168,6 +185,7 @@ final class SparePlanes {
 	static void drop() {
 		synchronized (ROWS) {
 			drops++;
+			making = 0;
 			for (int i = 0; i < ROWS.size(); i++) ROWS.get(i).drop();
 			ROWS.clear();
 			ROWS.notifyAll();
@@ -181,7 +199,14 @@ final class SparePlanes {
 		if (watcher != null && watcher.isAlive()) return true;
 		Thread t = new Thread(SparePlanes::watch, "PFV spare planes");
 		t.setDaemon(true);
-		t.start();
+		try {
+			t.start();
+		}
+		catch (OutOfMemoryError e) {
+			ROWS.remove(row);
+			row.drop(); // (ImageJ's copies for a while)
+			return false;
+		}
 		watcher = t;
 		return true;
 	}
@@ -216,23 +241,34 @@ final class SparePlanes {
 
 	/** Compares copies made here with ImageJ's crop(): with another ImageJ that keeps more, or less, in a copy, it copies every plane itself. */
 	static void prepare() {
+		prepare(ip -> FastDrawing.copy(ip, Array.newInstance(ip.getPixels().getClass().getComponentType(), ip.getPixelCount())));
+	}
+
+	/** The same with the copies that copy makes (another for tests). */
+	static void prepare(UnaryOperator<ImageProcessor> copy) {
 		try {
-			checked = copiesLikeImageJ();
+			checked = copiesLikeImageJ(copy);
 		}
 		catch (Throwable e) {
 			checked = false;
 		}
 	}
 
-	private static boolean copiesLikeImageJ() {
+	private static boolean copiesLikeImageJ(UnaryOperator<ImageProcessor> copy) {
 		int w = 24, h = 16;
-		for (int bits = 8; bits <= 32; bits *= 2) {
+		for (int bits = 8; bits <= 32; bits *= 2) for (int blank = 0; blank < 2; blank++) {
 			Object p = bits == 8 ? new byte[w * h] : bits == 16 ? new short[w * h] : (Object) new float[w * h];
-			for (int i = 0; i < w * h; i++) Array.setByte(p, i, (byte) (i % 101));
+			if (blank == 0) fill(p);
 			ImageStack a = new ImageStack(w, h, null), b = new FastPlanes.Stack(w, h, null, true);
 			a.addSlice(null, p);
 			b.addSlice(null, p);
 			ImageProcessor x = a.getProcessor(1), y = b.getProcessor(1);
+			if (blank == 1) {
+				// (drawn into once its display range is known)
+				x.getMin();
+				y.getMin();
+				fill(p);
+			}
 			for (int step = 0; step < 4; step++) {
 				for (ImageProcessor ip : new ImageProcessor[] { x, y }) {
 					if (step == 1) {
@@ -247,10 +283,14 @@ final class SparePlanes {
 					else if (step == 2) ip.setMinAndMax(10, 70);
 					else if (step == 3) ip.setThreshold(20, 50, ImageProcessor.RED_LUT);
 				}
-				ImageProcessor u = x.crop(), v = FastDrawing.copy(y, Array.newInstance(p.getClass().getComponentType(), w * h));
+				ImageProcessor u = x.crop(), v = copy.apply(y);
 				if (u.getClass() != v.getClass() || !FastDrawing.same(u, v) || !FastDrawing.same(x, y)) return false;
 			}
 		}
 		return true;
+	}
+
+	private static void fill(Object p) {
+		for (int i = 0; i < Array.getLength(p); i++) Array.setByte(p, i, (byte) (i % 101));
 	}
 }

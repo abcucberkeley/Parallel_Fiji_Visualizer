@@ -126,13 +126,15 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
   the heap may still grow by (or else runs of half the size).
 - Once the window is open, a thread unpacks the natives to a temporary folder (else the first use does), reads
   a tiny TIFF there (`WarmUp`) and readies `FastDrawing`: images (not RGB) opened later, of 131,072 pixels a
-  plane or more, are drawn and duplicated by every core, as ImageJ would.
+  plane or more, are drawn by every core, as ImageJ would.
+- Copies of such images' whole planes (Duplicate) use every core from the 4th in a row on: arrays for up to 16
+  planes are made ahead per copying thread, in all at most a 16th of the heap or 512 MB, dropped after a second or
+  when memory is needed.
 
 ### Limits and pitfalls
 
 - RGB images, and images from ImageJ's TIFFs, are saved as ImageJ's own writer saves them (byte for byte;
   `ImageJTiffWriter`, or ImageJ's `FileSaver` under 512 MB), and RGB cannot be saved as Zarr. Complex Zarr arrays do not open.
-  Intel Macs are not supported. A jar built from a clone holds the natives of its own system only.
 - Saves write under a temporary name next to the chosen one and rename it when complete, except: ImageJ's
   format (above) goes straight to the chosen file, and Save as Zarr into a folder that is not empty
   writes in place, so a failed save leaves it partly overwritten. Both refuse a virtual stack's own source.
@@ -187,7 +189,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the
   suite passes with `-Pnative`. There is no linter or formatter: follow the surrounding code.
 - The suite needs no display; unset `DISPLAY` when running remotely (an unreachable X server fails tests).
-- Without `-Pnative` the Java-only tests run and those that need the natives skip (156 run, 68 of them skipped,
+- Without `-Pnative` the Java-only tests run and those that need the natives skip (168 run, 69 of them skipped,
   on Linux); `-Dpfv.requireNatives=true` makes the latter fail instead.
 - CI checks the staged natives after zipping them: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (the others, with their arguments: `tests.yml`).
@@ -206,16 +208,16 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - `.github/workflows/tests.yml`: every push except those that change only `.md` files, and by hand. Builds the
   natives and runs the suite on ubuntu-24.04, windows-2025 and macos-15, checks the natives (build paths,
   zstd, OpenMP symbol versions, Mach-O load commands), then runs the tests on macos-26 with macOS 15's
-  natives. Recent runs took 4 to 7 minutes with the dependency builds cached. It publishes nothing.
+  natives. Runs take 4 to 7 minutes with the dependency builds cached. It publishes nothing.
 - `.github/workflows/agents-md.yml`: every push, Markdown-only ones included, and by hand: this file's check.
 
 ### Conventions
 
-- Class files stay Java 8 (`maven.compiler.release` in `pom.xml`): stock Fiji runs Java 8.
+- Class files stay Java 8 (`maven.compiler.release` in `pom.xml`).
 - What the plugin reads and saves (pixels, dimensions, calibration, metadata, files) stays the same unless a
   change is meant to alter it; the code builds on Linux, Windows (MinGW GCC 12) and macOS arm64 (GCC 13).
 - Each JNI source sees only its own library's headers: cpp-tiff and cpp-zarr each have a `helperfunctions.h`
-  with the same include guard. JNI headers come from `javac -h`, never by hand.
+  with the same include guard.
 - The natives name no folder of the machine that built them.
 - Bumping cpp-tiff or cpp-zarr: `CPP_TIFF_VERSION`, `CPP_ZARR_VERSION` and their `SHA256` pins in
   `src/main/native/CMakeLists.txt`, with the zstd version `check_natives_zstd.py` expects (`ZSTD_VERSION`).
@@ -226,7 +228,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - The version is `<version>` in `pom.xml` (the jar's name follows); the "Checked against release" line follows it.
 - A release is a tag `vX.Y.Z`, the jar with the natives of Linux x64, Windows x64 and macOS arm64 on the
   ImageJ update site, and a GitHub release with that jar. The release build is not part of this repository.
-- Agents prepare a release; they tag, upload and publish only on a maintainer's go for that release.
+- Agents only prepare a release (see "Never").
 
 ## Never
 

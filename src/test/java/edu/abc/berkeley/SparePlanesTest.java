@@ -32,6 +32,7 @@ import org.junit.rules.TemporaryFolder;
 
 import ij.ImagePlus;
 import ij.ImageStack;
+import ij.ParallelVirtualStack;
 import ij.gui.OvalRoi;
 import ij.plugin.Duplicator;
 import ij.process.ImageProcessor;
@@ -41,6 +42,7 @@ import ij.process.LUT;
 public class SparePlanesTest {
 
 	private static final int W = 421, H = 323;
+	private static final long LIMIT = HeapFit.spareLimit;
 
 	@Rule
 	public TemporaryFolder tmp = new TemporaryFolder();
@@ -66,6 +68,7 @@ public class SparePlanesTest {
 		SparePlanes.pause = 0;
 		SparePlanes.drop();
 		HeapFit.heapForTests = -1;
+		HeapFit.spareLimit = LIMIT;
 		FastDrawing.cores = Runtime.getRuntime().availableProcessors();
 		FastPlanes.checked = FastDrawing.compiled = SparePlanes.checked = false;
 		SparePlanes.pause = 1_000_000_000L;
@@ -74,6 +77,7 @@ public class SparePlanesTest {
 
 	private static Object plane(Random r, int bits, int n) {
 		Object p = bits == 8 ? new byte[n] : bits == 16 ? new short[n] : (Object) new float[n];
+		if (r == null) return p; // blank
 		int base = r.nextInt(50);
 		for (int i = 0; i < n; i++) {
 			int v = base + r.nextInt(70);
@@ -123,7 +127,7 @@ public class SparePlanesTest {
 						ip.setf(W * H - 1, 3 + i);
 					}
 					ImageProcessor ip = s[k].getProcessor(i);
-					switch (i % 8) {
+					switch (i % 9) {
 						case 1: ip.setMinAndMax(7, 90 + i); break;
 						case 2:
 							ip.setColorModel(LUT.createLutFromColor(Color.magenta));
@@ -134,6 +138,13 @@ public class SparePlanesTest {
 						case 5: ip.setCalibrationTable(new float[bits == 8 ? 256 : 65536]); ip.invertLut(); break;
 						case 6: ip.snapshot(); ip.add(5); ip.createImage(); break;
 						case 7: ip.setMinAndMax(12, 70); ip.createImage(); ip.setPixels(plane(new Random(i), bits, W * H)); break;
+						case 8:
+							// drawn into since the display range of the blank plane was found
+							ip.setPixels(plane(null, bits, W * H));
+							ip.resetMinAndMax();
+							ip.createImage();
+							ip.setf(5, 200);
+							break;
 						default: ip.createImage(); ip.updateComposite(new int[W * H], 5);
 					}
 					c[k] = ip.crop();
@@ -263,6 +274,20 @@ public class SparePlanesTest {
 			crops(s, 3);
 		}
 		assertEquals("types in turn", before, made());
+		// Nor does a plane of another size get an array of this one's
+		ImageStack wide = FastPlanes.stack(W + 1, H, null);
+		wide.addSlice(null, new short[(W + 1) * H]);
+		for (int i = 0; i < 6; i++) {
+			assertEquals((W + 1) * H, Array.getLength(wide.getProcessor(1).crop().getPixels()));
+			crops(s, 3);
+		}
+		assertEquals("sizes in turn", before, made());
+		// Dropping them ends every row, also one that has none yet
+		SparePlanes.drop();
+		crops(s, 3);
+		SparePlanes.drop();
+		crops(s, 3);
+		assertEquals("dropped after three copies", before, made());
 		crops(t, 1);
 		crops(s, 4);
 		assertEquals(before + 4, made());
@@ -344,6 +369,82 @@ public class SparePlanesTest {
 		assertEquals(0, SparePlanes.heap());
 	}
 
+	/** At most a quarter of the room, without the claims and an eighth of the heap, and at most the limit. */
+	@Test
+	public void fewInATightHeap() {
+		// (arrays that have no region of G1 for themselves; 400 are 40 MB, and what other threads use meanwhile moves the room a little)
+		long bytes = 100_000, each = HeapFit.needed(1, bytes), claimed = 800 * each;
+		int all = 1_000_000;
+		assertEquals(Math.min(Runtime.getRuntime().maxMemory() / 16, 512L << 20), HeapFit.spareLimit);
+		HeapFit.heapForTests = 1L << 50;
+		assertEquals("the limit", LIMIT / each, HeapFit.spare(all, bytes));
+		assertEquals("as many as wanted", 3, HeapFit.spare(3, bytes));
+		HeapFit.spareLimit = Long.MAX_VALUE;
+		HeapFit.Claim c = HeapFit.claim(1, claimed);
+		assertNotNull(c);
+		try {
+			Runtime rt = Runtime.getRuntime();
+			long used = rt.totalMemory() - rt.freeMemory(), room = 1600 * each + claimed;
+			HeapFit.heapForTests = (used + room) * 8 / 7;
+			assertEquals("a quarter", 400, HeapFit.spare(all, bytes), 40);
+		}
+		finally {
+			c.release();
+		}
+		assertEquals("the claim given back", 600, HeapFit.spare(all, bytes), 40);
+	}
+
+	/** The limit holds for all threads that copy, together. */
+	@Test
+	public void fewForAllThreads() throws Exception {
+		final ImageStack s = stacks(1, 16, 40)[1];
+		HeapFit.spareLimit = HeapFit.needed(6, 2L * W * H);
+		for (int round = 0; round < 20; round++) {
+			SparePlanes.drop();
+			final CyclicBarrier fourth = new CyclicBarrier(8);
+			final List<Throwable> failed = Collections.synchronizedList(new ArrayList<Throwable>());
+			Thread[] t = new Thread[8];
+			for (int k = 0; k < t.length; k++) {
+				t[k] = new Thread(() -> {
+					try {
+						crops(s, 3);
+						fourth.await();
+						crops(s, 1);
+					}
+					catch (Throwable e) {
+						failed.add(e);
+					}
+				});
+				t[k].start();
+			}
+			for (Thread x : t) x.join();
+			assertTrue(failed.toString(), failed.isEmpty());
+			assertTrue("arrays held", SparePlanes.heap() > 0);
+			assertTrue("held: " + SparePlanes.heap() + " of " + HeapFit.spareLimit, SparePlanes.heap() <= HeapFit.spareLimit);
+		}
+		// And what was being made is no longer counted
+		SparePlanes.drop();
+		int before = made();
+		crops(s, 4);
+		assertEquals(4, made() - before);
+	}
+
+	/** A virtual stack's planes too, and no more arrays than it has planes left. */
+	@Test
+	public void ofAVirtualStack() throws Exception {
+		Natives.required();
+		File dir = new File(tmp.getRoot(), "v.zarr");
+		long[] shape = { 1, 1, 10, H, W };
+		ZarrFixture.writeV3Zstd(dir, shape, new long[] { 1, 1, 10, H, W }, new String[] { "t", "c", "z", "y", "x" });
+		ParallelVirtualStack s = new ParallelVirtualStack(ZarrImage.open(dir), 0, 0, 0, W, H, 10);
+		s.setReadAhead(false);
+		int before = made();
+		for (int i = 1; i <= 10; i++)
+			assertArrayEquals(ZarrFixture.plane(shape, ZarrAxisOrder.roles("tczyx"), 0, i - 1, 0), (short[]) s.getProcessor(i).crop().getPixels());
+		assertEquals("all but the first three", 7, made() - before);
+		assertEquals(0, SparePlanes.heap());
+	}
+
 	/** In a small heap as many planes can be copied as by ImageJ's code, whatever the collector, and copies with none kept do not fail. */
 	@Test
 	public void asManyFitInASmallHeap() throws Exception {
@@ -420,5 +521,22 @@ public class SparePlanesTest {
 		sameImage("not checked", new Duplicator().run(new ImagePlus("i", s[0])), new Duplicator().run(new ImagePlus("i", s[1])));
 		assertEquals(before, made());
 		assertArrayEquals((short[]) s[0].getPixels(20), (short[]) s[1].getPixels(20));
+		// A copy that has one thing of another processor, or the range of its own pixels, is found
+		SparePlanes.prepare();
+		assertTrue(SparePlanes.checked);
+		SparePlanes.prepare(ip -> {
+			ImageProcessor c = ip.crop();
+			c.setLineWidth(2);
+			return c;
+		});
+		assertFalse(SparePlanes.checked);
+		SparePlanes.prepare(ip -> {
+			ImageProcessor c = ip.crop();
+			if (ip.getMin() == 0 && ip.getMax() == 0) c.resetMinAndMax();
+			return c;
+		});
+		assertFalse(SparePlanes.checked);
+		crops(s[1], 20);
+		assertEquals(before, made());
 	}
 }
