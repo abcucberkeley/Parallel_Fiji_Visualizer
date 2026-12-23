@@ -160,9 +160,9 @@ does: (y, x, z), or (y, x, z, c, t) for a hyperstack, with the axis names
 recorded so the plugin (and xarray) read the hyperstack back as it was. Chunk
 files go in nested folders (`0/0/0`), which writes much faster to network file
 systems than one folder of them all, and are compressed by blosc with zstd at
-its level 1 (5 up to 1.7.0, which took several times as long for microscope images
-of about the same size; label images and masks, which are small, can be several
-times larger at level 1).
+its level 1. Up to 1.7.0 it was level 5, which took several times as long.
+Microscope images take about as much space at level 1; label images and masks,
+whose files are small, can take several times as much.
 
 ## Building from Source
 
