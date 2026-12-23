@@ -6,7 +6,9 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import ij.IJ;
@@ -17,12 +19,11 @@ import ij.io.FileOpener;
 import ij.plugin.ParallelFolderOpener;
 import ij.process.FloatProcessor;
 import ij.process.ShortProcessor;
-import ij.util.StringSorter;
 
 /**
  * Runs what opens a folder once, on the start-up thread, so that Java has it
  * loaded when the user opens the first one (4 files of 128 KB then open in 7
- * to 9 ms instead of 36 to 41, on 8 cores under Linux). It reads a tiny TIFF,
+ * to 9 ms instead of 36 to 41, on 8 cores of one Linux node). It reads a tiny TIFF,
  * which it writes to the folder the native libraries were unpacked to and
  * deletes at once.
  * <p>
@@ -36,14 +37,16 @@ final class WarmUp {
 	/** For tests: called with the file just before it is written. */
 	static volatile Consumer<File> writesForTests = null;
 
+	/** Once per Java: each window opened starts the start-up thread. */
+	private static final AtomicBoolean ran = new AtomicBoolean();
+
 	private WarmUp() {}
 
 	/** For the start-up thread, once the native libraries are loaded. */
 	static void run() {
 		try {
 			// (a file's description would be shown in the Log)
-			if (IJ.debugMode) return;
-			ProgressEstimator.quietInThisThread();
+			if (IJ.debugMode || ran.getAndSet(true)) return;
 			for (Class<?> c : new Class<?>[] { ParallelFolderOpener.class, ImagePlus.class }) Class.forName(c.getName());
 			// Loaded only: some look up ImageJ's settings when they are first used
 			for (String c : new String[] { "ij.CompositeImage", "ij.ParallelVirtualStack", "ij.VirtualStack", "ij.gui.Overlay", "ij.gui.Roi", "ij.measure.Calibration",
@@ -62,7 +65,7 @@ final class WarmUp {
 	private static void names() {
 		String[] names = new String[8];
 		for (int i = 0; i < names.length; i++) names[i] = "Cam" + (i % 2 == 0 ? "A" : "B") + "_ch0_Iter_000" + i / 2 + "_488nm_0x_0y_0z_000" + i / 2 + "t.tif";
-		names = StringSorter.sortNumerically(names);
+		names = ij.util.StringSorter.sortNumerically(names);
 		SeriesLayout.detect(names);
 		SeriesLayout.distinguishingNames(names);
 	}
@@ -94,10 +97,13 @@ final class WarmUp {
 		File f = new File(dir, FILE);
 		// Asked for first: Fiji may be quit while the file is there
 		f.deleteOnExit();
+		Consumer<File> test = writesForTests;
+		if (test != null) test.accept(f);
+		// Fails if it is there: the libraries map the files they read, and a
+		// mapped file that is cut short ends Java
+		Files.createFile(f.toPath());
 		try {
-			Consumer<File> test = writesForTests;
-			if (test != null) test.accept(f);
-			Files.write(f.toPath(), tiff());
+			Files.write(f.toPath(), tiff(), StandardOpenOption.WRITE);
 			FolderPrefetch.withoutSubfolders(dir.getPath(), dir.list());
 			String[] files = new String[4];
 			Arrays.fill(files, FILE);

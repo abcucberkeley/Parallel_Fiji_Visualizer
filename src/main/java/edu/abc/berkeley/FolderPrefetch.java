@@ -768,12 +768,7 @@ public final class FolderPrefetch implements AutoCloseable {
 	/** Exactly how the folder opener opens a TIFF or Zarr. */
 	private ImagePlus open(int i) {
 		if (rehearsal) {
-			try {
-				WarmUp.read(paths[i]);
-			}
-			catch (OutOfMemoryError e) {
-				// (take would have the heap collected, and try again)
-			}
+			WarmUp.read(paths[i]);
 			return null;
 		}
 		if (PRT.isTiff(paths[i])) return new PRT(paths[i], false, described).getImp();

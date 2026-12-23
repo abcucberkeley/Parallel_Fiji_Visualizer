@@ -87,6 +87,8 @@ public class StartUpTest {
 
 	/** Runs the start-up thread in a JVM of its own, and prints what it has changed. */
 	public static class Quiet {
+		private static final List<byte[]> HELD = new ArrayList<byte[]>();
+
 		public static void main(String[] args) throws Exception {
 			if (args[0].equals("quits")) {
 				// Fiji is quit while the file is there: the two readers about to open it wait for the end
@@ -100,8 +102,12 @@ public class StartUpTest {
 			}
 			// (a file cannot be written over a folder)
 			if (args[0].equals("cannot write")) WarmUp.writesForTests = f -> new File(f, "x").mkdirs();
+			if (args[0].equals("debugging")) ij.IJ.debugMode = true;
+			if (args[0].equals("heap")) for (long held = 0; held < Runtime.getRuntime().maxMemory() / 10 * 6; held += 1 << 16) HELD.add(new byte[1 << 16]);
 			Map<String, String> before = state();
-			ParallelFijiVisualizer.prepare().join();
+			Thread first = ParallelFijiVisualizer.prepare(), second = args[0].equals("twice") ? ParallelFijiVisualizer.prepare() : first;
+			first.join();
+			second.join();
 			Map<String, String> after = state();
 			after.entrySet().removeAll(before.entrySet());
 			System.out.println("read " + TiffImage.described.get() + ", changed " + after + ", heap " + (HeapFit.claimed() + HeapFit.tracked())
@@ -127,7 +133,7 @@ public class StartUpTest {
 	}
 
 	private List<String> quiet(String how, File temporary) throws Exception {
-		return lines(how, File.createTempFile("quiet", ".txt", tmp.getRoot()), "-Djava.io.tmpdir=" + temporary.getPath(), Quiet.class.getName(), how);
+		return lines(how, File.createTempFile("quiet", ".txt", tmp.getRoot()), "-Xmx256m", "-Djava.io.tmpdir=" + temporary.getPath(), Quiet.class.getName(), how);
 	}
 
 	/** The start-up thread reads a small folder, and nothing tells of it afterwards. */
@@ -151,6 +157,23 @@ public class StartUpTest {
 		File dir = temporary("tmp");
 		assertEquals(Arrays.asList(READ.replace("read 4", "read 0")), quiet("cannot write", dir));
 		nothingLeft(dir);
+	}
+
+	/** Two windows opened one right after the other: the file is there once, and read by one thread's readers. */
+	@Test
+	public void twoWindows() throws Exception {
+		for (int k = 0; k < 5; k++) {
+			File dir = temporary("tmp" + k);
+			assertEquals(Arrays.asList(READ), quiet("twice", dir));
+			nothingLeft(dir);
+		}
+	}
+
+	/** Nothing is read where the Log would show it, or where it could have a nearly full heap collected. */
+	@Test
+	public void readsNothing() throws Exception {
+		for (String when : new String[] { "debugging", "heap" })
+			assertEquals(when, Arrays.asList(READ.replace("read 4", "read 0")), quiet(when, temporary(when)));
 	}
 
 	/** Two Fijis started at once share the folder of temporary files, here of a user whose name is not ASCII. */

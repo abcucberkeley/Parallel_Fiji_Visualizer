@@ -96,9 +96,9 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 | `-Dpfv.forceVirtual=true` | every image but a folder's opens as a virtual stack |
 | `-Dpfv.folderReaders=<n>` | files of a folder or list read at once (default: by size and count; 1: none ahead) |
 | `-Dpfv.natives.dir=<folder>` | load the native libraries from that folder instead of the jar |
-| `-Dpfv.requireNatives=true` | tests: a test that needs the natives fails instead of skipping when they cannot load; `-Pnative` sets it |
+| `-Dpfv.requireNatives=true` | tests that need the natives fail instead of skipping when they cannot load; `-Pnative` sets it |
 | `-Dnative.build.dir=<folder>` | Maven property: where the CMake build tree goes (default `target/native-build`) |
-| `PFV_TIMING` | any value: timing lines of the reads and writes on standard error |
+| `PFV_TIMING` | any value: timing lines of reads and writes on stderr, first four of `WarmUp` |
 
 Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`.
 
@@ -138,7 +138,7 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
   writes in place, so a failed save leaves it partly overwritten. Both refuse a virtual stack's own source.
 - A missing or unloadable native library raises `UnsatisfiedLinkError` with what was looked for and where.
 - An ImageJ stack whose file is shorter than its slices (`images=` in its description) opens the slices the file
-  holds whole, as ImageJ does, with a line in the Log; one that holds none does not open.
+  holds whole, as ImageJ does, with a Log line; one that holds none does not open.
 - An ImageJ TIFF whose size, type or layout changes while open as a virtual stack must be opened again.
 
 ## Work on it
