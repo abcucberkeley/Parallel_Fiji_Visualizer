@@ -80,6 +80,18 @@ public class ParallelReadNative {
 	 */
 	public native long[] getTiffInfo(String fileName);
 
+	/** The fields of getTiffInfo. */
+	static final int TIFF_FIELDS = 14;
+
+	/**
+	 * {@link #getTiffInfo}, followed by where each directory of a file of
+	 * several starts. A read given these goes straight to its slices'
+	 * directories instead of walking all those before them, and reads wrong
+	 * pixels if the file has changed since: only for a caller that looks
+	 * ({@link TiffImage#readBlock}).
+	 */
+	native long[] getTiffInfoAndPlaces(String fileName);
+
 	/** Bits per sample of the image on disk. */
 	public long getTiffDataType(String fileName) {
 		return getTiffInfo(fileName)[TIFF_BITS];

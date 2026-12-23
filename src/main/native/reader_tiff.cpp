@@ -4,8 +4,10 @@
 //
 // getTiffInfo describes a file from one open and one walk of its directories
 // (cpp-tiff's TiffInfo, as a long[] for Java). Every read takes that
-// description back, so reading a few slices of a deep stack does not walk the
-// directories again. A read returns ImageJ planes for the file's slices
+// description back; one that also says where each directory starts
+// (getTiffInfoAndPlaces) spares a read of a few slices of a deep stack the
+// walk to them, but holds only while the file stays as it was (TiffImage.java
+// looks). A read returns ImageJ planes for the file's slices
 // [zStart, zEnd): one per slice, or for images with several samples per pixel
 // one per sample, a slice's samples one after another (as ImageJ orders
 // channels). 8-bit color is instead packed into ImageJ RGB pixels by RGB8.
@@ -77,12 +79,14 @@ double now() {
 }
 
 bool infoFromJava(JNIEnv* env, jlongArray a, TiffInfo& info) {
-	if (a == nullptr || env->GetArrayLength(a) != I_COUNT) {
+	const jsize length = a == nullptr ? 0 : env->GetArrayLength(a);
+	jlong v[I_COUNT];
+	if (length >= I_COUNT) env->GetLongArrayRegion(a, 0, I_COUNT, v);
+	// (after the fields nothing, or where each directory starts)
+	if (length < I_COUNT || (length > I_COUNT && (jlong)(length - I_COUNT) != v[I_DIRECTORIES])) {
 		pfv::throwRuntime(env, "Invalid TIFF description: get it from getTiffInfo");
 		return false;
 	}
-	jlong v[I_COUNT];
-	env->GetLongArrayRegion(a, 0, I_COUNT, v);
 	info.x = (uint64_t)v[I_WIDTH];
 	info.y = (uint64_t)v[I_HEIGHT];
 	info.z = (uint64_t)v[I_SLICES];
@@ -96,6 +100,10 @@ bool infoFromJava(JNIEnv* env, jlongArray a, TiffInfo& info) {
 	info.tiled = v[I_TILED] != 0;
 	info.imageJ = v[I_IMAGEJ] != 0;
 	info.imageJImages = (uint64_t)v[I_IMAGEJ_IMAGES];
+	if (length > I_COUNT) {
+		info.offsets.resize((size_t)(length - I_COUNT));
+		env->GetLongArrayRegion(a, I_COUNT, length - I_COUNT, reinterpret_cast<jlong*>(info.offsets.data()));
+	}
 	return true;
 }
 
@@ -762,10 +770,12 @@ JNIEXPORT jint JNICALL Java_edu_abc_berkeley_ParallelReadNative_threadLimit
 	return (jint)omp_get_max_threads();
 }
 
+namespace {
+
 // One open and one walk of the file's directories; see the top of this file.
-JNIEXPORT jlongArray JNICALL Java_edu_abc_berkeley_ParallelReadNative_getTiffInfo
-	(JNIEnv* env, jobject, jstring fileName)
-{
+// With places, where each directory starts follows the fields, for a file of
+// several whose directories the walk all found.
+jlongArray describe(JNIEnv* env, jstring fileName, bool places) {
 	pfv::NativePath path;
 	if (!pfv::nativePath(env, fileName, path)) return nullptr;
 	TiffInfo info;
@@ -789,7 +799,24 @@ JNIEXPORT jlongArray JNICALL Java_edu_abc_berkeley_ParallelReadNative_getTiffInf
 	v[I_IMAGEJ] = info.imageJ ? 1 : 0;
 	v[I_IMAGEJ_IMAGES] = (jlong)info.imageJImages;
 	v[I_DATA_OFFSET] = info.imageJ && info.z > 1 ? imageJDataOffset(path.native) : -1;
-	jlongArray out = env->NewLongArray(I_COUNT);
-	if (out != nullptr) env->SetLongArrayRegion(out, 0, I_COUNT, v);
+	const jsize n = places && info.directories > 1 && info.offsets.size() == info.directories ? (jsize)info.offsets.size() : 0;
+	jlongArray out = env->NewLongArray(I_COUNT + n);
+	if (out == nullptr) return nullptr;
+	env->SetLongArrayRegion(out, 0, I_COUNT, v);
+	if (n > 0) env->SetLongArrayRegion(out, I_COUNT, n, reinterpret_cast<const jlong*>(info.offsets.data()));
 	return out;
+}
+
+} // namespace
+
+JNIEXPORT jlongArray JNICALL Java_edu_abc_berkeley_ParallelReadNative_getTiffInfo
+	(JNIEnv* env, jobject, jstring fileName)
+{
+	return describe(env, fileName, false);
+}
+
+JNIEXPORT jlongArray JNICALL Java_edu_abc_berkeley_ParallelReadNative_getTiffInfoAndPlaces
+	(JNIEnv* env, jobject, jstring fileName)
+{
+	return describe(env, fileName, true);
 }

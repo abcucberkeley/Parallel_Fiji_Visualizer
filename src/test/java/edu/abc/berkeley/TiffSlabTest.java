@@ -237,7 +237,7 @@ public class TiffSlabTest {
 	 * each sample in a plane of its own (one strip per sample); else the
 	 * samples interleaved in tiles of tile x tile pixels, padded at the edges.
 	 */
-	private static File writeSeparate(File f, Layout l, boolean planar, int tile) throws IOException {
+	static File writeSeparate(File f, Layout l, boolean planar, int tile) throws IOException {
 		final int bytes = l.bits / 8, w = l.width, h = l.height, px = w * h;
 		final int across = tile > 0 ? (w + tile - 1) / tile : 0, down = tile > 0 ? (h + tile - 1) / tile : 0;
 		final int pieces = planar ? l.samples : across * down;

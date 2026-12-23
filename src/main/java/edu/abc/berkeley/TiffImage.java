@@ -3,6 +3,8 @@ package edu.abc.berkeley;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_BITS;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_COMPRESSION;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_DATA_OFFSET;
+import static edu.abc.berkeley.ParallelReadNative.TIFF_DIRECTORIES;
+import static edu.abc.berkeley.ParallelReadNative.TIFF_FIELDS;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_HEIGHT;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_IMAGEJ;
 import static edu.abc.berkeley.ParallelReadNative.TIFF_PLANAR;
@@ -15,17 +17,22 @@ import static edu.abc.berkeley.ParallelReadNative.TIFF_WIDTH;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.UnaryOperator;
 
 /**
  * A TIFF file as ImageJ planes, read with cpp-tiff from one description of
- * the file (getTiffInfo), so that reading a few slices of a deep stack, as the
- * virtual stack does, does not walk its directories again. 8-bit color shows
+ * the file (getTiffInfo). While the file stays as it was, the blocks of a
+ * virtual stack ({@link #readBlock}) are read from where the directories were
+ * found then, instead of walking them again for each. 8-bit color shows
  * as ImageJ RGB; other images with several samples per pixel (16-bit or
  * float color, for example) as one channel per sample, as ImageJ shows them.
  */
@@ -83,7 +90,10 @@ public final class TiffImage {
 		described.incrementAndGet();
 		this.path = path;
 		this.title = new File(path).getName();
-		this.info = new ParallelReadNative().getTiffInfo(path);
+		List<Object> before = state();
+		long[] file = new ParallelReadNative().getTiffInfoAndPlaces(path);
+		this.info = Arrays.copyOf(file, TIFF_FIELDS);
+		keep(before, file, settled(before));
 		long w = info[TIFF_WIDTH], h = info[TIFF_HEIGHT];
 		if (w * h > Integer.MAX_VALUE - 8)
 			throw new IllegalArgumentException(title + " is too large for ImageJ: its slices are " + w + " x " + h + " pixels");
@@ -193,12 +203,16 @@ public final class TiffImage {
 	 * them; the planes allocated by then have been dropped
 	 */
 	public Object[] read(long first, long last) {
+		return read(first, last, info);
+	}
+
+	private Object[] read(long first, long last, long[] info) {
 		TiffReadAhead ahead = readAhead.get();
 		if (ahead != null) ahead.reading();
 		try {
 			int c = channels();
 			long z0 = first / c, z1 = (last + c - 1) / c;
-			Object[] planes = readSlices(z0, z1);
+			Object[] planes = readSlices(z0, z1, info);
 			int from = (int) (first - z0 * c);
 			if (from == 0 && planes.length == last - first) return planes;
 			return Arrays.copyOfRange(planes, from, from + (int) (last - first));
@@ -209,45 +223,181 @@ public final class TiffImage {
 		}
 	}
 
-	/** What tells a file from the one of that name before a change of it, as last compared with info; null before. */
-	private volatile List<Object> compared = null;
+	// --- A file that may change while it is open as a virtual stack ---
+
+	/** The file as it was in a state (see {@link #state}): the description to read it by, with its directories' places if it has several. */
+	private static final class Known {
+		final List<Object> state;
+		final long[] info;
+
+		Known(List<Object> state, long[] info) {
+			this.state = state;
+			this.info = info;
+		}
+	}
+
+	/** The file as last described, if a change since would show in its state; else null. */
+	private volatile Known known;
+	/** The last state {@link #settled} was asked of, and since when (System.nanoTime) it has been that. */
+	private List<Object> seen;
+	private long seenAt;
 
 	/**
-	 * Throws if the file, open as a virtual stack, has become an image of
-	 * another size, type or layout (it was saved over, say): to be called
-	 * after each read, before its planes are shown. An ImageJ stack's slices
-	 * are read from where the file says they start now, but in the size they
-	 * had when it was opened, and would show scrambled. A file that only grows, or is cut short, passes:
-	 * its slices are where they were, and a read past its end fails. cpp-tiff
-	 * compares each directory it reads itself, so other files are not looked at.
+	 * A file changed again right after it was described may keep its times,
+	 * whose steps are up to 2 s (FAT). So a state is only relied on once it has
+	 * been seen for longer than that, or its times are so long past that the
+	 * clock of a file server, which sets them, cannot be that far behind this
+	 * computer's. Not final for tests.
 	 */
-	public void checkUnchanged() {
-		if (info[TIFF_IMAGEJ] == 0) return;
-		List<Object> now = null;
+	static long seenMillis = 3000, pastMillis = 60000;
+	/** For tests: called with every state looked at, and gives the one to go by (as other file systems would tell it). */
+	static volatile UnaryOperator<List<Object>> looked;
+
+	/**
+	 * What tells the file from the one of that name before a change of it: its
+	 * size, times and file key; where the system has it (not Windows) also the
+	 * time of its last change of any kind, which programs that set the other
+	 * times back cannot set. Null if it cannot be told.
+	 */
+	private List<Object> state() {
+		List<Object> state = null;
 		try {
-			BasicFileAttributes a = Files.readAttributes(Paths.get(path), BasicFileAttributes.class);
-			now = Arrays.<Object>asList(a.size(), a.lastModifiedTime(), a.fileKey());
+			Path p = Paths.get(path);
+			if (p.getFileSystem().supportedFileAttributeViews().contains("unix")) {
+				Map<String, Object> a = Files.readAttributes(p, "unix:size,lastModifiedTime,creationTime,fileKey,ctime");
+				state = Arrays.asList(a.get("size"), a.get("lastModifiedTime"), a.get("creationTime"), a.get("fileKey"), a.get("ctime"));
+			}
+			else {
+				BasicFileAttributes a = Files.readAttributes(p, BasicFileAttributes.class);
+				state = Arrays.<Object>asList(a.size(), a.lastModifiedTime(), a.creationTime(), a.fileKey());
+			}
 		}
 		catch (IOException | RuntimeException e) {
-			// (it cannot be told: the file is described again each time)
+			// (it cannot be told)
 		}
-		if (now != null && now.equals(compared)) return;
+		UnaryOperator<List<Object>> as = looked;
+		return as == null ? state : as.apply(state);
+	}
+
+	/** Whether any change of the file from now on will show in its state. */
+	private synchronized boolean settled(List<Object> state) {
+		// (some network file systems tell no time of change)
+		if (state == null || ((FileTime) state.get(1)).toMillis() <= 0) return false;
+		long now = System.nanoTime();
+		if (!state.equals(seen)) {
+			seen = state;
+			seenAt = now;
+		}
+		if (now - seenAt >= seenMillis * 1000000) return true;
+		long last = Long.MIN_VALUE;
+		for (Object o : state) if (o instanceof FileTime) last = Math.max(last, ((FileTime) o).toMillis());
+		return last <= System.currentTimeMillis() - pastMillis;
+	}
+
+	/**
+	 * Keeps file, the description just made of the file, whose state before
+	 * that, before, was settled or not. (Had the file changed meanwhile, its
+	 * state would no longer be that one, and the description not be used.)
+	 */
+	private void keep(List<Object> before, long[] file, boolean settled) {
+		// (a file of one directory, unless it is an ImageJ stack, is not looked at again)
+		if (!settled || (info[TIFF_DIRECTORIES] <= 1 && info[TIFF_IMAGEJ] == 0)) {
+			known = null;
+			return;
+		}
+		long[] by = info;
+		if (info[TIFF_DIRECTORIES] > 1 && file.length > TIFF_FIELDS) {
+			// The image is read as when it was opened, by the places of now; one
+			// left 0, for a directory the file no longer has, is walked to
+			int n = (int) info[TIFF_DIRECTORIES];
+			by = Arrays.copyOf(info, TIFF_FIELDS + n);
+			System.arraycopy(file, TIFF_FIELDS, by, TIFF_FIELDS, Math.min(n, file.length - TIFF_FIELDS));
+		}
+		known = new Known(before, by);
+	}
+
+	/** The file as it is now if its directories' places can be relied on, described again when it has changed; else null. */
+	private Known places() {
+		List<Object> now = state();
+		if (now == null) return null;
+		Known k = known;
+		if (k == null || !k.state.equals(now)) {
+			if (!settled(now)) return null;
+			try {
+				keep(now, new ParallelReadNative().getTiffInfoAndPlaces(path), true);
+			}
+			catch (RuntimeException e) {
+				return null; // (the read says what is wrong)
+			}
+			k = known;
+		}
+		return k == null || k.info.length == TIFF_FIELDS ? null : k;
+	}
+
+	/**
+	 * {@link #read(long, long)} for a virtual stack, whose file may change
+	 * between two reads and during one (saved over, replaced, cut short, still
+	 * being written): the planes are those of the file as it is now. With
+	 * what, it shows the progress bar.
+	 *
+	 * @throws IllegalStateException if an ImageJ stack's file has become an
+	 * image of another size, type or layout ({@link #checkUnchanged}); cpp-tiff
+	 * compares each directory it reads itself, and fails
+	 */
+	public Object[] readBlock(long first, long last, String what) {
+		Known k = info[TIFF_DIRECTORIES] > 1 ? places() : null;
+		if (k != null) {
+			try {
+				Object[] planes = readBy(k.info, first, last, what);
+				if (k.state.equals(state())) return planes;
+			}
+			catch (RuntimeException e) {
+				// (read again below, which says what is wrong if anything still is)
+			}
+			// The file changed meanwhile: its directories are walked
+		}
+		Object[] planes = readBy(info, first, last, what);
+		if (info[TIFF_IMAGEJ] != 0) checkUnchanged();
+		return planes;
+	}
+
+	private Object[] readBy(long[] info, long first, long last, String what) {
+		return what == null ? read(first, last, info) : read(first, last, what, info);
+	}
+
+	/**
+	 * Throws if the file, an ImageJ stack, has become an image of another
+	 * size, type or layout: called after each read, before its planes are
+	 * shown. Its slices are read from where the file says they start now, but
+	 * in the size they had when it was opened, and would show scrambled. A file
+	 * that only grows, or is cut short, passes: its slices are where they were,
+	 * and a read past its end fails.
+	 */
+	private void checkUnchanged() {
+		List<Object> now = state();
+		Known k = known;
+		if (k != null && k.state.equals(now)) return;
+		boolean settled = settled(now);
 		long[] file = new ParallelReadNative().getTiffInfo(path);
 		// (a single plane stays where it is when others are added after it)
 		boolean same = file[TIFF_IMAGEJ] != 0 || claimedSlices <= 1;
 		for (int i : new int[] { TIFF_WIDTH, TIFF_HEIGHT, TIFF_BITS, TIFF_SAMPLES, TIFF_SAMPLE_FORMAT, TIFF_COMPRESSION, TIFF_PLANAR, TIFF_TILED })
 			same &= file[i] == info[i];
 		if (!same) throw new IllegalStateException(title + " has changed since it was opened (it has another size, type or layout now): open it again");
-		compared = now;
+		keep(now, file, settled);
 	}
 
 	/** {@link #read(long, long)}, showing the progress bar labeled with what. */
 	public Object[] read(long first, long last, String what) {
+		return read(first, last, what, info);
+	}
+
+	private Object[] read(long first, long last, String what, long[] info) {
 		int c = channels();
 		long z = (last + c - 1) / c - first / c;
 		ProgressEstimator progress = ProgressEstimator.begin("readTiff", z * width * height * samples * (bits / 8), z, what);
 		try {
-			Object[] planes = read(first, last);
+			Object[] planes = read(first, last, info);
 			progress.finish();
 			return planes;
 		}
@@ -256,7 +406,7 @@ public final class TiffImage {
 		}
 	}
 
-	private Object[] readSlices(long z0, long z1) {
+	private Object[] readSlices(long z0, long z1, long[] info) {
 		ParallelReadNative r = new ParallelReadNative();
 		long n = (long) width * height, planes = (z1 - z0) * channels();
 		if (isRgb()) return r.parallelReadTiffRGB8(path, info, z0, z1, HeapFit.intPlanes(planes, n));

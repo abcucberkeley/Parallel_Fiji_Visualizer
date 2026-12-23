@@ -294,11 +294,7 @@ public class ParallelVirtualStack extends VirtualStack {
 	 * Overridable for tests.
 	 */
 	protected Object[] readBlock(int c, int t, int start, int end, boolean showProgress) {
-		if (tiff != null) {
-			Object[] planes = showProgress ? tiff.read(start, end, "Reading " + tiff.title) : tiff.read(start, end);
-			tiff.checkUnchanged();
-			return planes;
-		}
+		if (tiff != null) return tiff.readBlock(start, end, showProgress ? "Reading " + tiff.title : null);
 		return readZarr(c, c + 1, start, end, t, t + 1, showProgress);
 	}
 
