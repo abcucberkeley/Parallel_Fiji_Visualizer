@@ -95,8 +95,9 @@ open it again.
 
 Large planes (131,072 pixels or more, such as 512 × 256) of 8, 16 and 32 bits
 are drawn with every core, pixel for pixel as ImageJ draws them, which makes
-stepping through composites of several channels faster. This holds for images
-opened a moment after the plugin's window has appeared, or later.
+stepping through composites of several channels faster. Copies of many such
+planes in a row, as Duplicate makes them, use every core too. This holds for
+images opened a moment after the plugin's window has appeared, or later.
 
 8-bit color TIFFs open as RGB images, and 16-bit or float color as one channel
 per color, as ImageJ shows them.
