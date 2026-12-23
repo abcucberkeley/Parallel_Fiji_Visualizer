@@ -88,7 +88,7 @@ final class WarmUp {
 	 * Pixels of which a few are lower than all before, a few higher: Java drops
 	 * what it compiled at a branch it has not seen taken. As few as in an image:
 	 * with many it compiles the search for branches that nothing foretells, and
-	 * every 16-bit plane's then takes 1.5 to 3 times as long until Fiji is quit.
+	 * every 16-bit plane's then takes up to 3 times as long until Fiji is quit.
 	 */
 	static short[] rangePixels(int n) {
 		short[] s = new short[n];

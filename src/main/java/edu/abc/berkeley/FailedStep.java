@@ -30,9 +30,10 @@ public final class FailedStep {
 			// Later, as the step holds the image's lock and the message waits for the user.
 			// And not by IJ.error, which would abort a macro that has nothing to do with it
 			EventQueue.invokeLater(() -> IJ.showMessage("Parallel Fiji Visualizer",
-				why + "\n \nThe slider of this window may not move the image any more: open the file again."));
+				why + "\n \nThe window may still show the plane before, under the new slice number: do not measure in it."
+					+ "\nIts slider may not move the image any more. Open the file again."));
 		}
-		catch (OutOfMemoryError none) {
+		catch (Throwable none) {
 			// (no memory for the message either: the caller throws e)
 		}
 	}

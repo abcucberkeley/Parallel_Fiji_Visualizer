@@ -54,7 +54,7 @@ import ij.plugin.ZProjector;
  * wheel and keys run ImageJ's code.
  */
 public class FailedStepTest {
-	private static final String FORCE_VIRTUAL = "pfv.forceVirtual", TELLS = "\n \nThe slider of this window may not move the image any more: open the file again.";
+	private static final String FORCE_VIRTUAL = "pfv.forceVirtual", TELLS = "\n \nThe window may still show the plane before, under the new slice number: do not measure in it.\nIts slider may not move the image any more. Open the file again.";
 	private static final int W = 16, H = 12;
 
 	@Rule
