@@ -362,6 +362,9 @@ std::string readSlab(JNIEnv* env, zarr& Zarr, const Window& w, const uint64_t* l
 // every read that was running then drops them again when it ends, and so do
 // the reads running at that time, until one ends with no drop since it began.
 // (Nobody waits for another's read, and no JNI call is made under the lock.)
+// Not covered: a healthy read that runs beside the failed one, or that starts
+// while such a read still runs; and a damaged chunk that decodes without an
+// error, as no read fails then. Only cpp-zarr can close these.
 std::mutex dropLock;
 uint64_t drops = 0;
 
