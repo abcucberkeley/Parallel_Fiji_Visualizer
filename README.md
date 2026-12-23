@@ -149,7 +149,9 @@ original.
 does: (y, x, z), or (y, x, z, c, t) for a hyperstack, with the axis names
 recorded so the plugin (and xarray) read the hyperstack back as it was. Chunk
 files go in nested folders (`0/0/0`), which writes much faster to network file
-systems than one folder of them all.
+systems than one folder of them all, and are compressed by blosc with zstd at
+its level 1 (5 up to 1.7.0, which took several times as long for files of about
+the same size).
 
 ## Building from Source
 

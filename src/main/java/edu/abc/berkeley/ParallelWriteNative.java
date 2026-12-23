@@ -88,14 +88,14 @@ public class ParallelWriteNative {
 	static final long TIFF_RUN_BYTES = 1L << 30;
 
 	/**
-	 * The most bytes of planes a Zarr save holds in native memory at once, if
-	 * the heap is at least 8 times as large. More than a TIFF's: each run of
-	 * chunk rows ends with cores idle while the last chunks are compressed
-	 * (cpp-zarr gives each thread whole chunks, of over half a second each for
-	 * 256^3 at zstd level 5) and allocates every thread's chunk buffers anew. A
-	 * 2048 x 2048 x 1000 image saved in runs of one chunk row (2 GiB) took
-	 * 1.06-1.18 times as long as in one piece on 24 cores and 1.33-1.35 times on
-	 * 48; in runs of two, 0.92-1.05 and 1.09-1.10 times. (Cutting runs so that
+	 * The most bytes of planes a Zarr save holds in native memory at once, if the
+	 * heap is at least 8 times as large. More than a TIFF's: each run of chunk
+	 * rows ends with cores idle while the last chunks are compressed (cpp-zarr
+	 * gives each thread whole chunks, of over half a second each for 256^3 at
+	 * blosc's level 5) and allocates every thread's chunk buffers anew. At that
+	 * level, a 2048 x 2048 x 1000 image saved in runs of one chunk row (2 GiB)
+	 * took 1.06-1.18 times as long as in one piece on 24 cores and 1.33-1.35 times
+	 * on 48; in runs of two, 0.92-1.05 and 1.09-1.10 times. (Cutting runs so that
 	 * their last chunks get blosc's threads, or giving them more threads than
 	 * cores, gained nothing.)
 	 */

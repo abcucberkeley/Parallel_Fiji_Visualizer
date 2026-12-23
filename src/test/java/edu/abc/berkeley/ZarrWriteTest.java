@@ -78,6 +78,11 @@ public class ZarrWriteTest {
 		assertArrayEquals("chunks no bigger than the image", new long[] { H, W, 3, 1, 1 }, Json.longs(zarray.get("chunks")));
 		assertEquals("/", zarray.get("dimension_separator"));
 		assertEquals("F", zarray.get("order"));
+		Map<String, Object> compressor = Json.object(zarray.get("compressor"));
+		assertEquals("blosc", compressor.get("id"));
+		assertEquals("zstd", compressor.get("cname"));
+		assertEquals("blosc's level", 1, ((Number) compressor.get("clevel")).intValue());
+		assertEquals("byte shuffle", 1, ((Number) compressor.get("shuffle")).intValue());
 		assertEquals(Json.list(Json.parse("[\"y\", \"x\", \"z\", \"c\", \"t\"]")),
 			Json.list(json(new File(dir, ".zattrs")).get("_ARRAY_DIMENSIONS")));
 		assertTrue("nested chunk folders", new File(dir, "0/0/0/1/1").isFile());
