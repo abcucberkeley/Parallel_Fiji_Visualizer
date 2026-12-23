@@ -649,15 +649,36 @@ public class OpeningWindowTest {
 				@Override
 				public void mouseWheelMoved(MouseWheelEvent e) {
 					check("the command", true, within(later(() -> imp.lock()), 5000));
-					imp.setSlice(9);
+					setPosition(1, 9, 1); // (notes the position, and then makes the step)
 				}
 			});
 			EventQueue.invokeAndWait(() -> ((Opening.Shown) imp).wheel(between[0], null));
 			for (int k = 0; wheelGoes() && k < 500; k++) sleep(10);
-			check("a tick that a command overtook", 1, imp.getCurrentSlice());
+			check("a hyperstack", true, imp.isDisplayedHyperStack());
+			check("a tick that a command overtook", "1 1 1 at 1", imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + " at " + imp.getCurrentSlice());
 			imp.unlock();
 			o.go();
 			o.close();
+			// A script's step waits for the command, and the window is closed
+			HeldOpening p = held();
+			CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
+			Opening.beforePlane = () -> {
+				asked.countDown();
+				await(free);
+			};
+			Future<?> step = later(() -> {
+				p.imp.setSlice(9);
+				return "over";
+			});
+			await(asked);
+			onWindows(5000, () -> p.imp.lock());
+			free.countDown();
+			check("the step waits for the command", WAITS, within(step, 200));
+			closed(p.imp);
+			check("the step of a closed image", "over", within(step, 5000));
+			Opening.beforePlane = null;
+			p.imp.unlock();
+			p.go();
 		}
 
 		/** Once the image is read: a command locks or unlocks the image, which takes the image's lock and then the window's, in the middle of a tick, which takes both too. */

@@ -96,6 +96,8 @@ final class Opening implements ProgressEstimator.Follower {
 	private int shown;
 	/** The image could not be shown while it was read: that is tried again afterwards. */
 	private boolean showAgain;
+	/** The image could not get its virtual stack, as its plane could not be read. */
+	private volatile boolean turnsLater;
 	/** Ends the whole read when the image is closed. */
 	private final StopFlag stop = new StopFlag();
 	/** The plane asked for last, the step to it, and how many such steps there were in a row. */
@@ -274,7 +276,9 @@ final class Opening implements ProgressEstimator.Follower {
 				}
 				catch (RuntimeException | OutOfMemoryError e) {
 					// (setStack would fail. This stack goes on, as it reads from the virtual one,
-					// and says so itself to whoever comes to such a plane: once, not here too)
+					// and says so itself to whoever comes to such a plane: once, not here too.
+					// Again after the next plane that can be read)
+					turnsLater = true;
 					return;
 				}
 				ImageProcessor ip = imp.getProcessor();
@@ -404,6 +408,10 @@ final class Opening implements ProgressEstimator.Follower {
 			if (state == State.ENDED) throw cancelled();
 			stack.put(p, n);
 			shown++;
+			if (turnsLater) {
+				turnsLater = false;
+				EventQueue.invokeLater(turning(image));
+			}
 			return p;
 		}
 	}
@@ -570,6 +578,9 @@ final class Opening implements ProgressEstimator.Follower {
 		public void setPixels(Object pixels, int n) {
 			Opening o = opening;
 			synchronized (o != null ? o : this) {
+				// (ImageJ's setSlice puts the pixels it shows back into the slice it leaves: into
+				// one whose plane could not be read those would be another plane's)
+				if (o != null && at(n) == null) return;
 				super.setPixels(pixels, n);
 			}
 		}
@@ -578,6 +589,7 @@ final class Opening implements ProgressEstimator.Follower {
 		public void setProcessor(ImageProcessor ip, int n) {
 			Opening o = opening;
 			synchronized (o != null ? o : this) {
+				if (o != null && at(n) == null) return;
 				super.setProcessor(ip, n);
 			}
 		}
@@ -755,7 +767,20 @@ final class Opening implements ProgressEstimator.Follower {
 		@Override
 		public void unlock() {
 			super.unlock();
+			Steps.unlocked(steps);
 			unlocked(this);
+		}
+
+		@Override
+		public double getDisplayRangeMin() {
+			Steps.await(steps);
+			return super.getDisplayRangeMin();
+		}
+
+		@Override
+		public double getDisplayRangeMax() {
+			Steps.await(steps);
+			return super.getDisplayRangeMax();
 		}
 
 		// (they take the processor without getProcessor())
@@ -870,6 +895,12 @@ final class Opening implements ProgressEstimator.Follower {
 		}
 
 		@Override
+		public ImageProcessor getProcessor(int channel) {
+			Steps.await(steps);
+			return super.getProcessor(channel);
+		}
+
+		@Override
 		public ImageProcessor getChannelProcessor() {
 			Steps.await(steps);
 			return super.getChannelProcessor();
@@ -888,7 +919,20 @@ final class Opening implements ProgressEstimator.Follower {
 		@Override
 		public void unlock() {
 			super.unlock();
+			Steps.unlocked(steps);
 			unlocked(this);
+		}
+
+		@Override
+		public double getDisplayRangeMin() {
+			Steps.await(steps);
+			return super.getDisplayRangeMin();
+		}
+
+		@Override
+		public double getDisplayRangeMax() {
+			Steps.await(steps);
+			return super.getDisplayRangeMax();
 		}
 
 		// (they take the processor without getProcessor())
@@ -977,8 +1021,16 @@ final class Opening implements ProgressEstimator.Follower {
 	 * first waits for the steps under way, also for those that outlast the read.
 	 * A caller that cannot wait (the event thread; one that has the image's or
 	 * the window's monitor, which the step needs) locks it at once, and the
-	 * steps under way are given up. The waits end: a step waits for its plane,
-	 * which the read's end gives it too, and for no command.
+	 * steps under way are refused: the wheel's, whose next tick comes, and the
+	 * event thread's are given up; a script's, which goes on as if its slice were
+	 * there, and the slider's or a key's are made once the image is unlocked.
+	 * <p>
+	 * The waits end. A step under way waits for its plane, by its own read of it
+	 * (also after the whole read has ended), and for no command. One that waits
+	 * for the unlock is not under way, so nobody waits for it; and as the image
+	 * was locked after it began, such waits cannot form a circle. (But for a
+	 * command that locks the image then and waits for that very script to end.)
+	 * Closing the image ends them all.
 	 */
 	static final class Steps implements Runnable {
 		private final ImagePlus imp;
@@ -993,6 +1045,8 @@ final class Opening implements ProgressEstimator.Follower {
 		volatile boolean over;
 		/** ... and so are the steps: the image has let go of this (guarded by this). */
 		private boolean gone;
+		/** The image is flushed. */
+		private volatile boolean closed;
 		/** The wheel's thread, or null, and the slice it goes to (guarded by this). */
 		private Thread goes;
 		private int target;
@@ -1023,31 +1077,70 @@ final class Opening implements ProgressEstimator.Follower {
 		boolean to(int n) {
 			// (the window notes channel, slice and frame before it calls this; a script's setSlice leaves them)
 			boolean noted = imp.getStackIndex(imp.getC(), imp.getZ(), imp.getT()) == n;
-			int before;
-			synchronized (this) {
-				if (gone) return false;
-				if (EventQueue.isDispatchThread() && inWheel) {
-					later(n);
-					return true;
+			for (boolean again = false;; again = true) {
+				int before;
+				synchronized (this) {
+					// (looked at with the count of the locks: a lock from here on refuses it once more)
+					if (again) awaitUnlock();
+					if (gone) return false;
+					if (EventQueue.isDispatchThread() && inWheel) {
+						later(n);
+						return true;
+					}
+					before = locks;
+					underWay++;
 				}
-				before = locks;
-				underWay++;
+				boolean refused;
+				try {
+					refused = !to(n, noted, before);
+				}
+				finally {
+					ended();
+				}
+				if (!refused || isClosed() || hasWhatCommandsNeed()) return true;
 			}
-			try {
-				to(n, noted, before);
-			}
-			finally {
-				ended();
-			}
-			return true;
 		}
 
-		/** A step under way, begun when the image had been locked so many times. */
-		private void to(int n, boolean noted, int locksBefore) {
+		/** Waits until no command has the image, or it is closed. this held. */
+		private void awaitUnlock() {
+			boolean interrupted = false;
+			while (imp.isLocked() && !isClosed()) interrupted |= pause(this);
+			if (interrupted) Thread.currentThread().interrupt();
+		}
+
+		/** The image was unlocked: for the steps that wait for that. */
+		static void unlocked(Steps s) {
+			if (s == null) return;
+			synchronized (s) {
+				s.notifyAll();
+			}
+		}
+
+		private boolean isFlushed() {
+			return closed || opening.isEnded();
+		}
+
+		/** Its window is closed, or it could not be read: no step is made any more. */
+		private boolean isClosed() {
+			ImageWindow w = imp.getWindow();
+			return isFlushed() || w != null && w.isClosed();
+		}
+
+		/** Whether the calling thread is the event thread or has the image's or the window's monitor, without which a command may not come to its end. */
+		private boolean hasWhatCommandsNeed() {
+			ImageWindow w = imp.getWindow();
+			return EventQueue.isDispatchThread() || Thread.holdsLock(imp) || w != null && Thread.holdsLock(w);
+		}
+
+		/** A step under way, begun when the image had been locked so many times. False if it was refused. */
+		private boolean to(int n, boolean noted, int locksBefore) {
 			try {
 				if (n >= 1 && n <= imp.getStackSize()) fetch(n);
 				synchronized (imp) {
-					if (!begins(locksBefore)) return;
+					if (!begins(locksBefore)) {
+						if (noted) putBack();
+						return false;
+					}
 					try {
 						// (another step may have come in between, or a command that took planes away)
 						if (noted && imp.isDisplayedHyperStack() && n >= 1 && n <= imp.getStackSize()) {
@@ -1064,11 +1157,12 @@ final class Opening implements ProgressEstimator.Follower {
 			catch (RuntimeException e) {
 				if (!isCancelled(e)) throw e;
 			}
+			return true;
 		}
 
 		/** Whether a step may be made now: not under a command that locked the image since, nor on a closed image, whose steps are not waited for. */
 		private synchronized boolean begins(int locksBefore) {
-			if (opening.isEnded() || locks != locksBefore && imp.isLocked()) return false;
+			if (isFlushed() || locks != locksBefore && imp.isLocked()) return false;
 			making++;
 			return true;
 		}
@@ -1102,14 +1196,13 @@ final class Opening implements ProgressEstimator.Follower {
 
 		/** Whether a command that waits for the steps has to go on waiting. */
 		private synchronized boolean holdsUp() {
-			return making > 0 || underWay > 0 && !opening.isEnded();
+			return making > 0 || underWay > 0 && !isFlushed();
 		}
 
 		/** Whether the calling thread can wait for the steps: see above. */
 		private boolean canWait() {
 			Thread t = Thread.currentThread();
-			ImageWindow w = imp.getWindow();
-			if (EventQueue.isDispatchThread() || Thread.holdsLock(imp) || w != null && Thread.holdsLock(w)) return false;
+			if (hasWhatCommandsNeed()) return false;
 			// (it has the image: the steps begun before are given up)
 			if (imp.isLocked() && !imp.isLockedByAnotherThread()) return false;
 			synchronized (this) {
@@ -1151,14 +1244,24 @@ final class Opening implements ProgressEstimator.Follower {
 		private synchronized void locked() {
 			locks++;
 			// (the window has noted where the steps now given up were to lead)
-			if (underWay == 0 || inWheel || !imp.isDisplayedHyperStack()) return;
+			if (underWay > 0 && !inWheel) putBack();
+		}
+
+		/** The position, noted for a step that is not made, is the slice's again. The image's monitor is held. */
+		private void putBack() {
+			if (isFlushed() || !imp.isDisplayedHyperStack()) return;
 			int[] p = imp.convertIndexToPosition(imp.getCurrentSlice());
 			imp.updatePosition(p[0], p[1], p[2]);
 		}
 
 		/** The image is flushed: closed, unless a command or a save goes on with it. */
 		static void end(Steps s) {
-			if (s != null && !s.ignoresFlush && !s.imp.isLocked()) s.opening.end();
+			if (s == null || s.ignoresFlush || s.imp.isLocked()) return;
+			s.opening.end();
+			synchronized (s) {
+				s.closed = true;
+				s.notifyAll();
+			}
 		}
 
 		/**

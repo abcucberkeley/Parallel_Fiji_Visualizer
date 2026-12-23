@@ -1,5 +1,6 @@
 package edu.abc.berkeley;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -580,10 +581,54 @@ public class FailedStepTest {
 		Files.write(f.toPath(), whole);
 		wheel(-1);
 		assertTold("the file is back", 1, "or its disk cannot be reached", 2);
-		assertTrue(o.imp.lock());
-		o.imp.unlock();
 		HeldOpening.settle();
-		assertTrue("virtual after the next command", ((Opening.Shown) o.imp).raw() instanceof ParallelVirtualStack);
+		assertTrue("virtual with the next plane that can be read", ((Opening.Shown) o.imp).raw() instanceof ParallelVirtualStack);
+	}
+
+	/** ImageJ puts the pixels it shows back into the slice it leaves: not into one whose plane could not be read, where they would be another plane's. */
+	@Test
+	public void aPlaneThatCouldNotBeReadGetsNoOthersPixels() throws Exception {
+		File f = tiff("back.tif");
+		byte[] whole = Files.readAllBytes(f.toPath());
+		HeldOpening o = held(f, new HeapFit.DoesNotFit("held"));
+		// (as long as it is locked it keeps its first stack)
+		assertTrue(o.imp.lock());
+		o.go();
+		assertTrue(f.delete());
+		assertFails("the step", "or its disk cannot be reached", () -> {
+			o.imp.setSlice(20);
+			return null;
+		});
+		Files.write(f.toPath(), whole);
+		o.imp.setSlice(21);
+		o.imp.setSlice(20);
+		assertTrue(((Opening.Shown) o.imp).raw() instanceof Opening.Planes);
+		assertArrayEquals((short[]) open(f).getStack().getPixels(20), (short[]) o.imp.getProcessor().getPixels());
+		o.imp.unlock();
+	}
+
+	/** The slider's step under way as the event thread locks the image: made once it is unlocked. */
+	@Test
+	public void theSliderWaitsForTheUnlock() throws Exception {
+		HeldOpening o = held(tiff("slider.tif"), null);
+		CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
+		Opening.beforePlane = () -> {
+			asked.countDown();
+			OpeningWindowTest.InWindows.await(free);
+		};
+		pull('z', 20);
+		OpeningWindowTest.InWindows.await(asked);
+		EventQueue.invokeAndWait(() -> o.imp.lock());
+		free.countDown();
+		Thread.sleep(200);
+		assertEquals("under the command", 1, o.imp.getCurrentSlice());
+		EventQueue.invokeAndWait(() -> o.imp.unlock());
+		assertTrue("not there: " + o.imp.getCurrentSlice(), until(() -> o.imp.getCurrentSlice() == 20));
+		settle();
+		assertEquals("the slider moves the image", 20, o.imp.getCurrentSlice());
+		drag('z', 25);
+		assertEquals("the slider moves the image", 25, o.imp.getCurrentSlice());
+		o.go();
 	}
 
 	private static boolean aStepWaits() {

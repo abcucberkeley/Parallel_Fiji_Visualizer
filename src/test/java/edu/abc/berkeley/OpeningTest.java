@@ -419,6 +419,9 @@ public class OpeningTest {
 		all.put("lockSilently", imp -> imp.lockSilently() ? imp.getCurrentSlice() : -1);
 		all.put("getProcessor", imp -> id(imp.getProcessor()) + 1);
 		all.put("getChannelProcessor", imp -> imp.getChannelProcessor() != null ? 20 : -1);
+		all.put("getProcessor of a channel", imp -> (imp instanceof CompositeImage ? ((CompositeImage) imp).getProcessor(1) : imp.getProcessor()) != null ? 20 : -1);
+		all.put("getDisplayRangeMin", imp -> imp.getDisplayRangeMin() >= 0 ? 20 : -1);
+		all.put("getDisplayRangeMax", imp -> imp.getDisplayRangeMax() > 0 ? 20 : -1);
 		all.put("getStack", imp -> imp.getStack().getSize() > 0 ? 20 : -1);
 		all.put("getImageStack", imp -> imp.getImageStack().getSize() > 0 ? 20 : -1);
 		all.put("getCurrentSlice", imp -> imp.getCurrentSlice());
@@ -475,7 +478,11 @@ public class OpeningTest {
 		o.close();
 	}
 
-	/** Who cannot wait for a step (the event thread, a thread that holds the image's monitor) has the image at once, and the step is given up; the next ones are made. */
+	/**
+	 * Who cannot wait for a step (the event thread, a thread that holds the image's monitor) has the image at once, and the step is
+	 * made once the image is unlocked. Not given up, as it was at first: the script would go on with the slice before as if it were
+	 * the one it asked for. Meanwhile nobody waits for it.
+	 */
 	@Test
 	public void aStepUnderACommandThatDidNotWait() throws Exception {
 		for (boolean isRead : new boolean[] { false, true }) {
@@ -503,10 +510,20 @@ public class OpeningTest {
 				});
 				assertTrue(what, locked.await(5, TimeUnit.SECONDS));
 				free.countDown();
-				assertEquals(what, "made", within(step, 5000));
+				assertEquals(what, WAITS, within(step, 200));
+				assertEquals(what + ", another command", "0 at 1", within(later(() -> id(o.imp.getProcessor()) + " at " + o.imp.getCurrentSlice()), 2000));
 				over.countDown();
 				assertEquals(what, "0 at 1, 0 at 1", within(command, 5000));
+				// (unlocked, and locked by the next command before the step can begin)
+				synchronized (o.imp) {
+					o.imp.unlock();
+					assertTrue(o.imp.lock());
+				}
+				assertEquals(what + ", the next command", WAITS, within(step, 200));
+				assertEquals(what + ", the next command", 0, id(o.imp.getProcessor()));
 				o.imp.unlock();
+				assertEquals(what, "made", within(step, 5000));
+				assertEquals(what, "19 at 20", id(o.imp.getProcessor()) + " at " + o.imp.getCurrentSlice());
 				Opening.beforePlane = null;
 				o.imp.setSlice(30);
 				assertEquals(what, 29, id(o.imp.getProcessor()));
@@ -516,6 +533,68 @@ public class OpeningTest {
 				o.close();
 			}
 		}
+	}
+
+	/** A script's step that waits for the unlock: it ends when the image cannot be read, and is in no circle with a command that needs what the script has. */
+	@Test
+	public void aStepThatWaitsForTheUnlockEnds() throws Exception {
+		HeldOpening o = new HeldOpening(path, new RuntimeException("cannot be read"), false);
+		CountDownLatch free = new CountDownLatch(1);
+		Future<?> step = stepUnderWay(o.imp, 20, free);
+		java.awt.EventQueue.invokeAndWait(() -> o.imp.lock());
+		free.countDown();
+		assertEquals(WAITS, within(step, 200));
+		o.go();
+		assertEquals("made", within(step, 5000));
+		assertEquals(0, id(o.imp.getProcessor()));
+		o.imp.unlock();
+
+		// The script has one image locked and steps through another, whose command asks for the first
+		Opening.beforePlane = null;
+		HeldOpening first = held(), second = held();
+		ImagePlus a = first.imp, b = second.imp;
+		CountDownLatch asked = new CountDownLatch(1), go = new CountDownLatch(1);
+		Future<?> script = later(() -> {
+			assertTrue(a.lock());
+			Opening.beforePlane = () -> {
+				asked.countDown();
+				OpeningWindowTest.InWindows.await(go);
+			};
+			b.setSlice(20);
+			int id = id(b.getProcessor());
+			a.unlock();
+			return id;
+		});
+		OpeningWindowTest.InWindows.await(asked);
+		java.awt.EventQueue.invokeAndWait(() -> b.lock());
+		Opening.beforePlane = null;
+		go.countDown();
+		assertEquals(WAITS, within(script, 200));
+		assertEquals("29 false", within(later(() -> {
+			a.setSlice(30);
+			return id(a.getProcessor()) + " " + a.lock();
+		}), 5000));
+		b.unlock();
+		assertEquals(19, within(script, 5000));
+		for (HeldOpening each : new HeldOpening[] { first, second }) {
+			each.go();
+			each.close();
+		}
+	}
+
+	/** A command that waits for a step whose own read of the plane goes on after the whole read: closing the image frees it. */
+	@Test
+	public void closingFreesWhoWaitsForAStep() throws Exception {
+		HeldOpening o = held();
+		CountDownLatch free = new CountDownLatch(1);
+		Future<?> step = stepUnderWay(o.imp, 20, free);
+		o.go();
+		Future<?> command = later(() -> String.valueOf(o.imp.getProcessor()));
+		assertEquals(WAITS, within(command, 200));
+		o.imp.flush();
+		assertTrue("the command still waits", within(command, 5000) != WAITS);
+		free.countDown();
+		assertEquals("made", within(step, 5000));
 	}
 
 	/** An image that cannot be read: a command does not wait for a step whose plane does not come, and the step is not made. */
