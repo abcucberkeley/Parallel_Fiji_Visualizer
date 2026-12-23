@@ -74,9 +74,18 @@ public class TextListTest {
 		System.clearProperty(FolderPrefetch.READERS_PROPERTY);
 		FolderPrefetch.readsForTests = null;
 		FolderPrefetch.macDiskForTests = null;
-		// (an import that failed leaves its readers to finish the files they are reading)
-		for (int k = 0; k < 500 && HeapFit.claimed() > 0; k++) Thread.sleep(10);
+		// (an import that failed leaves its readers to finish the files they are
+		// reading; one of them may not have claimed its image's heap yet)
+		for (int k = 0; k < 500 && readers() > 0; k++) Thread.sleep(10);
+		assertEquals("readers left", 0, readers());
 		assertEquals("heap still claimed", 0, HeapFit.claimed());
+	}
+
+	/** How many reader threads there are. */
+	private static int readers() {
+		int n = 0;
+		for (Thread t : Thread.getAllStackTraces().keySet()) if (t.getName().startsWith("PFV folder reader")) n++;
+		return n;
 	}
 
 	/** What importing a list gave. */
