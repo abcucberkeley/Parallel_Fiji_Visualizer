@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Properties;
 
+import edu.abc.berkeley.FailedStep;
 import edu.abc.berkeley.FastPlanes;
 import edu.abc.berkeley.HeapFit;
 import edu.abc.berkeley.TiffImage;
@@ -78,6 +79,8 @@ public class ParallelVirtualStack extends VirtualStack {
 	private Thread aheadThread;         // the read ahead under way, or null
 	private Box planned;                // read around the plane shown when the user stays there, or null
 	private Box failedAhead;            // the last box a read ahead could not read: not tried again
+
+	private final FailedStep failedStep = new FailedStep();   // tells the user of a plane that the window could not show
 
 	// --- The direction of travel, from the planes asked for ---
 	private static final int NONE = 0, ALONG_Z = 1, ALONG_T = 2;
@@ -311,7 +314,12 @@ public class ParallelVirtualStack extends VirtualStack {
 
 	private Object[] readZarr(int cStart, int cEnd, int zStart, int zEnd, int tStart, int tEnd, boolean showProgress) {
 		long[] from = { x0, y0, z0 + zStart, cStart, tStart }, to = { x0 + getWidth(), y0 + getHeight(), z0 + zEnd, cEnd, tEnd };
-		return showProgress ? zarr.read(from, to, "Reading " + zarr.title) : zarr.read(from, to);
+		try {
+			return showProgress ? zarr.read(from, to, "Reading " + zarr.title) : zarr.read(from, to);
+		}
+		catch (RuntimeException e) {
+			throw zarr.whyNotRead(e);
+		}
 	}
 
 	private Block read(Box b, boolean showProgress) {
@@ -977,8 +985,14 @@ public class ParallelVirtualStack extends VirtualStack {
 		n = translate(n);  // update n for hyperstacks not in the default CZT order
 		if (planeOfSlice != null) n = planeOfSlice[n-1];
 		Object pixels;
-		synchronized (this) {
-			pixels = pixelsOf(n);
+		try {
+			synchronized (this) {
+				pixels = pixelsOf(n);
+			}
+		}
+		catch (RuntimeException | OutOfMemoryError e) {
+			if (hasImage()) failedStep.tell(tiff != null ? tiff.title : zarr.title, e);
+			throw e;
 		}
 		int w = getWidth(), h = getHeight();
 		ImageProcessor fast = FastPlanes.processor(w, h, pixels, getColorModel(), after);

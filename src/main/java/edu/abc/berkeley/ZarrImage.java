@@ -250,6 +250,20 @@ public final class ZarrImage {
 		}
 	}
 
+	/** What to say of planes that could not be read (e): of an array that is gone, or is another one than when it was opened, that. */
+	public RuntimeException whyNotRead(RuntimeException e) {
+		if (!ZarrMetadata.isZarr(new File(path))) return new IllegalStateException(TiffImage.gone(title), e);
+		String[] type = new String[1];
+		try {
+			long[] now = new ParallelReadNative().getZarrInfo(path, type, new long[1]);
+			if (Arrays.equals(now, shape) && dtype.equals(type[0])) return e;
+		}
+		catch (RuntimeException unreadable) {
+			return e;
+		}
+		return new IllegalStateException(title + " has changed since it was opened (its metadata is not what it was): open it again", e);
+	}
+
 	/**
 	 * Gives imp the image's pixel size (from OME-Zarr) and, for signed
 	 * integers, the calibration that maps the shifted values back.

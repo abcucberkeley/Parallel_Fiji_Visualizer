@@ -331,13 +331,20 @@ public class DirectoryPlacesTest {
 		}
 	}
 
+	/** What is said of a file that is not the one opened any more, instead of that it may be damaged. */
+	private static final String CHANGED = " has changed since it was opened: open it again", GONE = " cannot be read any more: since it was opened it was moved, renamed or deleted";
+
 	private static void assertFails(ParallelVirtualStack s, int n) {
+		assertFails(s, n, "damaged");
+	}
+
+	private static void assertFails(ParallelVirtualStack s, int n, String text) {
 		try {
 			s.getPixels(n);
 			fail("read plane " + n);
 		}
 		catch (RuntimeException e) {
-			assertTrue(e.toString(), String.valueOf(e.getMessage()).contains("damaged"));
+			assertTrue(e.toString(), String.valueOf(e.getMessage()).contains(text));
 		}
 	}
 
@@ -539,13 +546,13 @@ public class DirectoryPlacesTest {
 			freeze();
 			assertPlane(n + " slices", TiffFixture.plane(other, 1), s.getPixels(2));
 			if (n == 2) {
-				assertFails(s, 21);
+				assertFails(s, 21, CHANGED);
 				assertPlane(n + " slices", TiffFixture.plane(other, 0), s.getPixels(1));
 				continue;
 			}
 			cutLinks(f);
 			for (int z = 3; z < Math.min(n, SLICES); z++) assertPlane(n + " slices, not walked, slice " + z, TiffFixture.plane(other, z), s.getPixels(z + 1));
-			if (n < SLICES) assertFails(s, SLICES);
+			if (n < SLICES) assertFails(s, SLICES, CHANGED);
 		}
 	}
 
@@ -556,7 +563,7 @@ public class DirectoryPlacesTest {
 		ParallelVirtualStack s = open(f);
 		s.getPixels(9);
 		replace(f, Files.readAllBytes(TiffFixture.write(file(), gray().size(7, 13, SLICES)).toPath()));
-		for (int n : new int[] { 11, 1, SLICES }) assertFails(s, n);
+		for (int n : new int[] { 11, 1, SLICES }) assertFails(s, n, CHANGED);
 	}
 
 	/** Written over by what is no TIFF: the read says so as it did, and the file is read again once it is back. */
@@ -569,7 +576,7 @@ public class DirectoryPlacesTest {
 			byte[] whole = Files.readAllBytes(f.toPath()), noise = new byte[whole.length];
 			new Random(5).nextBytes(noise);
 			replace(f, noise);
-			for (int n : new int[] { 21, 1, SLICES }) assertFails(s, n);
+			for (int n : new int[] { 21, 1, SLICES }) assertFails(s, n, CHANGED);
 			replace(f, whole);
 			assertPlanes(kind[0] + ", back", expected((Layout) kind[2]), s, forwards(SLICES));
 		}
@@ -802,16 +809,16 @@ public class DirectoryPlacesTest {
 		Files.write(f.toPath(), Arrays.copyOf(whole, whole.length - 10 * (int) l.sliceBytes()));
 		for (int z : new int[] { 0, 35, 12, 30, 29, 39, 3 }) {
 			if (z < 30) assertPlane("cut short, slice " + z, TiffFixture.plane(l, z), s.getPixels(z + 1));
-			else assertFails(s, z + 1);
+			else assertFails(s, z + 1, CHANGED);
 		}
 		// Fewer directories
 		Files.write(f.toPath(), whole);
 		cutLinks(f);
 		assertPlane("two directories", TiffFixture.plane(l, 1), s.getPixels(2));
-		assertFails(s, 21);
+		assertFails(s, 21, CHANGED);
 		// Gone, and back
 		assertTrue(f.delete());
-		assertFails(s, 11);
+		assertFails(s, 11, GONE);
 		Files.write(f.toPath(), whole);
 		assertPlanes("back", expected(l), s, forwards(SLICES));
 	}

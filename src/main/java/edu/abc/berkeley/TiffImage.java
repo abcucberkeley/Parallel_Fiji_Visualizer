@@ -83,6 +83,9 @@ public final class TiffImage {
 		}
 	}
 
+	/** The file's state when it was opened; null if it could not be told. */
+	private final List<Object> opened;
+
 	/** For tests: how many files have been described. */
 	static final AtomicInteger described = new AtomicInteger();
 
@@ -91,6 +94,7 @@ public final class TiffImage {
 		this.path = path;
 		this.title = new File(path).getName();
 		List<Object> before = state();
+		this.opened = before;
 		boolean settled = settled(before);
 		// (the places are not checked here, which would open every file of a
 		// folder twice: most images are read whole, without them. The first
@@ -365,7 +369,13 @@ public final class TiffImage {
 				// (read again below, which says what is wrong if anything still is)
 			}
 		}
-		Object[] planes = readBy(info, first, last, what);
+		Object[] planes;
+		try {
+			planes = readBy(info, first, last, what);
+		}
+		catch (RuntimeException e) {
+			throw whyNotRead(e);
+		}
 		// The file changed, if a walk reads what its places did not: it is
 		// described again for the next read, whatever its state says. (Where
 		// the walk fails too, these slices may be damaged in a file that is as
@@ -373,6 +383,19 @@ public final class TiffImage {
 		if (k != null) known = null;
 		if (info[TIFF_IMAGEJ] != 0) checkUnchanged();
 		return planes;
+	}
+
+	/** What to say of a block that could not be read (e): a file that is not the one opened any more need not be damaged. */
+	private RuntimeException whyNotRead(RuntimeException e) {
+		List<Object> now = state();
+		if (now == null && !new File(path).exists()) return new IllegalStateException(gone(title), e);
+		if (now == null || opened == null || now.equals(opened)) return e;
+		return new IllegalStateException(title + " has changed since it was opened: open it again", e);
+	}
+
+	/** What is said of an image that was opened and is no longer there. */
+	static String gone(String title) {
+		return title + " cannot be read any more: since it was opened it was moved, renamed or deleted, or its disk cannot be reached";
 	}
 
 	private Object[] readBy(long[] info, long first, long last, String what) {

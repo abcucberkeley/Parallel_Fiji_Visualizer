@@ -91,7 +91,8 @@ To give it back, close the images and click the status bar of ImageJ's window.
 Virtual stacks are ordinary ImageJ images: macros, Duplicate, ImageJ's own
 Save As and its tools work on them. If a TIFF that ImageJ saved is
 replaced by one of another size or type while it is open as a virtual stack,
-open it again.
+open it again. If the slider or the mouse wheel comes to a plane that can no
+longer be read, a message says why.
 
 Large planes (131,072 pixels or more, such as 512 × 256) of 8, 16 and 32 bits
 are drawn with every core, pixel for pixel as ImageJ draws them, which makes
