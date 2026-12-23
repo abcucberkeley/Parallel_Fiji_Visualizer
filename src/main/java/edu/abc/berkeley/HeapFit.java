@@ -475,7 +475,11 @@ public final class HeapFit {
 	 * Other collectors' collections are not counted, and the flag is not
 	 * theirs. System.gc() is called once, on the thread of its own too: Java
 	 * 21's parallel and serial collectors do not return either while critical
-	 * sections overlap, and the caller may be ImageJ's event thread.
+	 * sections overlap, and the caller may be ImageJ's event thread. A
+	 * collector that runs beside the program (ZGC, or G1 with
+	 * ExplicitGCInvokesConcurrent) can take longer than the two seconds on a
+	 * large heap: what it has not collected by then does not fit yet, and may
+	 * open as a virtual stack.
 	 */
 	public static void collect() {
 		long asked = System.nanoTime(), before = FULL == null ? 0 : FULL.getCollectionCount();
@@ -831,32 +835,37 @@ public final class HeapFit {
 		 * tells: by is set inside compute, which is on it until the work is
 		 * over. The stack is asked for at a safepoint: not at every look.
 		 */
-		private boolean left() {
-			try {
-				StackTraceElement[] stack = by.getStackTrace();
-				for (StackTraceElement e : stack)
-					if (e.getMethodName().equals("compute") && e.getClassName().equals(Helper.class.getName())) return false;
-				// (none is given of a thread that has ended, or that could not be asked)
-				return stack.length > 0;
-			}
-			catch (OutOfMemoryError | SecurityException e) {
-				return false; // at a later look
-			}
+		boolean left() {
+			if (!stacksLoaded && !(stacksLoaded = loadStacks())) return false; // at a later look
+			StackTraceElement[] stack = by.getStackTrace();
+			for (StackTraceElement e : stack)
+				if (e.getMethodName().equals("compute") && e.getClassName().equals(Helper.class.getName())) return false;
+			// (none is given of a thread that has ended, or that could not be asked)
+			return stack.length > 0;
 		}
 
-		/** Waits until the work, which was begun, is over; returns whether the calling thread was interrupted meanwhile. */
-		boolean await() {
+		/**
+		 * Waits until the work, which was begun, is over; returns whether the
+		 * calling thread was interrupted meanwhile. The thread's stack is
+		 * looked at after every so many ns.
+		 */
+		boolean await(long every) {
 			boolean interrupted = false;
 			long asked = System.nanoTime();
-			while (!ended()) {
-				LockSupport.parkNanos(LOOK_NANOS);
-				// (an interrupted thread does not park)
-				if (Thread.interrupted()) interrupted = true;
-				if (System.nanoTime() - asked < stackNanos) continue;
-				if (left()) break;
+			for (;;) {
+				try {
+					if (ended()) return interrupted;
+					LockSupport.parkNanos(LOOK_NANOS);
+					// (an interrupted thread does not park)
+					if (Thread.interrupted()) interrupted = true;
+					if (System.nanoTime() - asked < every) continue;
+					if (left()) return interrupted;
+				}
+				catch (OutOfMemoryError | LinkageError | SecurityException e) {
+					// With the heap full any step can throw, one first run most of all. The helper may be writing yet: at a later look
+				}
 				asked = System.nanoTime();
 			}
-			return interrupted;
 		}
 	}
 
@@ -871,6 +880,42 @@ public final class HeapFit {
 	private static final long LOOK_NANOS = 10_000_000L;
 	/** How long before it looks at the stack of a helper's thread, and between two such looks (settable for tests). */
 	static volatile long stackNanos = 1_000_000_000L;
+	/** Whether loadStacks has succeeded: tried when this class is first used, and before a look at a stack until it has. */
+	private static volatile boolean stacksLoaded = loadStacks();
+	static {
+		// A wait's steps too can take memory when first run: run once here, for this thread, which is in no helper
+		if (stacksLoaded) {
+			try {
+				Thread me = Thread.currentThread();
+				Helper h = new Helper(null, me);
+				h.by = me;
+				LockSupport.unpark(me); // (so it does not park)
+				if (h.await(0)) me.interrupt();
+			}
+			catch (OutOfMemoryError e) {
+				// (then they are first run when needed)
+			}
+		}
+	}
+
+	/**
+	 * Has Java load what it needs to give a thread's stack; returns whether it
+	 * is loaded. Java 9 and later load a class of theirs for the first stack
+	 * given; where that runs out of memory, no stack can be given again until
+	 * Fiji is restarted, nor any exception's trace. So it is not tried unless
+	 * there is room (another image may have filled the heap before the
+	 * plugin's first).
+	 */
+	private static boolean loadStacks() {
+		try {
+			byte[] room = new byte[1 << 20];
+			// (a new Throwable's would not do: it has none of Java's own methods on it)
+			return room.length > 0 && Thread.currentThread().getStackTrace().length > 0;
+		}
+		catch (OutOfMemoryError | LinkageError | SecurityException e) {
+			return false;
+		}
+	}
 
 	/**
 	 * Runs work, which shares out its planes itself, on this thread and on
@@ -915,7 +960,7 @@ public final class HeapFit {
 		boolean interrupted = false;
 		for (Helper h : helpers) {
 			if (h == null) continue;
-			if (h.await()) interrupted = true;
+			if (h.await(stackNanos)) interrupted = true;
 			if (failure == null) failure = h.failure;
 		}
 		if (interrupted) Thread.currentThread().interrupt();

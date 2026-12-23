@@ -290,7 +290,7 @@ public class FolderPrefetchTest {
 				System.clearProperty("pfv.forceVirtual");
 			}
 			if (kind.equals("zarr")) continue;
-			// The third file alone: the heap runs short as its planes are allocated
+			// One file alone, f3: the heap runs short at the first planes allocated after f2's description is read
 			PRT.readsForTests = path -> {
 				if (path.endsWith("f2.tif")) HeapFit.failAtForTests = 0;
 			};

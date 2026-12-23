@@ -185,7 +185,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the
   suite passes with `-Pnative`. There is no linter or formatter: keep the surrounding code's style.
 - The suite needs no display; unset `DISPLAY` when running it remotely (an unreachable X server fails tests).
-- Without `-Pnative` the Java-only tests run and those that need the natives skip (145 run, 66 of them skipped,
+- Without `-Pnative` the Java-only tests run and those that need the natives skip (146 run, 66 of them skipped,
   on Linux); `-Dpfv.requireNatives=true` makes the latter fail instead. Commits still need the `-Pnative` suite.
 - CI checks the staged natives after zipping them: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (the others, with their arguments: `tests.yml`).

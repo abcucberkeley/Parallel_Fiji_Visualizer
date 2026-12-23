@@ -136,13 +136,25 @@ public class CommonPoolTest {
 			HeapFit.Helper lost = new HeapFit.Helper(() -> { }, Thread.currentThread());
 			lost.by = worker;
 			assertFalse("the thread lives", lost.ended());
-			assertFalse("interrupted", lost.await());
+			assertFalse("interrupted", lost.await(HeapFit.stackNanos));
 
-			// At work through many looks at its stack
+			// At work through many looks at its stack: until the caller waits (it has taken the interrupt) and a while longer
 			AtomicBoolean done = new AtomicBoolean();
+			CountDownLatch end = new CountDownLatch(1);
+			Thread caller = Thread.currentThread();
+			Thread ends = new Thread(() -> {
+				try {
+					while (caller.isInterrupted()) Thread.sleep(1);
+					Thread.sleep(300);
+				}
+				catch (InterruptedException e) {
+					// ends
+				}
+				end.countDown();
+			});
 			HeapFit.Helper busy = new HeapFit.Helper(() -> {
 				try {
-					Thread.sleep(500);
+					end.await();
 				}
 				catch (InterruptedException e) {
 					throw new RuntimeException(e);
@@ -152,13 +164,124 @@ public class CommonPoolTest {
 			Thread works = new Thread(() -> busy.compute());
 			works.start();
 			while (busy.by == null) Thread.yield();
-			Thread.currentThread().interrupt();
-			assertTrue("the interrupt was not told", busy.await());
+			caller.interrupt();
+			ends.start();
+			assertTrue("the interrupt was not told", busy.await(HeapFit.stackNanos));
 			assertTrue("not waited for", done.get());
 		}
 		finally {
 			HeapFit.stackNanos = before;
 			over.countDown();
+		}
+	}
+
+	/**
+	 * Looks at a thread's stack with ever more room, from none to all of the
+	 * heap, and a wait with the heap full break nothing: Java 9 and later load a class for the first
+	 * stack given, and when that ran out of memory every later look threw, and
+	 * every later exception's trace.
+	 */
+	@Test
+	public void looksWithTheHeapFullBreakNothing() throws Exception {
+		File log = new File(tmp.getRoot(), "looks.log");
+		Process child = new ProcessBuilder(new File(System.getProperty("java.home"), "bin/java").getPath(), "-Xmx32m", "-XX:+UseSerialGC",
+			"-Djava.awt.headless=true", "-cp", System.getProperty("java.class.path"), Looks.class.getName()).redirectErrorStream(true)
+			.redirectOutput(log).start();
+		boolean ended = child.waitFor(2 * LIMIT_SECONDS, TimeUnit.SECONDS);
+		if (!ended) child.destroyForcibly().waitFor();
+		String out = new String(Files.readAllBytes(log.toPath()), StandardCharsets.UTF_8);
+		assertTrue("did not end:\n" + out, ended);
+		assertEquals(out, 0, child.exitValue());
+	}
+
+	/** The Java process of the test above. */
+	public static final class Looks {
+		/** The heap: a chain of arrays, each holding the next at 0, the smallest first. */
+		static volatile Object[] hold;
+		static volatile boolean full = false;
+
+		private static void fill() {
+			for (int size : new int[] { 1 << 14, 14, 2 }) {
+				// (64 KB in small ones, to be given back bit by bit)
+				if (size == 14) hold = (Object[]) hold[0];
+				try {
+					for (;;) {
+						Object[] next = new Object[size];
+						next[0] = hold;
+						hold = next;
+					}
+				}
+				catch (OutOfMemoryError e) {
+					// the next smaller size
+				}
+			}
+		}
+
+		public static void main(String[] args) throws Exception {
+			Thread worker = new Thread(() -> {
+				try {
+					Thread.sleep(Long.MAX_VALUE);
+				}
+				catch (InterruptedException e) {
+					// ends
+				}
+			});
+			worker.setDaemon(true);
+			worker.start();
+			// (this also has Java initialize HeapFit, as any helper of the plugin's has been begun by it)
+			HeapFit.stackNanos = 0;
+			HeapFit.Helper lost = new HeapFit.Helper(() -> { }, Thread.currentThread());
+			lost.by = worker;
+			fill();
+			int looks = 0;
+			long given = 0;
+			// (200 bytes and 2 % more each time; no method is first called here, which can take memory)
+			while (hold != null && given < 1 << 20) {
+				try {
+					lost.left();
+				}
+				catch (OutOfMemoryError e) {
+					// (await looks again)
+				}
+				looks++;
+				long more = given + 200 + given / 50;
+				while (hold != null && given < more) {
+					given += 16 + 4 * hold.length;
+					hold = (Object[]) hold[0];
+				}
+			}
+			hold = null;
+			assertTrue("the thread's work is not seen to be over, after " + looks + " looks", lost.left());
+			try {
+				Arrays.asList(1).forEach(i -> {
+					throw new IllegalStateException("shown");
+				});
+			}
+			catch (IllegalStateException e) {
+				assertTrue(e.getStackTrace().length > 0);
+			}
+			Thread frees = new Thread(() -> {
+				try {
+					// (what it does with the heap full it has done before, and needs no memory)
+					while (!full) Thread.sleep(1);
+					Thread.sleep(300);
+				}
+				catch (InterruptedException e) {
+					// ends
+				}
+				hold = null;
+			});
+			frees.start();
+			full = false;
+			Thread.sleep(50);
+			// The first wait of all, most of it with the heap full, neither throws nor goes on for ever
+			fill();
+			full = true;
+			lost.await(HeapFit.stackNanos);
+			hold = null;
+			frees.join();
+			System.out.println(looks + " looks");
+			System.exit(0);
 		}
 	}
 
