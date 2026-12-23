@@ -68,7 +68,8 @@ axes, so give one per number of axes, separated by commas: `yxz, tzyxc`.
 `call("ij.Prefs.set", "pfv.zarrAxisOrder", "tzyxc");`.
 
 ### Folders and lists of files
-Drag a folder of images onto the plugin window to open it as one stack, or use
+Drag a folder of images onto the plugin window and confirm the dialog to open it
+as one stack, or use
 **Import from Text List** to open the files and Zarr folders a text file lists,
 one per line. Unless the files are big, several are read at once, ahead of the
 one being opened; the images are the same, in the same order.
@@ -177,7 +178,7 @@ Requirements:
   releases of cpp-tiff, cpp-zarr and their dependencies)
 
 ```sh
-# Java only (uses natives already staged under target/classes, if any):
+# Java only: a jar without natives (without "clean", with those built before):
 mvn clean package
 
 # Java + native libraries for the current platform:

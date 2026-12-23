@@ -67,9 +67,9 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 ### Main entry points
 
 - **The window:** drop a TIFF file (`.tif`, `.tiff`, any case), a Zarr folder (it holds `.zarray`, `zarr.json`
-  or `.zgroup`, or is named `.zarr`) or a folder of images (opened as one stack by `ParallelFolderOpener`).
+  or `.zgroup`, or is named `.zarr`) or a folder of images (one stack by `ParallelFolderOpener`, after its dialog).
   Buttons: Save as Tiff and Save as Zarr save the current image in the background; Import from Text List
-  opens the files and Zarr folders listed in a text file, one per line. "Zarr axis order" sets the order
+  opens the files and Zarr folders a text file lists, one a line. "Zarr axis order" sets the order
   of unnamed Zarr axes.
 - **Macros** can only open the window (`run(...)` above) and set the axis order:
   `call("ij.Prefs.set", "pfv.zarrAxisOrder", "tzyxc");` (under `--headless`,
@@ -127,8 +127,8 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
 - Once the window is open, a thread unpacks the natives to a temporary folder (else the first use does), reads
   a tiny TIFF there (`WarmUp`) and readies `FastDrawing`: images (not RGB) opened later, of 131,072 pixels a
   plane or more, are drawn by every core, as ImageJ would.
-- Copies of such images' whole planes (Duplicate) use every core from the 4th in a row on: arrays for up to 16
-  planes are made ahead per copying thread, in all at most a 16th of the heap or 512 MB, dropped after a second or
+- Copies of such images' whole planes (Duplicate) use every core from the 4th in a row and 8 MB on: arrays for up to
+  16 planes are made ahead per copying thread, in all at most a 16th of the heap or 512 MB, dropped after a second or
   when memory is needed.
 
 ### Limits and pitfalls
@@ -176,7 +176,7 @@ mvn process-classes -Pnative     # natives only, for IDE runs (after mvn clean, 
   tests), the Java-only build 47 s; largest process 1.5 to 1.6 GB; `target` about 200 MB, the Maven repository 70 MB.
 - `mvn clean` also deletes the native build tree (`target/native-build`): the next `-Pnative` build fetches
   and builds the dependencies again. Without `clean`, a Java-only `package` reuses natives staged before.
-- The native build (`cmake --build --parallel`) takes every core it can.
+- The native build takes every core it can.
 
 ### Test
 
@@ -200,7 +200,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 |---|---|---|
 | the plugin in Fiji: window, drag and drop, buttons, menu | a desktop, Fiji, a person | install the built jar; open and save a TIFF and a Zarr |
 | ImageJ TIFFs over 4 GB (two files of 4.6 GB at a time) | 10 GB in the temporary folder | `mvn -B -ntp package -Pnative -Dpfv.testBigFiles=true` |
-| Fiji's Java 8 at run time | Fiji with Java 8 (CI tests on Java 21) | as above; `PackagingTest` checks only class file versions |
+| Fiji's Java 8 at run time | Fiji with Java 8 (CI tests on Java 21) | `pfv_check.groovy` in it; `PackagingTest` checks only class file versions |
 | a release's jar (all three systems' natives) | the GitHub release asset or the update site's jar | `python3 .github/scripts/check_macho.py --max-minos 13.0 <jar>`, `python3 .github/scripts/check_natives_zstd.py <jar>` |
 
 ### CI
