@@ -7,6 +7,7 @@ import java.awt.event.*;
 import java.awt.image.ColorModel;
 import java.util.*;
 
+import edu.abc.berkeley.FastPlanes;
 import edu.abc.berkeley.FolderPrefetch;
 import edu.abc.berkeley.PRT;
 import edu.abc.berkeley.PRZ;
@@ -390,9 +391,9 @@ public class ParallelFolderOpener implements PlugIn {
 							stack = new VirtualStack(width, height, cm, directory);
 					}
 				}  else if (this.scale<100.0)						
-					stack = new ImageStack((int)(width*this.scale/100.0), (int)(height*this.scale/100.0), cm);
+					stack = FastPlanes.stack((int)(width*this.scale/100.0), (int)(height*this.scale/100.0), cm);
 				else
-					stack = new ImageStack(width, height, cm);
+					stack = FastPlanes.stack(width, height, cm);
 				if (bitDepth!=0)
 					stack.setBitDepth(bitDepth);
 				info1 = (String)imp.getProperty("Info");
@@ -495,9 +496,9 @@ public class ParallelFolderOpener implements PlugIn {
 								stack = new VirtualStack(width, height, cm, directory);
 						}
 					}  else if (this.scale<100.0)						
-						stack = new ImageStack((int)(width*this.scale/100.0), (int)(height*this.scale/100.0), cm);
+						stack = FastPlanes.stack((int)(width*this.scale/100.0), (int)(height*this.scale/100.0), cm);
 					else
-						stack = new ImageStack(width, height, cm);
+						stack = FastPlanes.stack(width, height, cm);
 					if (bitDepth!=0)
 						stack.setBitDepth(bitDepth);
 					info1 = (String)imp.getProperty("Info");
@@ -579,7 +580,7 @@ public class ParallelFolderOpener implements PlugIn {
 							if (dicomImages && bitDepth==16 && bitDepth2==32 && this.scale==100) {
 								ip = ip.convertToFloat();
 								bitDepth = 32;
-								ImageStack stack2 = new ImageStack(width, height, stack.getColorModel());
+								ImageStack stack2 = FastPlanes.stack(width, height, stack.getColorModel());
 								for (int n=1; n<=stack.size(); n++) {
 									ImageProcessor ip2 = stack.getProcessor(n);
 									ip2 = ip2.convertToFloat();

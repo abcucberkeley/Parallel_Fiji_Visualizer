@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Properties;
 
+import edu.abc.berkeley.FastPlanes;
 import edu.abc.berkeley.HeapFit;
 import edu.abc.berkeley.TiffImage;
 import edu.abc.berkeley.ZarrImage;
@@ -737,18 +738,18 @@ public class ParallelVirtualStack extends VirtualStack {
 	/**
 	 * Whether the stack is known to give every plane an array of its own, so
 	 * that a plane may still be held when the next is asked for: ImageJ's
-	 * plain stack, whose planes are in memory, its virtual stack of a TIFF or
-	 * raw file, which reads each plane from the file into a new array, and
-	 * this one, which reads every block of planes into new arrays. Any other
-	 * class may give one array for every plane, filled anew each time, or
-	 * take turns with a few, as nothing in ImageJ forbids: also a subclass of
-	 * these three, and one that says it is not virtual. A plane of such a
-	 * stack is copied before the next is asked for, or it becomes another
-	 * plane.
+	 * plain stack and FastPlanes' one, whose planes are in memory, ImageJ's
+	 * virtual stack of a TIFF or raw file, which reads each plane from the file
+	 * into a new array, and this one, which reads every block of planes into
+	 * new arrays. Any other class may give one array for every plane, filled
+	 * anew each time, or take turns with a few, as nothing in ImageJ forbids:
+	 * also any other subclass of these, and one that says it is not virtual. A
+	 * plane of such a stack is copied before the next is asked for, or it
+	 * becomes another plane.
 	 */
 	public static boolean givesOwnArrays(ImageStack stack) {
 		Class<?> c = stack.getClass();
-		return c == ImageStack.class || c == ParallelVirtualStack.class || c == FileInfoVirtualStack.class;
+		return c == ImageStack.class || c == ParallelVirtualStack.class || c == FileInfoVirtualStack.class || FastPlanes.isStack(stack);
 	}
 
 	/** Default constructor. */
@@ -983,6 +984,9 @@ public class ParallelVirtualStack extends VirtualStack {
 			pixels = pixelsOf(n);
 		}
 		int w = getWidth(), h = getHeight();
+		ImageProcessor fast = FastPlanes.processor(w, h, pixels, getColorModel());
+		if (fast != null)
+			return fast;
 		if (pixels instanceof byte[])
 			return new ByteProcessor(w, h, (byte[]) pixels, getColorModel());
 		if (pixels instanceof short[])

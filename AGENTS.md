@@ -116,16 +116,16 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
   that runs out of memory while being read opens as a virtual stack instead of failing.
 - A virtual stack reads blocks along the axis its planes are asked for in (z, time, or the channels shown together)
   and keeps the last ones: at most three blocks of 16 planes (fewer for large planes), or, for channels shown
-  together, two blocks of up to 8 channels and slice 1's, within an eighth of Fiji's memory (as it
-  counts them: large planes take up to twice their size), if that is more.
+  together, two blocks of up to 8 channels and slice 1's, within an eighth of Fiji's memory, if that is more.
 - To make room for an image the plugin may run a Java collection. With G1 it keeps the heap at its size (the JVM flag
-  `MaxHeapFreeRatio` is 100 meanwhile, then what it was), so the memory of closed images serves the next one.
+  `MaxHeapFreeRatio` is 100 meanwhile, then what it was), so closed images' memory serves the next.
 - A save holds a run of planes, not a copy of the image: about 1 GB (TIFF) to 5 GB (Zarr) beside Fiji's
   memory; a Zarr save holds at least 256 planes, about 17 GB for planes of 8192 × 4096 16-bit pixels.
   Saving a virtual stack as TIFF reads the next run while one is written: 2 GB, only if that is free beside all
   the heap may still grow by (or else runs of half the size).
-- The native libraries are extracted from the jar to a temporary folder when first used, or on a thread of their own
-  as soon as the plugin's window is open.
+- Once the window is open, a thread unpacks the natives to a temporary folder (else the first use
+  does) and readies `FastDrawing`: images opened after that, of 131,072 pixels a plane or more, are drawn by
+  every core, as ImageJ draws them; others by ImageJ.
 
 ### Limits and pitfalls
 
@@ -172,7 +172,7 @@ mvn process-classes -Pnative     # natives only, for IDE runs (after mvn clean, 
   Java-only build 20 s; largest process 1.5 to 1.6 GB; `target` about 200 MB, the Maven repository 70 MB.
 - `mvn clean` also deletes the native build tree (`target/native-build`): the next `-Pnative` build fetches
   and builds the dependencies again. Without `clean`, a Java-only `package` reuses natives staged before.
-- The native build is an unlimited parallel build (`cmake --build --parallel`): it takes every core it can.
+- The native build (`cmake --build --parallel`) takes every core it can.
 
 ### Test
 

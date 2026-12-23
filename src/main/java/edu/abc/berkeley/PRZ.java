@@ -67,7 +67,7 @@ public class PRZ {
 		long c = zarr.channels(), t = zarr.frames();
 		ImagePlus imp;
 		if(planes != null) {
-			ImageStack stack = new ImageStack((int)w, (int)h);
+			ImageStack stack = FastPlanes.stack((int)w, (int)h, null);
 			stack.setBitDepth(zarr.displayBits());
 			for(Object plane : planes) stack.addSlice(null, plane);
 			final ImagePlus planar = FolderPrefetch.newImage(zarr.title, stack);

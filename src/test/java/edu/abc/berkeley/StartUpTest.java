@@ -46,6 +46,8 @@ public class StartUpTest {
 					Field loaded = NativeLibraries.class.getDeclaredField("loaded");
 					loaded.setAccessible(true);
 					System.out.println("loaded " + loaded.get(null));
+					// what draws large planes is ready, and nothing was opened or numbered for it
+					if ((Boolean) loaded.get(null)) System.out.println("draws " + FastDrawing.compiled + ", next image " + new ImagePlus().getID() + ", windows " + ij.WindowManager.getImageCount());
 				}
 			}
 			for (int k = 0; k < 2; k++) {
@@ -94,12 +96,15 @@ public class StartUpTest {
 		assertEquals(expected, firstOpen("after", path, empty));
 	}
 
+	/** (-2 is the first number ImageJ gives) */
+	private static final String READY = "draws true, next image -2, windows 0";
+
 	@Test
 	public void theFirstOpenBesideIt() throws Exception {
 		String path = TiffFixture.write(new File(tmp.getRoot(), "a.tif"), new TiffFixture.Layout(16, 1, 1)).getPath();
 		assertEquals(Arrays.asList("daemon true", "open 4", "open 4"), firstOpen("beside", path, null));
-		assertEquals(Arrays.asList("daemon true", "loaded true", "open 4", "open 4"), firstOpen("after", path, null));
-		assertEquals(Arrays.asList("window", "daemon true", "loaded true", "open 4", "open 4"), firstOpen("window", path, null));
+		assertEquals(Arrays.asList("daemon true", "loaded true", READY, "open 4", "open 4"), firstOpen("after", path, null));
+		assertEquals(Arrays.asList("window", "daemon true", "loaded true", READY, "open 4", "open 4"), firstOpen("window", path, null));
 	}
 
 	/**

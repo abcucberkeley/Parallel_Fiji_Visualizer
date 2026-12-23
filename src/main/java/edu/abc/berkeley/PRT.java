@@ -138,7 +138,7 @@ public class PRT {
 		ImageStack stack;
 		ImagePlus imp;
 		if(!isVirtual) {
-			stack = new ImageStack(tiff.width, tiff.height, cm);
+			stack = FastPlanes.stack(tiff.width, tiff.height, cm);
 			for(Object p : pixels) stack.addSlice(null, p);
 			imp = FolderPrefetch.newImage(f.getName(), stack);
 		}
