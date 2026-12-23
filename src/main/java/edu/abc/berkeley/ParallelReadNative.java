@@ -93,6 +93,12 @@ public class ParallelReadNative {
 	 */
 	native long[] getTiffInfoAndPlaces(String fileName);
 
+	/**
+	 * {@link #getTiffInfoAndPlaces}, without its second look at the file,
+	 * whether the places hold: the first read by them finds out.
+	 */
+	native long[] getTiffInfoAndPlacesUnchecked(String fileName);
+
 	/** Bits per sample of the image on disk. */
 	public long getTiffDataType(String fileName) {
 		return getTiffInfo(fileName)[TIFF_BITS];

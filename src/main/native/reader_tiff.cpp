@@ -827,9 +827,10 @@ namespace {
 
 // One open and one walk of the file's directories; see the top of this file.
 // With places, where each directory starts follows the fields, for a file of
-// several whose directories the walk all found, and whose last links to none:
-// placesHold could not tell a file whose links lead back, or nowhere.
-jlongArray describe(JNIEnv* env, jstring fileName, bool places) {
+// several whose directories the walk all found. With checked, only if they
+// hold as the file is now, which takes another open: the links of a file that
+// lead back, or nowhere, never do, and each read by its places would fail.
+jlongArray describe(JNIEnv* env, jstring fileName, bool places, bool checked = false) {
 	pfv::NativePath path;
 	if (!pfv::nativePath(env, fileName, path)) return nullptr;
 	TiffInfo info;
@@ -854,7 +855,7 @@ jlongArray describe(JNIEnv* env, jstring fileName, bool places) {
 	v[I_IMAGEJ_IMAGES] = (jlong)info.imageJImages;
 	v[I_DATA_OFFSET] = info.imageJ && info.z > 1 ? imageJDataOffset(path.native) : -1;
 	const jsize n = places && info.directories > 1 && info.offsets.size() == info.directories
-		&& placesHold(path.native, info.offsets, 0, 1) ? (jsize)info.offsets.size() : 0;
+		&& (!checked || placesHold(path.native, info.offsets, 0, 1)) ? (jsize)info.offsets.size() : 0;
 	jlongArray out = env->NewLongArray(I_COUNT + n);
 	if (out == nullptr) return nullptr;
 	env->SetLongArrayRegion(out, 0, I_COUNT, v);
@@ -871,6 +872,12 @@ JNIEXPORT jlongArray JNICALL Java_edu_abc_berkeley_ParallelReadNative_getTiffInf
 }
 
 JNIEXPORT jlongArray JNICALL Java_edu_abc_berkeley_ParallelReadNative_getTiffInfoAndPlaces
+	(JNIEnv* env, jobject, jstring fileName)
+{
+	return describe(env, fileName, true, true);
+}
+
+JNIEXPORT jlongArray JNICALL Java_edu_abc_berkeley_ParallelReadNative_getTiffInfoAndPlacesUnchecked
 	(JNIEnv* env, jobject, jstring fileName)
 {
 	return describe(env, fileName, true);

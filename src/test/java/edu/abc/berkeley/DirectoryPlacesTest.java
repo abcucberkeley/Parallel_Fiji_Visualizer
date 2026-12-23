@@ -692,6 +692,44 @@ public class DirectoryPlacesTest {
 			}
 	}
 
+	/**
+	 * The description of an opened file does not say whether its places hold:
+	 * the first block read by them finds out, for a file replaced since behind
+	 * a state that stayed the same as for one whose links never held.
+	 */
+	@Test
+	public void theFirstBlockChecksThePlaces() throws Exception {
+		ParallelReadNative r = new ParallelReadNative();
+		for (Object[] kind : kinds()) {
+			Object[] expected = expected((Layout) kind[2]);
+			int per = expected.length / SLICES;
+			int[] order = backwards(SLICES);
+			for (boolean circular : new boolean[] { false, true }) {
+				File f = file();
+				Files.copy(((File) kind[1]).toPath(), f.toPath());
+				Chain c = new Chain(f);
+				if (circular) {
+					c.set(c.links.get(SLICES), c.places.get(7));
+					Files.write(f.toPath(), c.bytes());
+				}
+				int n = ParallelReadNative.TIFF_FIELDS;
+				assertEquals(n + SLICES, r.getTiffInfoAndPlacesUnchecked(f.getPath()).length);
+				assertEquals(circular ? n : n + SLICES, r.getTiffInfoAndPlaces(f.getPath()).length);
+				for (int z : new int[] { 0, 1, 20, SLICES - 1 }) {
+					byte[] first = c.bytes().clone();
+					Files.write(f.toPath(), first);
+					freeze();
+					TiffImage t = TiffImage.open(f.getPath());
+					String what = kind[0] + (circular ? ", circular" : "") + ", slice " + z;
+					if (circular) assertPlane(what, expected[z * per], t.readBlock(z * per, (z + 1) * per, null)[0]);
+					replace(f, new Chain((File) kind[1]).order(order).bytes());
+					assertPlane(what + ", replaced", expected[order[z] * per], t.readBlock(z * per, (z + 1) * per, null)[0]);
+					TiffImage.looked = null;
+				}
+			}
+		}
+	}
+
 	/** A slice that cannot be read, in a file that stays as it was, does not cost the others their places. */
 	@Test
 	public void aDamagedSliceIsNoChange() throws Exception {

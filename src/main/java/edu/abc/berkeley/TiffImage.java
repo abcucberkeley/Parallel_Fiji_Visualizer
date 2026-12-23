@@ -92,7 +92,11 @@ public final class TiffImage {
 		this.title = new File(path).getName();
 		List<Object> before = state();
 		boolean settled = settled(before);
-		long[] file = new ParallelReadNative().getTiffInfoAndPlaces(path);
+		// (the places are not checked here, which would open every file of a
+		// folder twice: most images are read whole, without them. The first
+		// block read by them is, as each is, and if they do not hold, the
+		// description made for the next one checks them itself)
+		long[] file = new ParallelReadNative().getTiffInfoAndPlacesUnchecked(path);
 		this.info = Arrays.copyOf(file, TIFF_FIELDS);
 		keep(before, file, settled);
 		long w = info[TIFF_WIDTH], h = info[TIFF_HEIGHT];
