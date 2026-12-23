@@ -319,9 +319,12 @@ public final class HeapFit {
 	private static Claim decide(long planes, long planeBytes, boolean claim, boolean collect) {
 		long need = needed(planes, planeBytes), room = need + headroom(planes, planeBytes);
 		// First with every plane the plugin allocated counted, then those of
-		// ImageJ's images counted once, then after a collection
+		// ImageJ's images counted once, then after a collection. The arrays made
+		// ahead for ImageJ's copies are in nobody's way: they go before the second
 		for (int step = 0; step < (collect ? 3 : 2); step++) {
+			if (step == 1) SparePlanes.drop();
 			if (step == 2) collect();
+			long spare = step == 0 ? SparePlanes.heap() : 0;
 			List<ImagePlus> images = images();
 			long held = held(images);
 			Map<Object, Boolean> imagePlanes = step == 0 ? null : planesOf(images);
@@ -329,7 +332,7 @@ public final class HeapFit {
 			synchronized (HeapFit.class) {
 				long free = heap() - held - claimed();
 				if (room > free) return null;
-				if (room <= free - tracked(imagePlanes)) {
+				if (room <= free - tracked(imagePlanes) - spare) {
 					Claim c = new Claim(claim ? need : 0);
 					if (claim) {
 						claims.add(c);
@@ -427,6 +430,23 @@ public final class HeapFit {
 		return Allocator.of(planes, planeBytes).margin + 2 * needed(1, planeBytes);
 	}
 
+	/**
+	 * How many of want arrays of planeBytes may be made before they are asked
+	 * for (see SparePlanes): as many as take a quarter of the heap's room at
+	 * most, garbage counted as in use, without the claims of images being
+	 * opened and an eighth of the heap (a virtual stack reads ahead only while
+	 * that is free), and no more than a 16th of the heap or 512 MB.
+	 */
+	static int spare(int want, long planeBytes) {
+		long array = (HEADER + planeBytes + 7) & ~7L, each = needed(1, planeBytes);
+		Runtime rt = Runtime.getRuntime();
+		double used = rt.totalMemory() - rt.freeMemory();
+		// (Java 8 leaves out what the last region of an array has free: as if all in use were such planes)
+		if (SIZES_ONLY && each > array) used *= (double) each / array;
+		double room = heap() - used - claimed() - heap() / 8;
+		return (int) Math.max(0, Math.min(want, Math.min(room / 4, Math.min(MAX_HEAP / 16, 512L << 20)) / each));
+	}
+
 	/** Tens of MB: 32 MB, or a 64th of a small heap (at least 1 MB). */
 	private static long reserveBytes() {
 		return Math.max(1L << 20, Math.min(32L << 20, MAX_HEAP / 64));
@@ -489,8 +509,11 @@ public final class HeapFit {
 	 * ExplicitGCInvokesConcurrent) can take longer than the two seconds on a
 	 * large heap: what it has not collected by then does not fit yet, and may
 	 * open as a virtual stack.
+	 * <p>
+	 * The arrays made ahead for ImageJ's copies (SparePlanes) are dropped first.
 	 */
 	public static void collect() {
+		SparePlanes.drop();
 		long asked = System.nanoTime(), before = FULL == null ? 0 : FULL.getCollectionCount();
 		Thread mine = null;
 		boolean interrupted = false, noThread = false;

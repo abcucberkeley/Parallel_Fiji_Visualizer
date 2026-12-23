@@ -973,6 +973,7 @@ public class ParallelVirtualStack extends VirtualStack {
 			label(ip, ""+n, Color.white);
 			return ip;
 		}
+		int after = nSlices - n;
 		n = translate(n);  // update n for hyperstacks not in the default CZT order
 		if (planeOfSlice != null) n = planeOfSlice[n-1];
 		Object pixels;
@@ -980,7 +981,7 @@ public class ParallelVirtualStack extends VirtualStack {
 			pixels = pixelsOf(n);
 		}
 		int w = getWidth(), h = getHeight();
-		ImageProcessor fast = FastPlanes.processor(w, h, pixels, getColorModel());
+		ImageProcessor fast = FastPlanes.processor(w, h, pixels, getColorModel(), after);
 		if (fast != null)
 			return fast;
 		if (pixels instanceof byte[])

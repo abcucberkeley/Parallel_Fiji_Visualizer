@@ -22,8 +22,9 @@ import ij.process.ShortProcessor;
 /**
  * ImageJ's processors, drawing with every core (see FastPlanes). The pixels
  * drawn and what stays in a processor are ImageJ's, its oddities included. Only
- * createImage and updateComposite differ; whatever changes or copies a plane is
- * ImageJ's code, which finds ImageJ's fields as it left them.
+ * createImage and updateComposite differ, and crop for several whole planes in a
+ * row (see SparePlanes); whatever else changes or copies a plane is ImageJ's
+ * code, which finds ImageJ's fields as it left them.
  * <p>
  * An image keeps the processors it was first shown with, and only their pixels
  * change from slice to slice. So a processor of these classes can draw both
@@ -52,12 +53,12 @@ public final class FastDrawing {
 
 	// --- The work shared out ---
 
-	private interface Piece {
+	interface Piece {
 		void run(int from, int to);
 	}
 
 	/** Runs piece for all of n pixels, on workers cores at most. */
-	private static void pieces(int workers, final int n, final Piece piece) {
+	static void pieces(int workers, final int n, final Piece piece) {
 		final int count = (n - 1) / PIECE + 1;
 		final AtomicInteger next = new AtomicInteger(), done = new AtomicInteger();
 		HeapFit.fromAllCores(Math.min(workers, count), () -> {
@@ -159,6 +160,18 @@ public final class FastDrawing {
 		}
 	}
 
+	/** Notes how many planes ip's stack has after its own (see SparePlanes). ip: one of these classes. */
+	static void after(ImageProcessor ip, int planes) {
+		if (ip instanceof Shorts) ((Shorts) ip).after = planes;
+		else if (ip instanceof Bytes) ((Bytes) ip).after = planes;
+		else ((Floats) ip).after = planes;
+	}
+
+	/** ip.crop() of a whole plane, into the array to. ip: one of these classes. */
+	static ImageProcessor copy(ImageProcessor ip, Object to) {
+		return ip instanceof Shorts ? ((Shorts) ip).copy(to) : ip instanceof Bytes ? ((Bytes) ip).copy(to) : ((Floats) ip).copy(to);
+	}
+
 	// --- The processors. What ImageJ keeps between two drawings, and why it
 	// matters, is said once, here:
 	// - pixels8, the plane in 8 bits, shown by the image that createImage gave;
@@ -174,6 +187,7 @@ public final class FastDrawing {
 
 	public static final class Shorts extends ShortProcessor {
 		private final boolean own;
+		private int after;
 		private int[] colors;
 		private byte[] table;
 		private int tableMin, tableMax;
@@ -229,10 +243,26 @@ public final class FastDrawing {
 			});
 			lutAnimation = false;
 		}
+
+		@Override
+		public ImageProcessor crop() {
+			Object to = own || compiled ? SparePlanes.next(this, pixels, after) : null;
+			return to == null ? super.crop() : copy(to);
+		}
+
+		/** What createProcessor and crop make, but for whose array it is. */
+		private ImageProcessor copy(Object to) {
+			SparePlanes.copy(pixels, to);
+			ImageProcessor ip = new ShortProcessor(width, height, (short[]) to, getColorModel());
+			ip.setMinAndMax(getMin(), getMax());
+			ip.setInterpolationMethod(interpolationMethod);
+			return ip;
+		}
 	}
 
 	public static final class Floats extends FloatProcessor {
 		private final boolean own;
+		private int after;
 		private int[] colors;
 
 		Floats(int width, int height, ColorModel cm, boolean own) {
@@ -281,11 +311,27 @@ public final class FastDrawing {
 			});
 			lutAnimation = false;
 		}
+
+		@Override
+		public ImageProcessor crop() {
+			Object to = own || compiled ? SparePlanes.next(this, getPixels(), after) : null;
+			return to == null ? super.crop() : copy(to);
+		}
+
+		/** What createProcessor and crop make, but for whose array it is. */
+		private ImageProcessor copy(Object to) {
+			SparePlanes.copy(getPixels(), to);
+			ImageProcessor ip = new FloatProcessor(width, height, (float[]) to, getColorModel());
+			ip.setMinAndMax(getMin(), getMax());
+			ip.setInterpolationMethod(interpolationMethod);
+			return ip;
+		}
 	}
 
 	/** Shown as it is; only a composite takes a loop. */
 	public static final class Bytes extends ByteProcessor {
 		private final boolean own;
+		private int after;
 		private int[] colors;
 		/** The plane of the last composite: with lutAnimation, which 8 bits do have, ImageJ takes it again, whatever the plane is now. */
 		private byte[] composed;
@@ -311,6 +357,21 @@ public final class FastDrawing {
 			pieces(own ? 1 : cores, width * height, (from, to) -> compose(rgb, v, c, mode, from, to));
 			lutAnimation = false;
 		}
+
+		@Override
+		public ImageProcessor crop() {
+			Object to = own || compiled ? SparePlanes.next(this, pixels, after) : null;
+			return to == null ? super.crop() : copy(to);
+		}
+
+		/** What createProcessor and crop make, but for whose array it is. */
+		private ImageProcessor copy(Object to) {
+			SparePlanes.copy(pixels, to);
+			ImageProcessor ip = new ByteProcessor(width, height, (byte[]) to, getColorModel());
+			if (baseCM != null) ip.setMinAndMax(getMin(), getMax());
+			ip.setInterpolationMethod(interpolationMethod);
+			return ip;
+		}
 	}
 
 	// --- Whether this ImageJ draws like that, and the loops compiled ---
@@ -332,6 +393,7 @@ public final class FastDrawing {
 			FastPlanes.checked = true;
 			compile();
 			compiled = true;
+			SparePlanes.prepare();
 		}
 		catch (Throwable e) {
 			// ImageJ's processors then, or its drawing

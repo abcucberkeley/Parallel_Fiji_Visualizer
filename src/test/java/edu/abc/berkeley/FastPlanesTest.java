@@ -319,7 +319,7 @@ public class FastPlanesTest {
 			s.addSlice(null, p);
 			Class<?> c = p instanceof byte[] ? ByteProcessor.class : p instanceof short[] ? ShortProcessor.class : FloatProcessor.class;
 			assertSame(c, s.getProcessor(1).getClass());
-			assertEquals(null, FastPlanes.processor(W, H, p, null));
+			assertEquals(null, FastPlanes.processor(W, H, p, null, 0));
 		}
 	}
 
@@ -330,7 +330,7 @@ public class FastPlanesTest {
 		onlyImageJs();
 		FastPlanes.checked = FastDrawing.compiled = true;
 		assertSame(ImageStack.class, FastPlanes.stack(256, 511, null).getClass());
-		assertEquals(null, FastPlanes.processor(256, 511, new short[256 * 511], null));
+		assertEquals(null, FastPlanes.processor(256, 511, new short[256 * 511], null, 0));
 		ImageStack rgb = FastPlanes.stack(W, H, null);
 		rgb.addSlice(null, new int[W * H]);
 		assertSame(ij.process.ColorProcessor.class, rgb.getProcessor(1).getClass());

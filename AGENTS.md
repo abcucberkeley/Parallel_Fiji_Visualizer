@@ -126,7 +126,7 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
   the heap may still grow by (or else runs of half the size).
 - Once the window is open, a thread unpacks the natives to a temporary folder (else the first use does), reads
   a tiny TIFF there (`WarmUp`) and readies `FastDrawing`: images (not RGB) opened later, of 131,072 pixels a
-  plane or more, are drawn by every core, as ImageJ would.
+  plane or more, are drawn and duplicated by every core, as ImageJ would.
 
 ### Limits and pitfalls
 
@@ -185,7 +185,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 ```
 
 - A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the
-  suite passes with `-Pnative`. There is no linter or formatter: keep the surrounding code's style.
+  suite passes with `-Pnative`. There is no linter or formatter: follow the surrounding code.
 - The suite needs no display; unset `DISPLAY` when running remotely (an unreachable X server fails tests).
 - Without `-Pnative` the Java-only tests run and those that need the natives skip (156 run, 68 of them skipped,
   on Linux); `-Dpfv.requireNatives=true` makes the latter fail instead.
@@ -216,7 +216,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
   change is meant to alter it; the code builds on Linux, Windows (MinGW GCC 12) and macOS arm64 (GCC 13).
 - Each JNI source sees only its own library's headers: cpp-tiff and cpp-zarr each have a `helperfunctions.h`
   with the same include guard. JNI headers come from `javac -h`, never by hand.
-- The natives name no folder of the machine that built them (CI checks it).
+- The natives name no folder of the machine that built them.
 - Bumping cpp-tiff or cpp-zarr: `CPP_TIFF_VERSION`, `CPP_ZARR_VERSION` and their `SHA256` pins in
   `src/main/native/CMakeLists.txt`, with the zstd version `check_natives_zstd.py` expects (`ZSTD_VERSION`).
 - Commit messages are one past-tense sentence: what changed, and why. Comments say why.

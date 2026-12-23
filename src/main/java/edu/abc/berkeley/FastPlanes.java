@@ -31,11 +31,13 @@ public final class FastPlanes {
 		return isLarge(width, height) ? new Stack(width, height, cm, false) : new ImageStack(width, height, cm);
 	}
 
-	/** The processor of a plane of 8, 16 or 32 bits that draws with every core, or null where ImageJ's is to be used. */
-	public static ImageProcessor processor(int width, int height, Object pixels, ColorModel cm) {
+	/** The processor of a plane of 8, 16 or 32 bits that draws with every core, or null where ImageJ's is to be used. after: the planes its stack has after it. */
+	public static ImageProcessor processor(int width, int height, Object pixels, ColorModel cm, int after) {
 		if (!checked || !isLarge(width, height)) return null;
 		ImageProcessor ip = FastDrawing.empty(width, height, pixels, cm, false);
-		if (ip != null) ip.setPixels(pixels);
+		if (ip == null) return null;
+		ip.setPixels(pixels);
+		FastDrawing.after(ip, after);
 		return ip;
 	}
 
@@ -97,6 +99,7 @@ public final class FastPlanes {
 			ImageProcessor ip = FastDrawing.empty(getWidth(), getHeight(), pixels, getColorModel(), own);
 			if (ip == null) return super.getProcessor(n);
 			ip.setPixels(pixels);
+			FastDrawing.after(ip, getSize() - n);
 			if (min != Double.MAX_VALUE) ip.setMinAndMax(min, max);
 			if (cTable != null) ip.setCalibrationTable(cTable);
 			if (numbered) ip.setSliceNumber(n);
