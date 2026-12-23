@@ -471,9 +471,10 @@ public class SparePlanesTest {
 	public void asManyFitInASmallHeap() throws Exception {
 		File bin = new File(System.getProperty("java.home"), "bin"), java = new File(bin, "java.exe").isFile() ? new File(bin, "java.exe") : new File(bin, "java");
 		for (String gc : new String[] { "-XX:+UseG1GC", "-XX:+UseParallelGC" }) for (String side : new String[] { "400", "800" }) {
-			// (a Java for each: what was copied before moves the limit; and the best of up to three each: the
-			// parallel collector divides one heap in different ways from one Java to the next)
-			int[] fit = new int[2];
+			// (a Java for each: what was copied before moves the limit; and up to three each, of which ours must
+			// not all be below all of ImageJ's: the parallel collector divides one heap in different ways from one
+			// Java to the next, so that ImageJ's own copies differ by 3 planes of 123)
+			int[] fit = { Integer.MAX_VALUE, 0 };
 			// (G1's limit differs by a plane too; and of planes that share a region, each of the 4 cores can
 			// leave one with room for two)
 			int less = side.equals("400") ? 8 : 2;
@@ -486,7 +487,8 @@ public class SparePlanesTest {
 				String out = gc + " " + side + "\n" + new String(Files.readAllBytes(log.toPath()), StandardCharsets.UTF_8);
 				assertTrue("did not end in 120 s: " + out, ended);
 				assertEquals(out, 0, child.exitValue());
-				fit[k] = Math.max(fit[k], Integer.parseInt(out.replaceAll("(?s).*FIT (\\d+).*", "$1")));
+				int n = Integer.parseInt(out.replaceAll("(?s).*FIT (\\d+).*", "$1"));
+				fit[k] = k == 0 ? Math.min(fit[k], n) : Math.max(fit[k], n);
 			}
 			assertTrue(gc + " " + side + ": " + Arrays.toString(fit), fit[1] >= fit[0] - less);
 		}
