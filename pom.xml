@@ -128,7 +128,9 @@
 						<configuration>
 							<!-- pom-scijava's rule against snapshot dependencies needs a
 							     class that Maven 3.10.3 removed, and stops the build there;
-							     Maven's own rule against them takes its place. -->
+							     Maven's own rule against them takes its place (for every
+							     group, but not for optional dependencies or the parents of
+							     dependencies). -->
 							<rulesToSkip>requireReproducibleBuilds</rulesToSkip>
 							<rules>
 								<requireReleaseDeps />

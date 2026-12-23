@@ -204,7 +204,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - `.github/workflows/tests.yml`: every push except those that change only `.md` files, and by hand. Builds the
   natives and runs the suite on ubuntu-24.04, windows-2025 and macos-15, checks the natives (build paths,
   zstd, OpenMP symbol versions, Mach-O load commands), then runs the tests on macos-26 with macOS 15's
-  natives. Recent runs took 3 to 5 minutes with the dependency builds cached. It publishes nothing.
+  natives. Recent runs took 4 to 7 minutes with the dependency builds cached. It publishes nothing.
 - `.github/workflows/agents-md.yml`: every push, Markdown-only ones included, and by hand: this file's check.
 
 ### Conventions
