@@ -483,14 +483,16 @@ jobjectArray slicesToJavaWith(JNIEnv* env, uint64_t sliceElems, uint64_t nSlices
 // elements, by fill(dst, k0, count), which must write planes idx[k0..k0+count)
 // to dst[0..count). Pinned a batch at a time like slicesToJavaWith, the batch
 // from k0 holding batch(k0) planes (at least one, at most maxBatchPlanes; the
-// overload below pins about 256 MB at a time). Returns false, with a Java
-// exception pending, if a plane is missing or the wrong size.
-template <typename T, typename Fill, typename Batch>
-bool fillJavaPlanes(JNIEnv* env, jobjectArray dest, uint64_t sliceElems, const uint64_t* idx, uint64_t n, Fill fill, Batch batch) {
+// overload below pins about 256 MB at a time). Before each batch, stop (see
+// stop_flag.h) says whether the read is to end. Returns false, with a Java
+// exception pending, if it did, or a plane is missing or the wrong size.
+template <typename T, typename Fill, typename Batch, typename Stop>
+bool fillJavaPlanes(JNIEnv* env, jobjectArray dest, uint64_t sliceElems, const uint64_t* idx, uint64_t n, const Stop& stop, Fill fill, Batch batch) {
 	using Traits = JniArrayTraits<T>;
 	std::vector<typename Traits::ArrayType> arrays;
 	std::vector<T*> dst;
 	for (uint64_t k0 = 0, k1; k0 < n; k0 = k1) {
+		if (stop.ends(env)) return false;
 		uint64_t perBatch = batch(k0);
 		if (perBatch < 1) perBatch = 1;
 		if (perBatch > maxBatchPlanes) perBatch = maxBatchPlanes;
@@ -523,10 +525,10 @@ bool fillJavaPlanes(JNIEnv* env, jobjectArray dest, uint64_t sliceElems, const u
 	return true;
 }
 
-template <typename T, typename Fill>
-bool fillJavaPlanes(JNIEnv* env, jobjectArray dest, uint64_t sliceElems, const uint64_t* idx, uint64_t n, Fill fill) {
+template <typename T, typename Fill, typename Stop>
+bool fillJavaPlanes(JNIEnv* env, jobjectArray dest, uint64_t sliceElems, const uint64_t* idx, uint64_t n, const Stop& stop, Fill fill) {
 	const uint64_t perBatch = planesPerBatch(sliceElems * sizeof(T));
-	return fillJavaPlanes<T>(env, dest, sliceElems, idx, n, fill, [perBatch](uint64_t) { return perBatch; });
+	return fillJavaPlanes<T>(env, dest, sliceElems, idx, n, stop, fill, [perBatch](uint64_t) { return perBatch; });
 }
 
 // Build a T[nSlices][sliceElems] Java array from a native buffer holding the

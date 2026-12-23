@@ -92,6 +92,8 @@ final class Opening implements ProgressEstimator.Follower {
 	private int shown;
 	/** The image could not be shown while it was read: that is tried again afterwards. */
 	private boolean showAgain;
+	/** Ends the whole read when the image is closed. */
+	private final StopFlag stop = new StopFlag();
 	/** The plane asked for last, the step to it, and how many such steps there were in a row. */
 	private int last = 1, lastStep, travelled;
 	/** The image, once it is shown, and the name of its file. */
@@ -170,7 +172,7 @@ final class Opening implements ProgressEstimator.Follower {
 			try {
 				whole(ProgressEstimator.followed(this, () -> {
 					if (beforeRead != null) beforeRead.run();
-					return read.get();
+					return stop.during(read);
 				}));
 			}
 			catch (HeapFit.DoesNotFit e) {
@@ -272,6 +274,7 @@ final class Opening implements ProgressEstimator.Follower {
 		state = State.ENDED;
 		early = null;
 		notifyAll();
+		stop.raise();
 		return true;
 	}
 

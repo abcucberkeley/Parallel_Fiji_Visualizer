@@ -729,7 +729,8 @@ public final class HeapFit {
 	 * have failed), stops the others as well. When it stops, every plane made
 	 * is dropped, for the next collection to give back to the rest of Fiji.
 	 *
-	 * @throws DoesNotFit when the heap ran short: no plane is held any more
+	 * @throws DoesNotFit when the heap ran short, or the thread's StopFlag was
+	 * raised: no plane is held any more
 	 */
 	static <T> T[] planes(long z, long planeBytes, IntFunction<T[]> array, IntFunction<T> plane) {
 		final SoftReference<byte[]> canary;
@@ -756,10 +757,16 @@ public final class HeapFit {
 		// the JVM's heap lock, which the allocations take too)
 		final AtomicInteger lookAt = new AtomicInteger();
 		final AtomicBoolean ranShort = new AtomicBoolean();
+		final StopFlag stop = StopFlag.current();
 		final int[] collections = { 0 };
 		final Object wall = new Object();
 		Runnable work = () -> {
 			while (!ranShort.get()) {
+				if (stop != null && stop.isRaised()) {
+					// (not ranShort(), which frees the reserve: other images' allocations would stop with it)
+					ranShort.set(true);
+					break;
+				}
 				int at = next.get();
 				if (at >= n || at < 0) break;
 				if (at >= lookAt.get()) {

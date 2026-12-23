@@ -1,6 +1,7 @@
 package edu.abc.berkeley;
 
 import java.io.File;
+import java.util.List;
 
 import ij.IJ;
 import ij.ImagePlus;
@@ -49,9 +50,14 @@ public class PRZ {
 		boolean forced = Boolean.getBoolean("pfv.forceVirtual");
 		if(early && !forced) {
 			// (see Opening; where it cannot be shown early, nothing has happened yet)
+			List<Object> found = zarr.state();
 			Opening opening = Opening.begin((int)w, (int)h, planeCount, bytesPerPlane, () -> new ParallelVirtualStack(zarr, x0, y0, z0, (int)w, (int)h, (int)d));
 			if(opening != null && opening.open(() -> this.imp = image(f, zarr, x0, y0, z0, w, h, d, null, opening.stack),
-				() -> zarr.read(new long[] { x0, y0, z0, 0, 0 }, new long[] { x1, y1, z1, c, t }, "Reading "+f.getName()), zarr.title)) return;
+				() -> {
+					Object[] planes = zarr.read(new long[] { x0, y0, z0, 0, 0 }, new long[] { x1, y1, z1, c, t }, "Reading "+f.getName());
+					if(!found.equals(zarr.state())) FolderPrefetch.log(TiffImage.changed(zarr.title));
+					return planes;
+				}, zarr.title)) return;
 		}
 		// The heap for the planes, claimed until the image is shown (ImageJ
 		// counts it then): files opened at once count each other's

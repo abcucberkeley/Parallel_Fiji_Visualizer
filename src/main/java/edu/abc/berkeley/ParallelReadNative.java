@@ -1,5 +1,6 @@
 package edu.abc.berkeley;
 
+import java.nio.ByteBuffer;
 import java.util.stream.IntStream;
 
 /**
@@ -54,6 +55,9 @@ public class ParallelReadNative {
 
 	/** The most threads the native reads of the calling thread use. */
 	public static native int threadLimit();
+
+	/** Raises the int in the direct buffer flag, at which reads of threads that have it stop ({@link StopFlag}). */
+	static native void raiseStopFlag(ByteBuffer flag);
 
 	// --- TIFF ---
 	// getTiffInfo describes a file from one open: cpp-tiff's TiffInfo, as a

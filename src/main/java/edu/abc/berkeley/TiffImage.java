@@ -426,6 +426,39 @@ public final class TiffImage {
 		keep(now, file, settled);
 	}
 
+	/**
+	 * Every plane, as {@link #read(long, long, String)}, of an image that is
+	 * shown before it is read (see Opening): its planes come from two reads,
+	 * some long after others. If the file has changed since it was described, a
+	 * line in the Log says so.
+	 *
+	 * @throws IllegalStateException if an ImageJ stack's file has become an
+	 * image of another size, type or layout, as {@link #readBlock}
+	 */
+	Object[] readAll(String what) {
+		Object[] planes = read(0, planes(), what);
+		if (!sameTimes(opened, state())) {
+			if (info[TIFF_IMAGEJ] != 0) checkUnchanged();
+			FolderPrefetch.log(changed(title));
+		}
+		return planes;
+	}
+
+	/** The Log's line for an image whose file changed while it was read. */
+	static String changed(String name) {
+		return name + ": its file changed while it was read, so some of its planes may be from before the change and others from after it; open it again";
+	}
+
+	/**
+	 * Whether a file has the size and the time of its last change of content
+	 * that it had. (Not the other times: they change without the content, as
+	 * when macOS notes on a file that it was dropped on a program.) True if
+	 * either state could not be told: a file that is gone has been read.
+	 */
+	static boolean sameTimes(List<Object> before, List<Object> now) {
+		return before == null || now == null || before.subList(0, 2).equals(now.subList(0, 2));
+	}
+
 	/** {@link #read(long, long)}, showing the progress bar labeled with what. */
 	public Object[] read(long first, long last, String what) {
 		return read(first, last, what, info);

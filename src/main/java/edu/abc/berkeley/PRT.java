@@ -150,7 +150,7 @@ public class PRT {
 			return opening.open(() -> {
 				FileInfo[] info = described.get();
 				return this.imp = image(f, tiff, info != null && info.length > 0 ? info[0] : null, null, opening.stack);
-			}, () -> tiff.read(0, planes, "Reading "+f.getName()), f.getName());
+			}, () -> tiff.readAll("Reading "+f.getName()), f.getName());
 		}
 		finally {
 			tiff.wholeFollows = false;
