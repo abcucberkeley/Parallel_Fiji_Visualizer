@@ -202,7 +202,12 @@ public final class FastDrawing {
 				pieces(own ? 1 : cores, width * height, to8Bits());
 				lutAnimation = true;
 			}
-			return super.createImage();
+			try {
+				return super.createImage();
+			}
+			finally {
+				lutAnimation = false; // (also when the heap runs out in there)
+			}
 		}
 
 		@Override
@@ -249,7 +254,12 @@ public final class FastDrawing {
 				pieces(own ? 1 : cores, width * height, to8Bits());
 				lutAnimation = true;
 			}
-			return super.createImage();
+			try {
+				return super.createImage();
+			}
+			finally {
+				lutAnimation = false; // (also when the heap runs out in there)
+			}
 		}
 
 		@Override
@@ -393,7 +403,7 @@ public final class FastDrawing {
 				b.addSlice(null, p);
 			}
 			ImageProcessor x = null, y = null;
-			for (int step = 0; step < 9; step++) {
+			for (int step = 0; step < 10; step++) {
 				if (step == 0 || step == 2) {
 					x = a.getProcessor(2);
 					y = b.getProcessor(2);
@@ -415,6 +425,7 @@ public final class FastDrawing {
 						case 6: ip.setThreshold(40, 150, ImageProcessor.BLACK_AND_WHITE_LUT); break;
 						case 7: ip.resetThreshold(); break;
 						case 8: ip.invertLut(); break;
+						case 9: ip.setMinAndMax(ip.getMin(), 300); break; // (the maximum alone)
 						default:
 					}
 				}

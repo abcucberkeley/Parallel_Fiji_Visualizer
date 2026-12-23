@@ -78,7 +78,9 @@ TIFF and Zarr images that do not fit in Fiji's memory (**Edit › Options ›
 Memory & Threads**) open as virtual stacks, which read a block of planes at a
 time as they are shown, and read the next block ahead while you scroll or play
 them. For a Zarr the block follows what you do: along z, along time, or the
-channels shown together for a composite. The plugin counts what an image really needs in Java's memory (large
+channels shown together for a composite. Where the slices of a TIFF lie in
+its file is looked up once and again only when the file has changed, so that
+jumps through thousands of slices are fast. The plugin counts what an image really needs in Java's memory (large
 planes can take up to twice their size) beside the images already open, and a
 line in the **Log** window says when an image opens as a virtual stack, and
 why. If memory runs short while an image is being read, it opens as a virtual
@@ -87,7 +89,14 @@ images first, Fiji keeps that memory for the next image instead of giving it
 back to the system, which makes opening one big image after another faster.
 To give it back, close the images and click the status bar of ImageJ's window.
 Virtual stacks are ordinary ImageJ images: macros, Duplicate, ImageJ's own
-Save As and its tools work on them.
+Save As and its tools work on them. If a TIFF that ImageJ saved is
+replaced by one of another size or type while it is open as a virtual stack,
+open it again.
+
+Large planes (131,072 pixels or more, such as 512 × 256) of 8, 16 and 32 bits
+are drawn with every core, pixel for pixel as ImageJ draws them, which makes
+stepping through composites of several channels faster. This holds for images
+opened a moment after the plugin's window has appeared, or later.
 
 8-bit color TIFFs open as RGB images, and 16-bit or float color as one channel
 per color, as ImageJ shows them.

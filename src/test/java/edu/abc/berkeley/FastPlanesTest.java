@@ -114,7 +114,7 @@ public class FastPlanesTest {
 	}
 
 	private static String step(Random r, ImageProcessor[] xy, int bits) {
-		int kind = r.nextInt(14), m = r.nextInt(50), mode = r.nextInt(4);
+		int kind = r.nextInt(15), m = r.nextInt(50), mode = r.nextInt(4);
 		double lo = r.nextInt(3000) - 500, hi = lo + r.nextInt(3000), u = r.nextDouble(), v = r.nextDouble();
 		Object p = kind == 0 ? pixels(r, bits) : null;
 		ColorModel cm = kind == 5 ? lut(r) : null;
@@ -139,6 +139,7 @@ public class FastPlanesTest {
 				case 9: ip.snapshot(); ip.multiply(1.5); if (m > 25) ip.reset(); what = "snapshot"; break;
 				case 10: xy[k] = (ImageProcessor) ip.clone(); what = "clone"; break;
 				case 11: ip.setSnapshotPixels(null); ip.setPixels(ip.getPixels()); what = "the same pixels"; break;
+				case 12: ip.setMinAndMax(ip.getMin(), hi); what = "the maximum alone"; break;
 				default: what = "nothing";
 			}
 		}
@@ -210,6 +211,34 @@ public class FastPlanesTest {
 				assertEquals("the plane before", p[7] & 0xff, seen[k][7] & 0xff);
 			}
 			assertArrayEquals(seen[0], seen[1]);
+		}
+	}
+
+	/** Colors set while ImageJ still draws, which it goes on with in composites after a createImage (see FastDrawing), are gone on with once the loops are compiled. */
+	@Test
+	public void colorsSetBeforeTheLoopsAreCompiled() {
+		Color[] set = { Color.red, Color.green, Color.blue };
+		for (int bits = 8; bits <= 32; bits *= 2) {
+			// (every value from the least to the greatest, so that the colors show)
+			ImageProcessor ramp = new FloatProcessor(W, H);
+			for (int i = 0; i < W * H; i++) ramp.setf(i, i % 256);
+			Object p = (bits == 8 ? ramp.convertToByteProcessor(false) : bits == 16 ? ramp.convertToShort(false) : ramp).getPixels();
+			int[][] seen = new int[2][W * H];
+			for (int k = 0; k < 2; k++) {
+				FastDrawing.compiled = false;
+				ImageStack s = k == 0 ? new ImageStack(W, H, null) : FastPlanes.stack(W, H, null);
+				s.addSlice(null, p);
+				ImageProcessor ip = s.getProcessor(1);
+				for (Color c : set) {
+					ip.setColorModel(LUT.createLutFromColor(c));
+					// (the last is taken by the image alone)
+					if (c == Color.blue) ip.createImage();
+					else ip.updateComposite(seen[k], ImageProcessor.SET_FIRST_CHANNEL);
+				}
+				FastDrawing.compiled = true;
+				ip.updateComposite(seen[k], ImageProcessor.SET_FIRST_CHANNEL);
+			}
+			assertArrayEquals(bits + " bits", seen[0], seen[1]);
 		}
 	}
 
