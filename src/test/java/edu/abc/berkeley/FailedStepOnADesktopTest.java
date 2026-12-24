@@ -19,9 +19,9 @@ import org.junit.runner.Result;
 import org.junit.runner.notification.Failure;
 
 /**
- * Runs FailedStepTest where Java has a display, as on Windows and the Mac, in
+ * Runs FailedStepTest, StepsTest and SlidersTest where Java has a display, as on Windows and the Mac, in
  * a Java of its own without one: its windows are made without their
- * constructors, and would be drawn here. Elsewhere it runs by itself.
+ * constructors, and would be drawn here. Elsewhere they run by themselves.
  */
 public class FailedStepOnADesktopTest {
 	@Rule
@@ -34,7 +34,7 @@ public class FailedStepOnADesktopTest {
 
 	@Test
 	public void failedStepsWithoutTheDisplay() throws Exception {
-		assumeFalse("(FailedStepTest runs by itself)", GraphicsEnvironment.isHeadless());
+		assumeFalse("(they run by themselves)", GraphicsEnvironment.isHeadless());
 		File java = new File(System.getProperty("java.home"), "bin/java.exe");
 		if (!java.exists()) java = new File(System.getProperty("java.home"), "bin/java");
 		String natives = System.getProperty("pfv.natives.dir");
@@ -52,10 +52,10 @@ public class FailedStepOnADesktopTest {
 	/** That Java's program: exits with 0 only if every test ran and passed. */
 	public static final class Run {
 		public static void main(String[] args) {
-			Result r = new JUnitCore().run(FailedStepTest.class);
+			Result r = new JUnitCore().run(FailedStepTest.class, StepsTest.class, SlidersTest.class);
 			for (Failure f : r.getFailures()) System.out.println(f.getTestHeader() + ": " + f.getTrace());
 			System.out.println(r.getRunCount() + " run, " + r.getFailureCount() + " failed, " + r.getAssumptionFailureCount() + " skipped");
-			System.exit(r.wasSuccessful() && r.getRunCount() >= 10 && r.getAssumptionFailureCount() == 0 ? 0 : 1);
+			System.exit(r.wasSuccessful() && r.getRunCount() >= 35 && r.getAssumptionFailureCount() == 0 ? 0 : 1);
 		}
 	}
 }

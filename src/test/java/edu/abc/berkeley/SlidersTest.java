@@ -22,6 +22,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import ij.CompositeImage;
 import ij.IJ;
 import ij.ImagePlus;
 import ij.Menus;
@@ -35,7 +36,8 @@ import ij.process.ShortProcessor;
 /**
  * Random movements of an image's sliders while it is read (Opening) and as that
  * ends, beside the wheel, a script and commands: when all has come to rest, the
- * plane shown is the slice's, and channel, slice, frame and the sliders say so.
+ * plane shown is the slice's, and channel, slice, frame and the sliders say so
+ * (StepsTest has the single meetings).
  * In FailedStepTest's window, which needs no display.
  */
 public class SlidersTest {
@@ -57,16 +59,36 @@ public class SlidersTest {
 		Hashtable<?, ?> commands = FailedStepTest.keys();
 		try {
 			String[] files = files(tmp.getRoot());
+			List<String> misses = new ArrayList<String>(), sliders = new ArrayList<String>();
+			for (int seed = 0; seed < 300; seed++) {
+				String miss = new Round(seed, 8, true, false).run(files);
+				if (miss != null) (miss.startsWith("slider, beside others;") ? sliders : misses).add(miss);
+			}
+			assertEquals("[]", misses.toString());
+			// (when a script and the user step at once a slider can stand elsewhere than the image
+			// until the next step, in about 2 rounds of 100. In ImageJ alone too, in 5)
+			assertTrue(sliders.size() + " of 300: " + sliders, sliders.size() <= 15);
+		}
+		finally {
+			FailedStepTest.set(Menus.class, null, "pluginsTable", commands);
+			HeldOpening.asOutsideTests();
+		}
+	}
+
+	/** The same beside commands on the event thread that lock the image, go through slices and go back. */
+	@Test
+	public void movedBesideCommands() throws Exception {
+		assumeTrue("(see FailedStepTest)", GraphicsEnvironment.isHeadless() && IJ.getInstance() == null);
+		try {
+			String[] files = files(tmp.getRoot());
 			List<String> misses = new ArrayList<String>();
 			for (int seed = 0; seed < 300; seed++) {
-				String miss = new Round(seed, 8, true).run(files);
-				// (ImageJ itself lets a script and the sliders set the position at the same time: beside others only the plane has to be right)
-				if (miss != null && !miss.matches("(position|slider), beside others;.*")) misses.add(miss);
+				String miss = new Round(seed, 8, true, true).run(files);
+				if (miss != null) misses.add(miss);
 			}
 			assertEquals("[]", misses.toString());
 		}
 		finally {
-			FailedStepTest.set(Menus.class, null, "pluginsTable", commands);
 			HeldOpening.asOutsideTests();
 		}
 	}
@@ -105,7 +127,7 @@ public class SlidersTest {
 				FailedStepTest.until(() -> o.imp.getCurrentSlice() == n);
 				Thread sliders = (Thread) FailedStepTest.field(StackWindow.class, "thread").get(window[0]);
 				Thread.sleep(50);
-				assertTrue(what, FailedStepTest.until(() -> sliders.getState() == Thread.State.WAITING && !FailedStepTest.steps(sliders)));
+				assertTrue(what, FailedStepTest.until(() -> sliders.getState() == Thread.State.WAITING && !FailedStepTest.steps(sliders) && !FailedStepTest.goes()));
 				assertEquals(what, n + ", plane " + n + ", position " + n + ", slider " + to, o.imp.getCurrentSlice() + ", plane " + (HeldOpening.id(o.imp.getProcessor()) + 1)
 					+ ", position " + o.imp.getStackIndex(o.imp.getChannel(), o.imp.getSlice(), o.imp.getFrame()) + ", slider " + s.getValue());
 				Opening.beforePlane = null;
@@ -126,7 +148,7 @@ public class SlidersTest {
 		CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
 		try {
 			StackWindow[] window = { null };
-			HeldOpening o = new HeldOpening(files(tmp.getRoot())[0], null, i -> window[0] = Round.shown(i));
+			HeldOpening o = new HeldOpening(files(tmp.getRoot())[2], null, i -> window[0] = Round.shown(i));
 			Opening.beforePlane = () -> {
 				asked.countDown();
 				OpeningWindowTest.InWindows.await(free);
@@ -148,7 +170,7 @@ public class SlidersTest {
 			}).get(20, TimeUnit.SECONDS);
 			free.countDown();
 			Thread sliders = (Thread) FailedStepTest.field(StackWindow.class, "thread").get(window[0]);
-			assertTrue(FailedStepTest.until(() -> sliders.getState() == Thread.State.WAITING && !FailedStepTest.steps(sliders)));
+			assertTrue(FailedStepTest.until(() -> sliders.getState() == Thread.State.WAITING && !FailedStepTest.steps(sliders) && !FailedStepTest.goes()));
 			assertEquals("1, plane 1", o.imp.getCurrentSlice() + ", plane " + (HeldOpening.id(o.imp.getProcessor()) + 1));
 			Opening.beforePlane = null;
 			o.go();
@@ -161,7 +183,7 @@ public class SlidersTest {
 		}
 	}
 
-	/** For long runs: a folder, "ours" or "ImageJ" (alone, over a slow virtual stack), seconds, the first seed, the longest wait for a plane in ms. */
+	/** For long runs: a folder, "ours" or "ImageJ" (alone, over a slow virtual stack), seconds, the first seed, the longest wait for a plane in ms, and "commands" for those in place of the wheel and scripts. */
 	public static void main(String[] args) throws Exception {
 		FailedStepTest.keys();
 		new File(args[0]).mkdirs();
@@ -171,7 +193,7 @@ public class SlidersTest {
 		Map<String, Integer> kinds = new TreeMap<String, Integer>();
 		int rounds = 0;
 		for (; System.nanoTime() < end; rounds++, seed++) {
-			String miss = new Round(seed, Integer.parseInt(args[4]), ours).run(files);
+			String miss = new Round(seed, Integer.parseInt(args[4]), ours, args.length > 5).run(files);
 			if (miss == null) continue;
 			String kind = miss.substring(0, miss.indexOf(';'));
 			if (kinds.merge(kind, 1, Integer::sum) <= 5) System.out.println("MISS " + miss);
@@ -187,6 +209,11 @@ public class SlidersTest {
 			ImagePlus imp = HeldOpening.made(s[0] * s[1] * s[2], 16, 12);
 			imp.setDimensions(s[0], s[1], s[2]);
 			imp.setOpenAsHyperStack(k != 1);
+			// (one of them shows its channels together, one a channel at a time)
+			if (k == 0 || k == 3) {
+				imp = new CompositeImage(imp, k == 0 ? IJ.COMPOSITE : IJ.COLOR);
+				imp.setOpenAsHyperStack(true);
+			}
 			files[k] = new File(dir, "sliders" + k + ".tif").getPath();
 			new FileSaver(imp).saveAsTiffStack(files[k]);
 		}
@@ -198,7 +225,7 @@ public class SlidersTest {
 		private final long seed;
 		private final Random random;
 		private final int slowest;
-		private final boolean ours;
+		private final boolean ours, commands;
 		private final StringBuffer did = new StringBuffer();
 		private ImagePlus imp;
 		private StackWindow window;
@@ -206,19 +233,17 @@ public class SlidersTest {
 		private int[] shape;
 		/** Where the user moved each slider last. */
 		private final int[] let = { 1, 1, 1 };
-		private boolean locks;
-		/** The slider's last movement came while its thread was in no step. */
-		private boolean between;
-		/** ... or, in a plain stack, led to the slice shown: ImageJ leaves that out, although a step is under way. */
-		private boolean leftOut;
+		/** What the window got of the sliders' movements: the slider's place, what its thread was at, and the slice that ImageJ noted for it. */
+		private final StringBuffer events = new StringBuffer();
 
-		Round(long seed, int slowest, boolean ours) {
+		Round(long seed, int slowest, boolean ours, boolean commands) {
 			this.seed = seed;
 			// (the first numbers of neighbouring seeds are alike)
 			random = new Random(seed * 0x9E3779B97F4A7C15L);
 			random.nextInt();
 			this.slowest = slowest;
 			this.ours = ours;
+			this.commands = commands;
 		}
 
 		/** What is wrong at the end, or null. */
@@ -304,7 +329,7 @@ public class SlidersTest {
 					did.append(" ends");
 					all.add(HeldOpening.later(held::go));
 				}
-				int what = others ? random.nextInt(8) : 7;
+				int what = !others ? 7 : !commands ? random.nextInt(8) : random.nextInt(3) == 0 ? 3 : 7; // (4 to 7: the slider)
 				if (what == 0) {
 					int by = random.nextBoolean() ? 1 : -1;
 					did.append(" wheel" + by);
@@ -321,7 +346,6 @@ public class SlidersTest {
 				else if (what == 2) {
 					int ms = random.nextInt(2 * slowest + 1);
 					did.append(" lock" + ms);
-					locks = true;
 					all.add(HeldOpening.later(() -> {
 						boolean[] locked = { false };
 						EventQueue.invokeAndWait(() -> locked[0] = imp.lockSilently());
@@ -331,6 +355,7 @@ public class SlidersTest {
 						return null;
 					}));
 				}
+				else if (what == 3 && commands) command();
 				else {
 					slide();
 					if (random.nextInt(4) == 0) slide();
@@ -339,12 +364,27 @@ public class SlidersTest {
 				if (random.nextInt(3) > 0) sleep(random.nextInt(slowest + 1));
 			}
 			if (later) {
-				String miss = rests(all, sliderLast && !others, false);
+				String miss = rests(all, sliderLast && (!others || commands), false);
 				if (miss != null) return miss;
 				did.append(" ends");
 				all.add(HeldOpening.later(held::go));
 			}
-			return rests(all, sliderLast && !others, ends.equals("failed"));
+			return rests(all, sliderLast && (!others || commands), ends.equals("failed"));
+		}
+
+		/** A command on the event thread goes to two slices and back, with the image locked. */
+		private void command() throws Exception {
+			int ms = random.nextInt(2 * slowest + 1), first = 1 + random.nextInt(imp.getStackSize()), then = 1 + random.nextInt(imp.getStackSize());
+			did.append(" command" + ms + "/" + first + "/" + then);
+			EventQueue.invokeAndWait(() -> {
+				if (!imp.lockSilently()) return;
+				int now = imp.getCurrentSlice();
+				imp.setSlice(first);
+				sleep(ms);
+				imp.setSlice(then);
+				imp.setSlice(now);
+				imp.unlock();
+			});
 		}
 
 		/** A slider is moved: anywhere, by one, or back to where the image is. */
@@ -360,9 +400,8 @@ public class SlidersTest {
 				if (imp.isLocked()) did.append("(locked)");
 				else if (to >= 1 && to <= s.getMaximum() - 1 && to != s.getValue()) {
 					let[moved] = to;
-					boolean before = FailedStepTest.steps(sliders);
+					events.append(" " + AXES.charAt(moved) + s.getValue() + ">" + to + " (" + (FailedStepTest.steps(sliders) ? "in a step" : sliders.getState()));
 					moved(s, to);
-					between = !before || !FailedStepTest.steps(sliders);
 				}
 			});
 		}
@@ -370,7 +409,7 @@ public class SlidersTest {
 		private void moved(ScrollbarWithLabel s, int to) {
 			try {
 				FailedStepTest.moved(window, s, to);
-				leftOut = !imp.isDisplayedHyperStack() && FailedStepTest.field(StackWindow.class, "slice").getInt(window) != to;
+				events.append(", noted " + FailedStepTest.field(StackWindow.class, "slice").getInt(window) + ")");
 			}
 			catch (Exception e) {
 				throw new RuntimeException(e);
@@ -398,18 +437,14 @@ public class SlidersTest {
 			int slid = (stand[2] - 1) * shape[0] * shape[1] + (stand[1] - 1) * shape[0] + stand[0];
 			if (!sliders.isAlive()) return "the sliders' thread ended; seed " + seed + ", " + did;
 			int moved = (let[2] - 1) * shape[0] * shape[1] + (let[1] - 1) * shape[0] + let[0];
-			// (ImageJ's window notes where the sliders are, and only then finds the image locked and does not go there)
-			boolean refused = locks && plane == n && at == slid;
-			// (the last movement came in the microseconds when its thread was on its way to its wait or to the next step: ImageJ can forget it)
 			int forgotten = FailedStepTest.field(StackWindow.class, "slice").getInt(window);
-			String kind = plane != n ? "plane" : refused || between && at == n ? null : at != n ? "position" : slid != n ? "slider" : slidersOnly && moved != n && !leftOut ? "not where it was let go" : null;
-			return kind == null ? null : kind + (slidersOnly ? "" : ", beside others") + "; seed " + seed + ", " + did + ": slice " + n + ", plane " + plane + ", position " + at + ", sliders " + slid + ", still to go to " + forgotten;
+			String kind = plane != n ? "plane" : at != n ? "position" : slid != n ? "slider" : slidersOnly && moved != n ? "not where it was let go" : null;
+			return kind == null ? null : kind + (slidersOnly ? "" : ", beside others") + "; seed " + seed + ", " + did + ": slice " + n + ", plane " + plane + ", position " + at + ", sliders " + slid + ", still to go to " + forgotten + "; the sliders' events" + events;
 		}
 
 		private boolean goesOn() {
 			if (sliders.isAlive() && (sliders.getState() != Thread.State.WAITING || FailedStepTest.steps(sliders))) return true;
-			for (Thread t : Thread.getAllStackTraces().keySet()) if (t.getName().equals("PFV wheel")) return true;
-			return false;
+			return FailedStepTest.goes();
 		}
 
 		private static void sleep(long ms) {

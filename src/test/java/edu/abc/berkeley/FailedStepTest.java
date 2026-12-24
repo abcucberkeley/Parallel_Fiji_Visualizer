@@ -256,10 +256,20 @@ public class FailedStepTest {
 		return false;
 	}
 
+	/** Whether the image's own thread goes to where the window's slider or wheel leads. */
+	static boolean goes() {
+		for (Thread t : Thread.getAllStackTraces().keySet()) if (t.getName().equals("PFV wheel")) return true;
+		return false;
+	}
+
 	private void settle() throws Exception {
 		Field next = field(StackWindow.class, "slice");
-		assertTrue("the slider's thread is not through", until(() -> !slider.isAlive() || (next.getInt(window) == 0 && slider.getState() == Thread.State.WAITING && !steps(slider))));
-		for (int k = 0; k < 3; k++) EventQueue.invokeAndWait(() -> {});
+		assertTrue("the slider's thread is not through", until(() -> !slider.isAlive() || (next.getInt(window) == 0 && slider.getState() == Thread.State.WAITING && !steps(slider)) && !goes()));
+		for (int k = 0; k < 3; k++) {
+			// (the wheel's step begins on the event thread)
+			EventQueue.invokeAndWait(() -> {});
+			assertTrue("the step is not through", until(() -> !goes()));
+		}
 	}
 
 	/** A tick of the wheel over the window, down or up, as Java hands it to ImageJ's window. */
@@ -510,7 +520,7 @@ public class FailedStepTest {
 		drag('z', 30);
 		assertEquals("the slider, the same cause: " + said, 1, messages());
 		assertEquals("exceptions: " + ended, 2, ended.size());
-		assertFalse("(ImageJ's thread ends as before)", slider.isAlive());
+		assertTrue("the slider's thread goes on", slider.isAlive());
 		assertTrue(f.delete());
 		wheel(1);
 		assertTold("another cause", 2, "or its disk cannot be reached", 3);

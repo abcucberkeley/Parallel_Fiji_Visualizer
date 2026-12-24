@@ -578,7 +578,7 @@ public class OpeningWindowTest {
 					imp.setSlice(9);
 				}
 			});
-			EventQueue.invokeAndWait(() -> ((Opening.Shown) imp).wheel(between[0], null));
+			EventQueue.invokeAndWait(() -> ((Opening.Shown) imp).wheel(between[0], new MouseWheelEvent(between[0], MouseEvent.MOUSE_WHEEL, 0, 0, 1, 1, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 1, 1)));
 			check("the slice", 8, reaches(imp, 9));
 			for (int k = 0; wheelGoes() && k < 500; k++) sleep(10);
 			check("the position", 9, imp.getSlice());
@@ -590,21 +590,12 @@ public class OpeningWindowTest {
 				public void mouseWheelMoved(MouseWheelEvent e) {
 					o.go();
 					check("the read is over", false, Opening.isRead(imp));
-					// (a command has the image's lock, for which the event thread, with the window's, must not wait)
-					CountDownLatch has = new CountDownLatch(1), free = new CountDownLatch(1);
-					later(() -> {
-						synchronized (imp) {
-							has.countDown();
-							check("the event thread goes on", true, free.await(5, TimeUnit.SECONDS));
-						}
-						return null;
-					});
-					await(has);
+					// (it has the image's lock before the window's, as commands do)
+					check("the image's lock", true, Thread.holdsLock(imp));
 					imp.setSlice(12);
-					free.countDown();
 				}
 			});
-			EventQueue.invokeAndWait(() -> ((Opening.Shown) imp).wheel(ends[0], null));
+			EventQueue.invokeAndWait(() -> ((Opening.Shown) imp).wheel(ends[0], new MouseWheelEvent(ends[0], MouseEvent.MOUSE_WHEEL, 0, 0, 1, 1, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 1, 1)));
 			check("the slice", 11, reaches(imp, 12));
 			o.close();
 		}
@@ -646,26 +637,33 @@ public class OpeningWindowTest {
 				});
 				else imp.unlock();
 				Opening.beforePlane = null;
+				for (int k = 0; wheelGoes() && k < 500; k++) sleep(10);
 				tick(imp, 1);
 				settle();
-				check("the next tick", onEventThread ? 2 : 3, imp.getCurrentSlice());
+				for (int k = 0; wheelGoes() && k < 500; k++) sleep(10);
+				check("the next tick", 3, imp.getCurrentSlice());
 				o.close();
 			}
 			// The command comes between ImageJ's look whether the image is locked and the step
 			HeldOpening o = held();
 			ImagePlus imp = o.imp;
+			Future<?>[] locked = { null };
 			StackWindow[] between = { null };
 			EventQueue.invokeAndWait(() -> between[0] = new StackWindow(imp) {
 				@Override
 				public void mouseWheelMoved(MouseWheelEvent e) {
-					check("the command", true, within(later(() -> imp.lock()), 5000));
+					locked[0] = later(() -> imp.lock());
+					// (the event thread has the image's lock: the command waits, and then for the tick)
+					check("the command waits", WAITS, within(locked[0], 200));
 					setPosition(1, 9, 1); // (notes the position, and then makes the step)
 				}
 			});
-			EventQueue.invokeAndWait(() -> ((Opening.Shown) imp).wheel(between[0], null));
+			EventQueue.invokeAndWait(() -> ((Opening.Shown) imp).wheel(between[0], new MouseWheelEvent(between[0], MouseEvent.MOUSE_WHEEL, 0, 0, 1, 1, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 1, 1)));
 			for (int k = 0; wheelGoes() && k < 500; k++) sleep(10);
 			check("a hyperstack", true, imp.isDisplayedHyperStack());
-			check("a tick that a command overtook", "1 1 1 at 1", imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + " at " + imp.getCurrentSlice());
+			check("the command", true, within(locked[0], 5000));
+			String at = imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + " at " + imp.getCurrentSlice();
+			check("a tick and a command: " + at, true, at.equals("1 1 1 at 1") || at.equals("1 9 1 at 9"));
 			imp.unlock();
 			o.go();
 			o.close();
@@ -738,10 +736,10 @@ public class OpeningWindowTest {
 			return t;
 		}
 
-		/** Whether the image has let go of its Steps, as it does with the last one after the read. */
+		/** Whether the image has let go of what read it, as it does at the read's end. */
 		private static void letsGo(String what, ImagePlus imp) {
-			for (int k = 0; in(imp.getClass(), imp, "steps") != null && k < 500; k++) sleep(10);
-			check(what + ", its Steps", null, in(imp.getClass(), imp, "steps"));
+			for (int k = 0; in(Opening.Steps.class, in(imp.getClass(), imp, "steps"), "opening") != null && k < 500; k++) sleep(10);
+			check(what + ", what read it", null, in(Opening.Steps.class, in(imp.getClass(), imp, "steps"), "opening"));
 		}
 
 		private static void getsTo(ImagePlus imp, int n) throws Exception {
@@ -772,8 +770,8 @@ public class OpeningWindowTest {
 			ImagePlus.addImageListener(listener);
 			Semaphore asked = new Semaphore(0), free = new Semaphore(0);
 			Opening.beforePlane = () -> {
-				if (Thread.currentThread() != sliders) return;
-				if (sliders.isInterrupted()) interrupted.add("a read");
+				if (!Thread.currentThread().getName().equals("PFV wheel")) return;
+				if (Thread.currentThread().isInterrupted()) interrupted.add("a read");
 				asked.release();
 				free.acquireUninterruptibly();
 			};

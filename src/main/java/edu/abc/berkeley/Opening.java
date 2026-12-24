@@ -44,8 +44,8 @@ import ij.process.ImageStatistics;
  * <p>
  * Nothing may hang. The thread that opens the image waits neither for the event
  * thread nor for the image's lock; every wait looks whether that thread still
- * lives; and the steps through the image wait before they take the image's lock,
- * not with it.
+ * lives; and a step through the image waits for its plane before it takes the
+ * image's lock, but where its caller has that already or is the event thread.
  * <p>
  * No step may change the slice of an image that a command has: see {@link Steps}.
  */
@@ -450,13 +450,6 @@ final class Opening implements ProgressEstimator.Follower {
 		}
 	}
 
-	/** Whether count planes from n on are there. */
-	private synchronized boolean has(int n, int count) {
-		for (int i = n; i < n + count; i++)
-			if (stack.at(i) == null) return false;
-		return true;
-	}
-
 	// --- What the user sees of the read ---
 
 	/**
@@ -684,12 +677,12 @@ final class Opening implements ProgressEstimator.Follower {
 		return false;
 	}
 
-	/** ImageJ's image, or its composite, being opened. Once it is read, it is what its superclass is. */
+	/** ImageJ's image, or its composite, that opened this way. Without Steps (opened as without this) it is what its superclass is. */
 	interface Shown {
 		/** Its stack, whether it is complete or not. */
 		ImageStack raw();
 
-		/** From now on opening reads it; null: it has been read, and no step is under way any more. */
+		/** From now on opening reads it, and its steps are made by what this returns, also after the read. */
 		Steps steps(Opening opening);
 
 		/** The mouse wheel over its window. */
@@ -697,6 +690,11 @@ final class Opening implements ProgressEstimator.Follower {
 
 		/** Whether its planes are still being read. */
 		boolean isRead();
+
+		/** ImagePlus's getCurrentSlice and updatePosition: the slice shown, and where channel, slice and frame are noted. */
+		int shown();
+
+		void at(int[] position);
 	}
 
 	/** The image with the title and the stack, numbered in turn. */
@@ -721,18 +719,18 @@ final class Opening implements ProgressEstimator.Follower {
 
 		@Override
 		public Steps steps(Opening opening) {
-			return steps = opening == null ? null : new Steps(this, opening, super::setSlice);
+			return steps = new Steps(this, opening, super::setSlice);
 		}
 
 		@Override
 		public void wheel(StackWindow window, MouseWheelEvent e) {
-			Steps.wheel(steps, this, window, e);
+			steps.wheel(window, e);
 		}
 
 		@Override
 		public boolean isRead() {
 			Steps s = steps;
-			return s != null && !s.over;
+			return s != null && s.opening != null;
 		}
 
 		@Override
@@ -756,12 +754,35 @@ final class Opening implements ProgressEstimator.Follower {
 		// (synchronized in ImagePlus, but these wait before they take the lock)
 		@Override
 		public boolean lock() {
-			return Steps.lock(steps, super::lock);
+			Steps.await(steps);
+			return super.lock();
 		}
 
 		@Override
 		public boolean lockSilently() {
-			return Steps.lock(steps, super::lockSilently);
+			Steps.await(steps);
+			return super.lockSilently();
+		}
+
+		@Override
+		public boolean isLocked() {
+			// (a slider moved under a command: that step is made once the image is unlocked)
+			return super.isLocked() && !(steps != null && Steps.isSliders());
+		}
+
+		@Override
+		public int shown() {
+			return super.getCurrentSlice();
+		}
+
+		@Override
+		public void at(int[] p) {
+			super.updatePosition(p[0], p[1], p[2]);
+		}
+
+		@Override
+		public void updatePosition(int c, int z, int t) {
+			if (!Steps.notesAhead(steps, c, z, t)) super.updatePosition(c, z, t);
 		}
 
 		@Override
@@ -798,36 +819,33 @@ final class Opening implements ProgressEstimator.Follower {
 
 		@Override
 		public void setSlice(int n) {
-			Steps.slide(this, n, slice -> {
-				Steps s = steps;
-				if (s == null || !s.to(slice)) super.setSlice(slice);
-			});
+			Steps s = steps;
+			if (s == null) super.setSlice(n);
+			else s.to(n);
 		}
 
 		@Override
 		public int getCurrentSlice() {
-			if (Steps.asksInVain(steps)) return 0;
-			int n = Steps.ahead(steps);
-			return n > 0 ? n : super.getCurrentSlice();
+			int n = Steps.told(steps);
+			return n < 0 ? super.getCurrentSlice() : n;
 		}
 
-		// (for the wheel's next tick, as getCurrentSlice)
 		@Override
 		public int getChannel() {
-			int n = Steps.ahead(steps, 0);
-			return n > 0 ? n : super.getChannel();
+			int n = Steps.told(steps, 0);
+			return n < 0 ? super.getChannel() : n;
 		}
 
 		@Override
 		public int getSlice() {
-			int n = Steps.ahead(steps, 1);
-			return n > 0 ? n : super.getSlice();
+			int n = Steps.told(steps, 1);
+			return n < 0 ? super.getSlice() : n;
 		}
 
 		@Override
 		public int getFrame() {
-			int n = Steps.ahead(steps, 2);
-			return n > 0 ? n : super.getFrame();
+			int n = Steps.told(steps, 2);
+			return n < 0 ? super.getFrame() : n;
 		}
 
 		@Override
@@ -865,18 +883,18 @@ final class Opening implements ProgressEstimator.Follower {
 
 		@Override
 		public Steps steps(Opening opening) {
-			return steps = opening == null ? null : new Steps(this, opening, super::setSlice);
+			return steps = new Steps(this, opening, super::setSlice);
 		}
 
 		@Override
 		public void wheel(StackWindow window, MouseWheelEvent e) {
-			Steps.wheel(steps, this, window, e);
+			steps.wheel(window, e);
 		}
 
 		@Override
 		public boolean isRead() {
 			Steps s = steps;
-			return s != null && !s.over;
+			return s != null && s.opening != null;
 		}
 
 		@Override
@@ -911,12 +929,35 @@ final class Opening implements ProgressEstimator.Follower {
 
 		@Override
 		public boolean lock() {
-			return Steps.lock(steps, super::lock);
+			Steps.await(steps);
+			return super.lock();
 		}
 
 		@Override
 		public boolean lockSilently() {
-			return Steps.lock(steps, super::lockSilently);
+			Steps.await(steps);
+			return super.lockSilently();
+		}
+
+		@Override
+		public boolean isLocked() {
+			// (a slider moved under a command: that step is made once the image is unlocked)
+			return super.isLocked() && !(steps != null && Steps.isSliders());
+		}
+
+		@Override
+		public int shown() {
+			return super.getCurrentSlice();
+		}
+
+		@Override
+		public void at(int[] p) {
+			super.updatePosition(p[0], p[1], p[2]);
+		}
+
+		@Override
+		public void updatePosition(int c, int z, int t) {
+			if (!Steps.notesAhead(steps, c, z, t)) super.updatePosition(c, z, t);
 		}
 
 		@Override
@@ -953,36 +994,33 @@ final class Opening implements ProgressEstimator.Follower {
 
 		@Override
 		public void setSlice(int n) {
-			Steps.slide(this, n, slice -> {
-				Steps s = steps;
-				if (s == null || !s.to(slice)) super.setSlice(slice);
-			});
+			Steps s = steps;
+			if (s == null) super.setSlice(n);
+			else s.to(n);
 		}
 
 		@Override
 		public int getCurrentSlice() {
-			if (Steps.asksInVain(steps)) return 0;
-			int n = Steps.ahead(steps);
-			return n > 0 ? n : super.getCurrentSlice();
+			int n = Steps.told(steps);
+			return n < 0 ? super.getCurrentSlice() : n;
 		}
 
-		// (for the wheel's next tick, as getCurrentSlice)
 		@Override
 		public int getChannel() {
-			int n = Steps.ahead(steps, 0);
-			return n > 0 ? n : super.getChannel();
+			int n = Steps.told(steps, 0);
+			return n < 0 ? super.getChannel() : n;
 		}
 
 		@Override
 		public int getSlice() {
-			int n = Steps.ahead(steps, 1);
-			return n > 0 ? n : super.getSlice();
+			int n = Steps.told(steps, 1);
+			return n < 0 ? super.getSlice() : n;
 		}
 
 		@Override
 		public int getFrame() {
-			int n = Steps.ahead(steps, 2);
-			return n > 0 ? n : super.getFrame();
+			int n = Steps.told(steps, 2);
+			return n < 0 ? super.getFrame() : n;
 		}
 
 		@Override
@@ -1007,7 +1045,7 @@ final class Opening implements ProgressEstimator.Follower {
 		@Override
 		public void updateImage() {
 			Steps s = steps;
-			if (s == null || s.draws(img != null)) super.updateImage();
+			if (s == null || s.draws()) super.updateImage();
 		}
 	}
 
@@ -1015,58 +1053,44 @@ final class Opening implements ProgressEstimator.Follower {
 
 	/**
 	 * The steps through an image that is being read. ImageJ's setSlice holds the
-	 * image's lock while it gets the plane's pixels, and by then is at the new
-	 * slice: closing the window, and drawing a composite, would wait for the
-	 * lock on the event thread, and a read that failed would leave the pixels of
-	 * the slice before at the new one. So the planes are waited for first, and
-	 * the step is made with them there.
+	 * image's lock while it gets the plane's pixels: closing the window, and drawing,
+	 * would wait for that on the event thread. So the planes are read first, and the
+	 * step is made with them there. Until then the image is, for everybody, at the
+	 * slice it shows: slice, channel, slice and frame, and pixels change together.
 	 * <p>
-	 * That is later than ImageJ makes it, and it may not come under a command: it
-	 * would put another plane's pixels into the processor the command works on.
-	 * So whoever locks the image, or asks for its processor, stack or slice,
-	 * first waits for the steps under way, also for those that outlast the read.
-	 * A caller that cannot wait (the event thread; one that has the image's or
-	 * the window's monitor, which the step needs) locks it at once, and the
-	 * steps under way are refused: the wheel's, whose next tick comes, and the
-	 * event thread's are given up; a script's, which goes on as if its slice were
-	 * there, and the slider's or a key's are made once the image is unlocked.
+	 * There are two kinds. The window's (its sliders, the wheel) are one target, the
+	 * newest: a thread of ours goes there, past what is no longer wanted, once no
+	 * command has the image. Everybody else's setSlice returns when its step is made,
+	 * one at a time; it takes the target back, as a script goes on with its slice.
+	 * (Not so a step of a command that has the image: those come before the steps
+	 * that wait.) Who cannot wait makes its step as ImageJ does, holding the image's
+	 * lock.
 	 * <p>
-	 * The waits end. A step under way waits for its plane, by its own read of it
-	 * (also after the whole read has ended), and for no command. One that waits
-	 * for the unlock is not under way, so nobody here waits for it. A circle needs
-	 * a command that locks the image while the step is under way, and then wants
-	 * something else that the script holds: another image's lock, a monitor, its
-	 * end. Closing the image ends the waits for the unlock, and those for steps
-	 * too unless a command has the image: then they last as long as the step's
-	 * own read.
+	 * Whoever locks the image or asks where it is waits for the steps that are to
+	 * come, unless a command has the image, for whose end they wait themselves; and
+	 * but for who made the last step, and goes on with its slice.
 	 */
 	static final class Steps implements Runnable {
 		private final ImagePlus imp;
-		private final Opening opening;
+		/** What reads it, or null once it is read. */
+		private volatile Opening opening;
 		/** ImageJ's setSlice. */
 		private final IntConsumer set;
-		/** Steps begun and not made yet, and those of them being made (guarded by this). */
-		private int underWay, making;
-		/** Steps refused that wait for the unlock: the image keeps this until they are over (guarded by this). */
-		private int waiting;
-		/** The steps asked for so far, where the last of them leads, and the latest that was made (guarded by this). */
-		private int asked, leads, latest;
-		/** How often the image has been locked, and that as the wheel's last tick began (guarded by this). */
-		private int locks, locksAtTick;
-		/** The read is over. */
-		volatile boolean over;
-		/** ... and so are the steps: the image has let go of this (guarded by this). */
-		private boolean gone;
+		// (written with the image's lock)
+		/** The slice the window's steps are to go to, or 0, and the thread that goes there, or null. */
+		private volatile int target;
+		private volatile Thread goes;
+		/** The slice that another's step under way leads to, or 0, and whose is or was the last. */
+		private volatile int leads;
+		private volatile Thread stepper;
+		/** The thread of the window's sliders, once it has asked for a step. */
+		private volatile Thread sliders;
+		/** The slice that thread has noted for the step it asks for next (its own). */
+		private int noted;
+		/** Whether the event thread is in ImageJ's code for the wheel (its own). */
+		private boolean inWheel;
 		/** The image is flushed. */
 		private volatile boolean closed;
-		/** The wheel's thread, or null, and the slice it goes to (guarded by this). */
-		private Thread goes;
-		private int target;
-		/** How often the image had been locked as the tick to it began. */
-		private int targetLocks;
-		private int targetAsked;
-		/** Whether the event thread is in ImageJ's code for the wheel (guarded by this). */
-		private boolean inWheel;
 		/** Whether ImageJ saves the image, which then outlives its window. */
 		volatile boolean ignoresFlush;
 
@@ -1078,129 +1102,246 @@ final class Opening implements ProgressEstimator.Follower {
 
 		/** Waits for the planes shown at slice n: every channel's of a composite. */
 		private void fetch(int n) {
+			Opening o = opening;
+			if (o == null || !isIn(n)) return;
 			int c = channels(), first = n - (n - 1) % c;
-			for (int i = first; i < first + c; i++) opening.fetch(imp, i);
+			for (int i = first; i < first + c; i++) o.fetch(imp, i);
 		}
 
 		private int channels() {
 			return imp.getDisplayMode() == IJ.COMPOSITE ? imp.getNChannels() : 1;
 		}
 
-		/** setSlice(n), or false if ImageJ's is to make it: the steps are over. On a closed image it does nothing, as ImageJ's. */
-		boolean to(int n) {
-			// (the window notes channel, slice and frame before it calls this; a script's setSlice leaves them)
-			// (asked once, as a command can take the window away while the step waits)
-			boolean noted = hasPosition() && imp.getStackIndex(imp.getC(), imp.getZ(), imp.getT()) == n;
-			int number;
-			synchronized (this) {
-				number = ++asked;
-				leads = n;
-			}
-			for (boolean again = false;;) {
-				int before;
-				synchronized (this) {
-					// (looked at with the count of the locks: a lock from here on refuses it once more)
-					if (again) {
-						awaitUnlock();
-						waiting--;
-						// (a command may go on with a closed image)
-						if (isClosed()) {
-							letGo();
-							return true;
-						}
-					}
-					if (gone) return false;
-					if (EventQueue.isDispatchThread() && inWheel) {
-						later(n, number);
-						return true;
-					}
-					before = locks;
-					underWay++;
-				}
-				again = false;
-				try {
-					again = !to(n, number, noted, before) && !isClosed() && !hasWhatCommandsNeed();
-				}
-				finally {
-					synchronized (this) {
-						if (again) waiting++;
-						ended();
-					}
-				}
-				if (!again) return true;
-			}
+		private boolean isIn(int n) {
+			return n >= 1 && n <= imp.getStackSize();
 		}
 
-		/**
-		 * setSlice(n) by step; on the thread of the window's sliders so that the image
-		 * ends where they do. That thread waits to be told of a movement and misses
-		 * those during a step: the image would stay where the slider was then. It
-		 * goes straight back to that wait, so an interrupt ends the wait at once, and
-		 * does nothing else: the thread looks again. What it finds is the slice of the
-		 * last event, and there is none when a hyperstack's slider goes back to where
-		 * the step was leading. But it has just noted where the sliders are, and that
-		 * counts. Not so a plain stack's slider: ImageJ sets it to the slice of each
-		 * step, back from where the user has it, and it may have noted that.
-		 */
-		static void slide(ImagePlus imp, int n, IntConsumer step) {
-			if (!isSliders()) {
-				step.accept(n);
+		/** setSlice(n). On a closed image it does nothing, as ImageJ's. */
+		void to(int n) {
+			// (the window's: channel, slice and frame come with the step)
+			boolean position = hasPosition() && window() != null, slider = isSliders() && (position || window() != null);
+			if (slider || inWheel && EventQueue.isDispatchThread()) {
+				goTo(slider ? noted : n);
+				if (slider) {
+					// (it goes straight back to its wait, and would miss a movement that came since)
+					sliders = Thread.currentThread();
+					sliders.interrupt();
+				}
 				return;
 			}
-			if (imp.isDisplayedHyperStack()) n = imp.getStackIndex(imp.getC(), imp.getZ(), imp.getT());
-			else if (hasPosition(imp) && n <= imp.getStackSize()) {
-				int[] p = imp.convertIndexToPosition(n);
-				imp.updatePosition(p[0], p[1], p[2]);
+			try {
+				if (!canWait() || !isIn(n)) {
+					synchronized (imp) {
+						// (one that goes back to where the image is may not know of the target)
+						if (isIn(n) && n != ((Shown) imp).shown() && !imp.isLocked() && Thread.currentThread() != goes) target = 0;
+						fetch(n);
+						make(n, position);
+					}
+					return;
+				}
+				boolean under, interrupted = false;
+				synchronized (imp) {
+					while (leads > 0 && !imp.isLocked()) interrupted |= pause(imp);
+					under = imp.isLocked();
+					if (!under) {
+						leads = n;
+						stepper = Thread.currentThread();
+					}
+				}
+				try {
+					fetch(n);
+					synchronized (imp) {
+						while (!under && imp.isLocked() && !isClosed()) interrupted |= pause(imp);
+						// (what the window asked for before, and meanwhile: made now, it would come
+						// between this step and what the script does with its slice)
+						if (!under && isIn(n)) target = 0;
+						if (under || !isClosed()) make(n, position);
+					}
+				}
+				finally {
+					if (!under) synchronized (imp) {
+						leads = 0;
+						imp.notifyAll();
+					}
+					if (interrupted) Thread.currentThread().interrupt();
+				}
 			}
-			step.accept(n);
-			Thread.currentThread().interrupt();
+			catch (RuntimeException e) {
+				if (!isCancelled(e)) throw e;
+			}
 		}
 
-		private boolean hasPosition() {
-			return hasPosition(imp);
+		/** The step, with its planes there. The image's lock is held. */
+		private void make(int n, boolean position) {
+			if (isFlushed()) return;
+			if (position && isIn(n)) ((Shown) imp).at(imp.convertIndexToPosition(n));
+			set.accept(n);
 		}
 
 		/** Whether channel, slice and frame say which slice the window shows: of a hyperstack, and where one of them counts all slices. */
-		private static boolean hasPosition(ImagePlus imp) {
+		private boolean hasPosition() {
 			// (without a window only ImageJ sets them, and to ask for the number of channels can change what it sets)
 			if (imp.getWindow() == null) return false;
 			int size = imp.getStackSize();
 			return imp.isDisplayedHyperStack() || imp.getNChannels() == size || imp.getNSlices() == size || imp.getNFrames() == size;
 		}
 
-		/**
-		 * Whether this step is one that the thread of the window's sliders makes by
-		 * itself. Exactly these calls, not a listener's or a plugin's on the same
-		 * thread, which could go on to read a file that an interrupt closes.
-		 */
-		private static boolean isSliders() {
-			if (!Thread.currentThread().getName().equals("zSelector")) return false;
-			StackTraceElement[] calls = new Throwable().getStackTrace();
-			int i = 0;
-			while (i < calls.length && calls[i].getClassName().startsWith(Opening.class.getName())) i++;
-			for (String method : new String[] { "setSlice", "run" })
-				if (i == calls.length || !calls[i].getClassName().equals("ij.gui.StackWindow") || !calls[i++].getMethodName().equals(method)) return false;
-			// (nor a window of a plugin that has work of its own after ImageJ's)
-			return i < calls.length && calls[i].getClassName().equals("java.lang.Thread");
-		}
+		// --- The window's steps ---
 
-		/** Waits until no command has the image, or it is closed. this held. */
-		private void awaitUnlock() {
-			boolean interrupted = false;
-			while (imp.isLocked() && !isClosed()) interrupted |= pause(this);
-			if (interrupted) Thread.currentThread().interrupt();
-		}
-
-		/** The image was unlocked: for the steps that wait for that. */
-		static void unlocked(Steps s) {
-			if (s == null) return;
-			synchronized (s) {
-				s.notifyAll();
+		private void goTo(int n) {
+			synchronized (imp) {
+				if (!isIn(n) || isClosed()) return;
+				if (goes == null) {
+					// (it waits for the lock held here. If it cannot be started, nobody is to wait for it)
+					Thread t = new Thread(this, "PFV wheel");
+					t.start();
+					goes = t;
+				}
+				target = n;
 			}
 		}
 
+		@Override
+		public void run() {
+			int n = 0;
+			try {
+				while ((n = next()) > 0) {
+					fetch(n);
+					synchronized (imp) {
+						// (a command has the image, or another's step was asked for before)
+						if ((leads > 0 || imp.isLocked()) && !isClosed()) {
+							pause(imp);
+							continue;
+						}
+						if (target == 0) continue;
+						boolean there = n == ((Shown) imp).shown();
+						make(n, hasPosition());
+						// (not before: who asks meanwhile would not wait)
+						if (target == n) target = 0;
+						// (each step has the event thread set a plain stack's slider, later: that of the
+						// step before may have come since the user moved it back here, where no step is made)
+						ImageWindow w = imp.getWindow();
+						if (there && w instanceof StackWindow) ((StackWindow) w).updateSliceSelector();
+					}
+					imp.updateStatusbarValue();
+				}
+			}
+			catch (RuntimeException e) {
+				if (!isCancelled(e)) throw e;
+			}
+			finally {
+				synchronized (imp) {
+					// (the step failed: the slider may have been moved on meanwhile)
+					if (goes == Thread.currentThread()) {
+						int on = target;
+						rests();
+						if (on != n) goTo(on);
+					}
+				}
+			}
+		}
+
+		private int next() {
+			synchronized (imp) {
+				if (target == 0 || isClosed()) rests();
+				return target;
+			}
+		}
+
+		private void rests() {
+			target = 0;
+			goes = null;
+			imp.notifyAll();
+		}
+
+		/** Whether this is the thread of a window's sliders. */
+		static boolean isSliders() {
+			return Thread.currentThread().getName().equals("zSelector");
+		}
+
+		/** The method of ImageJ's window that called the image, or null ("" for what the window does later). */
+		private static String window() {
+			StackTraceElement[] calls = new Throwable().getStackTrace();
+			int i = 0;
+			while (i < calls.length && calls[i].getClassName().startsWith(Opening.class.getName() + "$")) i++;
+			if (i == calls.length || !calls[i].getClassName().startsWith("ij.gui.StackWindow")) return null;
+			return calls[i].getClassName().equals("ij.gui.StackWindow") ? calls[i].getMethodName() : "";
+		}
+
+		/** Whether the window notes channel, slice and frame for a step that it asks for next: they are noted when that is made. */
+		static boolean notesAhead(Steps s, int c, int z, int t) {
+			if (s == null) return false;
+			int n = s.imp.getStackIndex(c, z, t);
+			boolean elsewhere = n != ((Shown) s.imp).shown(), slider = isSliders();
+			if (!elsewhere && !slider || window() == null) return false;
+			// (newer than the slice it asks for if the slider was moved between ImageJ's look at
+			// that and its "slice = 0", which loses the movement. A plain stack's z counts all slices)
+			if (slider) s.noted = s.imp.isDisplayedHyperStack() ? n : z;
+			return elsewhere;
+		}
+
+		/**
+		 * Where the image is for who asks: -1, where it is. The window's own code is
+		 * told where its steps lead, or, before it leaves out a step to where the image
+		 * is, 0: nowhere, as that is a step too after those that are to come.
+		 */
+		static int told(Steps s) {
+			if (s == null) return -1;
+			boolean events = EventQueue.isDispatchThread();
+			int to = s.where();
+			if (events && s.inWheel) return to > 0 ? to : -1;
+			if (events || to > 0 || isSliders()) {
+				String by = window();
+				if (by != null) {
+					// (a slider was moved, and its thread may be on its way to its wait, where nobody tells it)
+					Thread t = s.sliders;
+					if (t != null && by.equals("adjustmentValueChanged")) t.interrupt();
+					if (by.equals("adjustmentValueChanged") || by.equals("run") || by.equals("setPosition") && s.isToCome()) return 0;
+					return by.isEmpty() && to > 0 ? to : -1;
+				}
+			}
+			await(s);
+			return -1;
+		}
+
+		/** The same as channel (axis 0), slice or frame. */
+		static int told(Steps s, int axis) {
+			int n = told(s);
+			return n > 0 && n <= s.imp.getStackSize() ? s.imp.convertIndexToPosition(n)[axis] : n;
+		}
+
+		/** The mouse wheel over the window: ImageJ's code says where each tick leads, and would go there on the event thread, one after the other. */
+		void wheel(StackWindow window, MouseWheelEvent e) {
+			// (it takes the window's lock and then the image's, where a command that locks or
+			// unlocks the image takes the image's first: each can end up waiting for the
+			// other, for good. So the image's comes first here too, but for zooming)
+			if (IJ.shiftKeyDown() || e.isControlDown() && !window.isHyperStack()) window.mouseWheelMoved(e);
+			else synchronized (imp) {
+				inWheel = true;
+				try {
+					window.mouseWheelMoved(e);
+				}
+				finally {
+					inWheel = false;
+				}
+			}
+		}
+
+		// --- Those who wait for steps ---
+
+		/** Where the steps to come lead, or 0. */
+		private int where() {
+			int n = target;
+			return n > 0 ? n : leads;
+		}
+
+		private boolean isToCome() {
+			return where() > 0;
+		}
+
 		private boolean isFlushed() {
-			return closed || opening.isEnded();
+			Opening o = opening;
+			return closed || o != null && o.isEnded();
 		}
 
 		/** Its window is closed, or it could not be read: no step is made any more. */
@@ -1209,178 +1350,53 @@ final class Opening implements ProgressEstimator.Follower {
 			return isFlushed() || w != null && w.isClosed();
 		}
 
-		/** Whether the calling thread is the event thread or has the image's or the window's monitor, without which a command may not come to its end. */
-		private boolean hasWhatCommandsNeed() {
-			ImageWindow w = imp.getWindow();
-			return EventQueue.isDispatchThread() || Thread.holdsLock(imp) || w != null && Thread.holdsLock(w);
-		}
-
-		/** A step under way, begun when the image had been locked so many times. False if it was refused. */
-		private boolean to(int n, int number, boolean noted, int locksBefore) {
-			try {
-				boolean there = false;
-				try {
-					if (n >= 1 && n <= imp.getStackSize()) fetch(n);
-					there = true;
-				}
-				finally {
-					if (!there && noted) synchronized (imp) {
-						putBack();
-					}
-				}
-				synchronized (imp) {
-					// (its plane took longer than that of a step asked for later: in their order, the image would be there now too)
-					if (isPassed(number)) return true;
-					if (!begins(locksBefore)) {
-						if (noted) putBack();
-						return false;
-					}
-					try {
-						// (another step may have come in between, or a command that took planes away)
-						if (noted && n >= 1 && n <= imp.getStackSize()) {
-							int[] p = imp.convertIndexToPosition(n);
-							imp.updatePosition(p[0], p[1], p[2]);
-						}
-						set.accept(n);
-					}
-					finally {
-						made(number);
-					}
-				}
-			}
-			catch (RuntimeException e) {
-				if (!isCancelled(e)) throw e;
-			}
-			return true;
-		}
-
-		/** Whether a step may be made now: not under a command that locked the image since, nor on a closed image, whose steps are not waited for. */
-		private synchronized boolean begins(int locksBefore) {
-			if (isFlushed() || locks != locksBefore && imp.isLocked()) return false;
-			making++;
-			return true;
-		}
-
-		private synchronized boolean isPassed(int number) {
-			return number < latest;
-		}
-
-		private synchronized void made(int number) {
-			latest = number;
-			making--;
-			notifyAll();
-		}
-
-		private synchronized void ended() {
-			underWay--;
-			notifyAll();
-			letGo();
-		}
-
-		/** The read is over: with the last step under way, the image is what its superclass is. */
-		synchronized void readIsOver() {
-			over = true;
-			letGo();
-		}
-
-		private void letGo() {
-			if (!over || underWay > 0 || waiting > 0 || inWheel || gone) return;
-			gone = true;
-			((Shown) imp).steps(null);
-		}
-
-		/** ... or waits for the unlock. */
-		private synchronized boolean isToCome() {
-			return underWay + waiting > 0;
-		}
-
-		private synchronized boolean isUnderWay() {
-			return underWay > 0;
-		}
-
-		/** Whether a command that waits for the steps has to go on waiting. */
-		private synchronized boolean holdsUp() {
-			return making > 0 || underWay > 0 && !isFlushed();
-		}
-
-		/** Whether the calling thread can wait for the steps: see above. */
+		/** Whether the calling thread may wait for others: not the event thread, nor who has the image's or the window's lock, without which a command may not come to its end, nor who reads the image. */
 		private boolean canWait() {
 			Thread t = Thread.currentThread();
-			if (hasWhatCommandsNeed()) return false;
-			// (it has the image: the steps begun before are given up)
-			if (imp.isLocked() && !imp.isLockedByAnotherThread()) return false;
-			synchronized (this) {
-				return t != goes && (over || t != opening.opener);
-			}
+			ImageWindow w = imp.getWindow();
+			Opening o = opening;
+			return !EventQueue.isDispatchThread() && !Thread.holdsLock(imp) && !(w != null && Thread.holdsLock(w)) && t != goes && (o == null || t != o.opener);
 		}
 
-		/** Waits for the steps under way, if the calling thread can: whoever asks for the image's processor would act on the slice before. */
 		static void await(Steps s) {
-			if (s == null || !s.isUnderWay() || !s.canWait()) return;
+			if (s == null || !s.isToCome() || Thread.currentThread() == s.stepper || !s.canWait()) return;
 			boolean interrupted = false;
-			synchronized (s) {
-				while (s.holdsUp()) interrupted |= pause(s);
+			synchronized (s.imp) {
+				while (s.isToCome() && !s.imp.isLocked() && !s.isClosed()) interrupted |= pause(s.imp);
 			}
 			if (interrupted) Thread.currentThread().interrupt();
 		}
 
 		/** The same for what ImageJ's window asks too, on its way to the next step, and HeapFit for another image. */
 		static void awaitOutside(Steps s) {
-			if (s != null && s.isUnderWay() && s.canWait() && !fromWindow() && !fromHeapFit()) await(s);
+			if (s != null && s.isToCome() && s.canWait() && !fromWindow() && !fromHeapFit()) await(s);
 		}
 
-		/** What lock gives, one of ImageJ's two: with no step under way, or else those are given up. */
-		static boolean lock(Steps s, BooleanSupplier lock) {
-			if (s == null) return lock.getAsBoolean();
-			boolean waits = s.canWait();
-			for (;;) {
-				await(s);
-				synchronized (s.imp) {
-					if (waits && s.holdsUp()) continue; // (one has begun since)
-					boolean locked = lock.getAsBoolean();
-					if (locked) s.locked();
-					return locked;
-				}
+		/** The image was unlocked: for the steps that wait for that. */
+		static void unlocked(Steps s) {
+			if (s != null) synchronized (s.imp) {
+				s.imp.notifyAll();
 			}
-		}
-
-		/** The image was locked. Its monitor is held. */
-		private synchronized void locked() {
-			locks++;
-			// (the window has noted where the steps now given up were to lead)
-			if (underWay > 0 && !inWheel && hasPosition()) putBack();
-		}
-
-		/** The position, noted for a step that is not made, is the slice's again. The image's monitor is held. */
-		private void putBack() {
-			// (a command may go on with an image that could not be read, or has no window any more)
-			int n = imp.getCurrentSlice();
-			if (n < 1 || n > imp.getStackSize()) return;
-			int[] p = imp.convertIndexToPosition(n);
-			imp.updatePosition(p[0], p[1], p[2]);
 		}
 
 		/** The image is flushed: closed, unless a command or a save goes on with it. */
 		static void end(Steps s) {
 			if (s == null || s.ignoresFlush || s.imp.isLocked()) return;
-			s.opening.end();
-			synchronized (s) {
-				s.closed = true;
-				s.notifyAll();
-			}
+			Opening o = s.opening;
+			if (o != null) o.end();
+			s.closed = true;
+			unlocked(s);
 		}
 
-		/**
-		 * Whether a composite may be drawn now, after waiting for its planes. The
-		 * event thread does not wait if there is a drawing already (drawn): the
-		 * step to these planes, which is under way, draws them.
-		 */
-		boolean draws(boolean drawn) {
-			int c = channels(), n = imp.getStackIndex(1, imp.getSlice(), imp.getFrame());
-			if (c == 1) return true;
-			if (drawn && EventQueue.isDispatchThread() && isUnderWay() && opening.reads(imp) && !opening.has(n, c)) return false;
+		/** The image is read: its planes are not waited for any more. */
+		void readIsOver() {
+			opening = null;
+		}
+
+		/** Whether a composite may be drawn now, after waiting for its planes. */
+		boolean draws() {
 			try {
-				fetch(n);
+				fetch(imp.getStackIndex(1, imp.getZ(), imp.getT()));
 				return true;
 			}
 			catch (RuntimeException e) {
@@ -1389,130 +1405,10 @@ final class Opening implements ProgressEstimator.Follower {
 			}
 		}
 
-		// --- The mouse wheel ---
-
-		/**
-		 * ImageJ makes the wheel's steps on the event thread, one after the
-		 * other: 40 quick ticks over large planes from slow storage, and Fiji
-		 * stands still for seconds. While the image is read, ImageJ's code says
-		 * where each tick leads, and a thread of its own goes to where the wheel
-		 * is by then, past the planes in between.
-		 */
-		static void wheel(Steps s, ImagePlus imp, StackWindow window, MouseWheelEvent e) {
-			if (s != null && s.wheels(true)) {
-				try {
-					window.mouseWheelMoved(e);
-				}
-				finally {
-					s.wheels(false);
-				}
-			}
-			// Once it is read, ImageJ makes the step here. It takes the window's lock
-			// and then the image's, where a command that locks or unlocks the image
-			// takes the image's first: each can end up waiting for the other, for
-			// good. So the image's comes first here too (but for zooming, without steps)
-			else if (IJ.shiftKeyDown() || e.isControlDown() && !window.isHyperStack()) window.mouseWheelMoved(e);
-			else synchronized (imp) {
-				window.mouseWheelMoved(e);
-			}
-		}
-
-		/** The event thread enters ImageJ's code for the wheel (false: the steps are over), or leaves it. */
-		private synchronized boolean wheels(boolean in) {
-			if (gone) return false;
-			inWheel = in;
-			locksAtTick = locks;
-			letGo();
-			return true;
-		}
-
 		/** The title was set, without the mark. */
 		static void mark(Steps s) {
-			if (s != null && EventQueue.isDispatchThread()) s.opening.mark();
-		}
-
-		/**
-		 * For the next tick of the wheel: where the steps that are to come lead, or 0.
-		 * Others wait until those are made.
-		 */
-		static int ahead(Steps s) {
-			return ahead(s, false);
-		}
-
-		private static int ahead(Steps s, boolean slid) {
-			if (s == null) return 0;
-			awaitOutside(s);
-			if (!EventQueue.isDispatchThread()) return 0;
-			synchronized (s) {
-				return s.isToCome() && (s.inWheel || slid) ? s.leads : 0;
-			}
-		}
-
-		/**
-		 * Whether the window's setPosition asks for the present slice while steps are to
-		 * come: it leaves out a step there, but it is one, after those.
-		 */
-		static boolean asksInVain(Steps s) {
-			return s != null && s.isToCome() && isIn("setPosition");
-		}
-
-		/** Whether it is this method of ImageJ's window that asks the image, and nobody further in. */
-		private static boolean isIn(String method) {
-			StackTraceElement[] calls = new Throwable().getStackTrace();
-			int i = 0;
-			while (i < calls.length && calls[i].getClassName().equals(Steps.class.getName())) i++;
-			// (then the image's method)
-			return ++i < calls.length && calls[i].getClassName().equals("ij.gui.StackWindow") && calls[i].getMethodName().equals(method);
-		}
-
-		/**
-		 * The same as channel (axis 0), slice or frame; also for a movement of a
-		 * hyperstack's slider, which ImageJ leaves out if it leads to the present one.
-		 */
-		static int ahead(Steps s, int axis) {
-			int n = ahead(s, s != null && s.isToCome() && isIn("adjustmentValueChanged"));
-			return n > 0 && n <= s.imp.getStackSize() ? s.imp.convertIndexToPosition(n)[axis] : 0;
-		}
-
-		/** this held. */
-		private void later(int n, int number) {
-			target = n;
-			targetAsked = number;
-			targetLocks = locksAtTick;
-			if (goes != null) return;
-			Thread t = new Thread(this, "PFV wheel");
-			t.start();
-			goes = t;
-			underWay++;
-		}
-
-		@Override
-		public void run() {
-			for (boolean there = false; !there;) {
-				int n, number, before;
-				synchronized (this) {
-					n = target;
-					number = targetAsked;
-					before = targetLocks;
-				}
-				boolean made = false;
-				try {
-					// (the window has noted channel, slice and frame, but the step before may have set its own since)
-					to(n, number, hasPosition(), before);
-					imp.updateStatusbarValue();
-					made = true;
-				}
-				finally {
-					synchronized (this) {
-						there = target == n;
-						if (there || !made) {
-							target = 0;
-							goes = null;
-							ended();
-						}
-					}
-				}
-			}
+			Opening o = s == null ? null : s.opening;
+			if (o != null && EventQueue.isDispatchThread()) o.mark();
 		}
 	}
 }
