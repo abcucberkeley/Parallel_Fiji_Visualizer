@@ -30,10 +30,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 
 import org.junit.After;
@@ -1251,48 +1254,56 @@ public class OpeningTest {
 		}
 	}
 
-	/** Each plane is counted once in the heap, whoever read it: those seen before the whole read's are allocated, meanwhile, and once they are. */
+	/** Each plane is counted once in the heap, whoever read it, and whichever the user has seen, before the whole read's are allocated or after. */
 	@Test
 	public void eachPlaneCountedOnce() throws Exception {
+		int planes = 200;
+		path = HeldOpening.write(tmp.getRoot(), "ij", 1, planes, 60, 50);
 		TiffImage tiff = TiffImage.open(path);
 		Opening.least = 1;
 		Opening.showsForTests = i -> { };
-		Opening o = Opening.begin(60, 50, PLANES, 6000, () -> new ParallelVirtualStack(tiff));
-		assertNotNull(o);
-		// Every plane made from now on, kept: a collection would take it off the count
-		List<Object> made = Collections.synchronizedList(new ArrayList<>());
-		AtomicInteger wholes = new AtomicInteger();
-		assertTrue(o.open(() -> Opening.image("counted", o.stack), () -> {
-			HeapFit.collect();
-			long before = HeapFit.tracked(), each = HeapFit.needed(PLANES, 6000) / PLANES;
-			HeapFit.allocatedForTests = new ArrayList<WeakReference<Object>>() {
-				private static final long serialVersionUID = 1L;
-
-				@Override
-				public boolean add(WeakReference<Object> plane) {
-					return made.add(plane.get());
-				}
-			};
-			try {
-				steps(o, 2, 7);
-				Object[] whole = HeapFit.planes(PLANES, 6000, short[][]::new, i -> {
-					if (wholes.incrementAndGet() == 12) steps(o, 8, 28);
-					return new short[3000];
-				});
-				for (int last : new int[] { 28, 34 }) {
-					if (last > 28) steps(o, 29, last);
-					int there = PLANES - (last - 1);
-					// (planes read ahead are counted a moment after they are made: the two agree in between)
-					assertEquals("as many counted as there are, " + last + " seen", true, within(later(() ->
-						FailedStepTest.until(() -> (HeapFit.tracked() - before + each / 2) / each == made.size() - wholes.get() + there)), 60000));
-				}
+		Random random = new Random(1);
+		// Every one from a first, and in the end jumps
+		for (int[] way : new int[][] { { 1, 2 }, { 2, 2 }, { 4, 4 }, { 4, 1 }, { 8, 6 }, { 8, 1 }, { 16, 10 }, { 16, 1 }, { 0, 1 } }) for (boolean before : new boolean[] { true, false }) {
+			String what = "every " + way[0] + " from " + way[1] + (before ? ", before" : ", after") + " the allocation";
+			List<Object> seen = new ArrayList<Object>();
+			long none = counted();
+			Opening o = Opening.begin(60, 50, planes, 6000, () -> new ParallelVirtualStack(tiff));
+			assertNotNull(o);
+			long all = HeapFit.needed(planes, 6000);
+			assertTrue(o.open(() -> Opening.image("counted", o.stack), () -> {
+				// (less the first plane's block, which this thread has read)
+				long claimed = HeapFit.claimed();
+				assertTrue(what, claimed >= all);
+				Callable<Object> drag = () -> {
+					for (int n = way[1]; n <= planes; n += way[0] > 0 ? way[0] : 1 + random.nextInt(9)) seen.add(o.stack.getPixels(n));
+					return null;
+				};
+				if (before) assertNull(within(later(drag), 20000));
+				assertEquals(what + ": the claim is for them", 0, counted() - none);
+				assertEquals(what, claimed, HeapFit.claimed());
+				Object[] whole = HeapFit.planes(planes, 6000, short[][]::new, i -> new short[3000]);
+				if (!before) assertNull(within(later(drag), 20000));
+				assertEquals(what, all, counted() - none);
+				assertEquals(what + ": the claim's rest", claimed - all, HeapFit.claimed());
 				return whole;
-			}
-			finally {
-				HeapFit.allocatedForTests = null;
-			}
-		}, "counted"));
+			}, "counted"));
+			assertTrue(seen.size() > 10);
+			HeldOpening.settle();
+		}
 	}
+
+	/** What HeapFit counts once nothing is being read ahead: planes are counted a moment, until those read for the window are taken off. */
+	private static long counted() {
+		long least = Long.MAX_VALUE;
+		HeapFit.collect();
+		for (int k = 0; k < 10; k++) {
+			least = Math.min(least, HeapFit.tracked());
+			LockSupport.parkNanos(5000000);
+		}
+		return least;
+	}
+
 
 	/** Plane n's first pixel, by a script. */
 	private static Future<Integer> plane(Opening o, int n) {
@@ -1494,6 +1505,41 @@ public class OpeningTest {
 			for (int n = 6; n <= PLANES; n++) o.arrive(n, planes[n - 1], null);
 		}, "folder"));
 		for (int n = 1; n <= PLANES; n++) assertSame(planes[n - 1], o.stack.getPixels(n));
+	}
+
+	/** The heap runs short while others look at planes that have arrived: they find each plane, those that have gone again too. */
+	@Test
+	public void planesGoWhileTheyAreLookedAt() throws Exception {
+		TiffImage tiff = TiffImage.open(path);
+		Object[] planes = planes();
+		Opening.least = 1;
+		Opening.showsForTests = i -> { };
+		for (int round = 0; round < 40; round++) {
+			Opening o = Opening.beginInTurn(60, 50, PLANES, 6000, () -> new ParallelVirtualStack(tiff));
+			AtomicBoolean over = new AtomicBoolean();
+			CountDownLatch looked = new CountDownLatch(3);
+			List<Future<?>> look = new ArrayList<Future<?>>();
+			for (int t = 0; t < 3; t++) {
+				int how = t;
+				look.add(later(() -> {
+					int last = 0;
+					for (int n = 1; !over.get() || last++ < PLANES; n = n % PLANES + 1) {
+						int is = how == 0 ? id(o.stack.getProcessor(n)) : (int) (how == 1 ? o.stack.getVoxels(0, 0, n - 1, 1, 1, 1, null) : o.stack.getVoxels(0, 0, n - 1, 1, 1, 1, null, 0))[0];
+						assertEquals(n - 1, is);
+						if (n == PLANES) looked.countDown();
+					}
+					return null;
+				}));
+			}
+			assertTrue(o.openInTurn(() -> Opening.image("folder", o.stack), () -> {
+				for (int n = 1; n <= PLANES; n++) o.arrive(n, planes[n - 1], null);
+				OpeningWindowTest.InWindows.await(looked);
+				throw new OutOfMemoryError("test");
+			}, "folder"));
+			over.set(true);
+			for (Future<?> l : look) assertNull(within(l, 20000));
+			HeldOpening.settle();
+		}
 	}
 
 	/** From several threads, beside others that step and change what they see. */

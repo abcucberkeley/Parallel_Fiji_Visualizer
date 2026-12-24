@@ -95,7 +95,7 @@ final class HeldOpening {
 
 	static void asOutsideTests() {
 		Opening.least = 1L << 30;
-		Opening.beforeRead = Opening.beforePlane = null;
+		Opening.beforeRead = Opening.beforePlane = Opening.beforeThread = null;
 		Opening.showsForTests = null;
 		Prefs.set(Opening.KEY, (String) null);
 		HeapFit.heapForTests = -1;

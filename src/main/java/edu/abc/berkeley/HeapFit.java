@@ -135,12 +135,11 @@ public final class HeapFit {
 
 	/** Planes the plugin allocated, known by the first of them while it lives. */
 	private static final class Allocation extends WeakReference<Object> {
-		/** How many, their heap, and the part of it Java 8 leaves out of the heap's use (guarded by HeapFit.class). */
-		private long planes, need, unseen;
+		/** Their heap, and the part of it Java 8 leaves out of the heap's use. */
+		final long need, unseen;
 
-		Allocation(Object first, long planes, long need, long unseen) {
+		Allocation(Object first, long need, long unseen) {
 			super(first, COLLECTED);
-			this.planes = planes;
 			this.need = need;
 			this.unseen = unseen;
 		}
@@ -399,29 +398,11 @@ public final class HeapFit {
 		return sum;
 	}
 
-	/** Counts planes the plugin allocated no longer: a few that are dropped at once, which are no image's. */
-	static synchronized void forget(Object[] planes) {
+	/** Counts planes the plugin allocated no longer: a few that are dropped at once, which are no image's, or whose heap is counted as an image's already. */
+	public static synchronized void forget(Object[] planes) {
 		for (Allocation a : allocations) {
 			if (a.get() != planes[0]) continue;
 			remove(a);
-			return;
-		}
-	}
-
-	/**
-	 * Counts dropped planes less of the allocation with this first plane: they
-	 * were left out, or somebody else has them, whose allocations count them.
-	 */
-	static synchronized void dropped(Object first, int dropped) {
-		if (dropped == 0) return;
-		for (Allocation a : allocations) {
-			if (a.get() != first) continue;
-			long need = a.need / a.planes * dropped, unseen = a.unseen / a.planes * dropped;
-			a.planes -= dropped;
-			a.need -= need;
-			a.unseen -= unseen;
-			allocatedNeed -= need;
-			allocatedUnseen -= unseen;
 			return;
 		}
 	}
@@ -888,7 +869,7 @@ public final class HeapFit {
 			long need = needed(n, planeBytes);
 			synchronized (HeapFit.class) {
 				drain();
-				add(new Allocation(p[0], n, need, unseenEach * n));
+				add(new Allocation(p[0], need, unseenEach * n));
 				// The image's claim, if this thread opens one, becomes these planes
 				Claim c = CLAIM.get();
 				if (c != null) c.bytes -= Math.min(c.bytes, need);

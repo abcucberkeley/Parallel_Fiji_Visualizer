@@ -188,6 +188,17 @@ public class ParallelVirtualStack extends VirtualStack {
 		maxBlockPlanes = Math.max(1, planes);
 	}
 
+	private volatile boolean claimed;
+
+	/**
+	 * Whether an image that is being read, whose planes this stack shows
+	 * meanwhile, has claimed the heap for them all: HeapFit does not count
+	 * those read here then.
+	 */
+	public void setClaimed(boolean claimed) {
+		this.claimed = claimed;
+	}
+
 	/** The planes per block with which this stack keeps no more than planes (see planesKept); 0 if there is no room for any. */
 	public int blockWithin(int planes) {
 		return Math.max(0, planes / (channels == 1 ? 3 : 2 * Math.min(channels, 8) + 1));
@@ -333,7 +344,9 @@ public class ParallelVirtualStack extends VirtualStack {
 	}
 
 	private Block read(Box b, boolean showProgress) {
-		return new Block(b, readBox(b.c0, b.c1, b.z0, b.z1, b.t0, b.t1, showProgress));
+		Object[] planes = readBox(b.c0, b.c1, b.z0, b.z1, b.t0, b.t1, showProgress);
+		if (claimed) HeapFit.forget(planes);
+		return new Block(b, planes);
 	}
 
 	/** The pixels of plane n (1-based, in czt order), reading its block if needed. Called holding this stack's lock. */

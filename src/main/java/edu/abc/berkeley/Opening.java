@@ -35,9 +35,9 @@ import ij.process.ImageStatistics;
  * leaves out the planes that are there: under one lock a plane enters the stack
  * and its place among the whole read's becomes null ({@link StopFlag.Taker}). A
  * thread of that read which has the array of the place already fills it for
- * nothing. So nearly no plane is in the heap twice, and {@link HeapFit} is told,
- * so that it counts none twice. (Its lock is taken inside this one: nothing may
- * come here with HeapFit.class held.)
+ * nothing. So nearly no plane is in the heap twice, and {@link HeapFit} counts
+ * none twice: the claim, and then the whole read's allocation, are for every
+ * plane, wherever it is, and what the virtual stack reads is not counted.
  * <p>
  * Nothing may compute on an image that is not complete. Two gates see to it.
  * The stack ({@link Planes}) has nothing, not zeros, where a plane is not there
@@ -63,10 +63,11 @@ final class Opening implements ProgressEstimator.Follower {
 	static final String KEY = "pfv.firstPlane";
 
 	// The smallest image, in bytes, that opens this way (settable for tests); and
-	// for tests: run by the opening thread before the whole read, and before a
-	// plane is read for the window; and shows the image, in place of its show()
+	// for tests: run by the opening thread before the whole read, before a plane is
+	// read for the window, and before a thread is started for its steps; and shows
+	// the image, in place of its show()
 	static volatile long least = 1L << 30;
-	static volatile Runnable beforeRead, beforePlane;
+	static volatile Runnable beforeRead, beforePlane, beforeThread;
 	static volatile Consumer<ImagePlus> showsForTests;
 
 	/** Whether the user has set that images dropped on the plugin's window open this way. */
@@ -104,8 +105,6 @@ final class Opening implements ProgressEstimator.Follower {
 	private final int beside;
 	/** The planes the whole read fills, from their allocation to its end; null where the stack has the plane. */
 	private Object[] dest;
-	/** All of them are allocated: HeapFit counts them, less those whose places are null. */
-	private boolean counted;
 	/** The image could not be shown while it was read: that is tried again afterwards. */
 	private boolean showAgain;
 	/** The image could not get its virtual stack, as its plane could not be read. */
@@ -163,6 +162,7 @@ final class Opening implements ProgressEstimator.Follower {
 		Opening o = null;
 		try {
 			ParallelVirtualStack early = source.get();
+			early.setClaimed(true);
 			// (room for a second plane beside the first, and what the reader keeps)
 			if (early.blockWithin(beside - 2) > 0) o = new Opening(width, height, (int) planes, planeBytes, beside, heap, early);
 			return o;
@@ -180,6 +180,7 @@ final class Opening implements ProgressEstimator.Follower {
 		Opening o = begin(width, height, planes, planeBytes, source);
 		if (o == null) return null;
 		o.heap.release();
+		o.early.setClaimed(false);
 		o.inTurn = true;
 		o.stop = new StopFlag(); // (nothing is left out)
 		return o;
@@ -280,7 +281,8 @@ final class Opening implements ProgressEstimator.Follower {
 	/**
 	 * Plane n (1-based) of an image begun in turn has been read, by any thread:
 	 * it enters the stack, unless the user has seen the plane already, whose
-	 * changes stay. Throws once the image was closed.
+	 * changes stay. Each plane is given once, an array of the image's type and
+	 * size. Throws once the image was closed, or has become a virtual stack.
 	 */
 	synchronized void arrive(int n, Object pixels, String label) {
 		if (state != State.MADE && state != State.READ) throw cancelled();
@@ -330,15 +332,10 @@ final class Opening implements ProgressEstimator.Follower {
 	private synchronized void fills(Object[] planes, boolean allocated) {
 		if (state != State.READ || planes.length != stack.getSize()) return;
 		dest = planes;
-		counted = allocated;
 		if (!allocated) return;
-		int dropped = 0;
-		for (int n = 2; n <= planes.length; n++) {
-			// (made by a core that looked before the stack had the plane)
+		// (made by a core that looked before the stack had the plane)
+		for (int n = 2; n <= planes.length; n++)
 			if (stack.at(n) != null) planes[n - 1] = null;
-			if (planes[n - 1] == null) dropped++;
-		}
-		HeapFit.dropped(planes[0], dropped);
 	}
 
 	/** Whether the whole read leaves out plane i (0-based). Not the first, by which HeapFit knows its planes. */
@@ -363,6 +360,7 @@ final class Opening implements ProgressEstimator.Follower {
 		synchronized (this) {
 			if (state != State.READ) return false;
 			early.setColorModel(stack.getColorModel());
+			early.setClaimed(false);
 			early.setMaxBlockPlanes(ParallelVirtualStack.BLOCK_PLANES);
 			state = State.VIRTUAL;
 			// (those that have arrived fill the heap: the virtual stack would have no room for its planes)
@@ -516,10 +514,7 @@ final class Opening implements ProgressEstimator.Follower {
 			if (there != null) return there;
 			if (state == State.ENDED) throw cancelled();
 			stack.put(p, n);
-			if (dest != null && n > 1 && dest[n - 1] != null) {
-				dest[n - 1] = null;
-				if (counted) HeapFit.dropped(dest[0], 1);
-			}
+			if (dest != null && n > 1) dest[n - 1] = null;
 			if (turnsLater) {
 				turnsLater = false;
 				EventQueue.invokeLater(turning(image));
@@ -673,10 +668,25 @@ final class Opening implements ProgressEstimator.Follower {
 			return o != null ? o.plane(n) : super.getPixels(n);
 		}
 
+		/**
+		 * Waits for planes first to last, and has work do its part while none of
+		 * them can go again: those that came in turn all do when the heap runs short.
+		 */
+		private <T> T with(int first, int last, Supplier<T> work) {
+			for (Opening o; (o = opening) != null;) {
+				need(first, last);
+				synchronized (o) {
+					boolean there = true;
+					for (int n = Math.max(1, first), e = Math.min(getSize(), last); n <= e; n++) there &= at(n) != null;
+					if (there) return work.get();
+				}
+			}
+			return work.get();
+		}
+
 		@Override
 		public ImageProcessor getProcessor(int n) {
-			need(n, n);
-			return super.getProcessor(n);
+			return with(n, n, () -> super.getProcessor(n));
 		}
 
 		@Override
@@ -728,26 +738,28 @@ final class Opening implements ProgressEstimator.Follower {
 
 		@Override
 		public float[] getVoxels(int x0, int y0, int z0, int w, int h, int d, float[] voxels) {
-			need(z0 + 1, z0 + d);
-			return super.getVoxels(x0, y0, z0, w, h, d, voxels);
+			return with(z0 + 1, z0 + d, () -> super.getVoxels(x0, y0, z0, w, h, d, voxels));
 		}
 
 		@Override
 		public float[] getVoxels(int x0, int y0, int z0, int w, int h, int d, float[] voxels, int channel) {
-			need(z0 + 1, z0 + d);
-			return super.getVoxels(x0, y0, z0, w, h, d, voxels, channel);
+			return with(z0 + 1, z0 + d, () -> super.getVoxels(x0, y0, z0, w, h, d, voxels, channel));
 		}
 
 		@Override
 		public void setVoxels(int x0, int y0, int z0, int w, int h, int d, float[] voxels) {
-			need(z0 + 1, z0 + d);
-			super.setVoxels(x0, y0, z0, w, h, d, voxels);
+			with(z0 + 1, z0 + d, () -> {
+				super.setVoxels(x0, y0, z0, w, h, d, voxels);
+				return null;
+			});
 		}
 
 		@Override
 		public void setVoxels(int x0, int y0, int z0, int w, int h, int d, float[] voxels, int channel) {
-			need(z0 + 1, z0 + d);
-			super.setVoxels(x0, y0, z0, w, h, d, voxels, channel);
+			with(z0 + 1, z0 + d, () -> {
+				super.setVoxels(x0, y0, z0, w, h, d, voxels, channel);
+				return null;
+			});
 		}
 	}
 
@@ -1339,6 +1351,8 @@ final class Opening implements ProgressEstimator.Follower {
 				asked++;
 				if (goes != null) return;
 				try {
+					Runnable test = beforeThread;
+					if (test != null) test.run();
 					Thread t = new Thread(this, "PFV wheel");
 					t.start(); // (it waits for the lock held here)
 					goes = t;

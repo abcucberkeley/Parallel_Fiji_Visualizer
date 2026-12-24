@@ -431,6 +431,66 @@ public class StepsTest {
 		}
 	}
 
+	/** No thread can be started for a step: it is not made, and nobody waits for it. */
+	@Test
+	public void noThreadForTheStep() throws Exception {
+		Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
+		List<Throwable> ended = new CopyOnWriteArrayList<Throwable>();
+		try {
+			Thread.setDefaultUncaughtExceptionHandler((t, e) -> ended.add(e));
+			for (int c : new int[] { 1, 3 }) {
+				open(c);
+				Opening.beforeThread = () -> {
+					Opening.beforeThread = null;
+					throw new OutOfMemoryError("unable to create new native thread");
+				};
+				move('z', 9);
+				assertTrue(FailedStepTest.until(() -> !ended.isEmpty()));
+				assertEquals(c + " channel(s), a command", at(1), HeldOpening.within(HeldOpening.later(this::at), 10000));
+				assertEquals("told once: " + ended, 1, ended.size());
+				ended.clear();
+			}
+		}
+		finally {
+			Thread.setDefaultUncaughtExceptionHandler(before);
+		}
+	}
+
+	/** What updatePosition is told is noted as ImageJ does, but on a plain stack that a script has moved (see SlidersTest). */
+	@Test
+	public void whatIsNotedAsThePosition() throws Exception {
+		int[] way = { 2, 5, 1 };
+		// A hyperstack
+		open(3);
+		assertEquals("a hyperstack's", Arrays.toString(way), noted(way));
+		// A plain stack of which neither channel, slice nor frame counts all slices
+		oneSlider = true;
+		open(3);
+		assertEquals("one slider's", Arrays.toString(way), noted(way));
+		// One of time points, whose slider is that of z in ImageJ's window
+		oneSlider = false;
+		open(1);
+		onEventThread(() -> {
+			imp.setDimensions(1, 1, Z);
+			imp.setOpenAsHyperStack(false);
+			return null;
+		});
+		hold(WINDOW);
+		move('z', 5);
+		isAsked();
+		assertEquals("the window's, before its step", "[1, 5, 1]", Arrays.toString((int[]) FailedStepTest.field(ImagePlus.class, "position").get(imp)));
+		free.countDown();
+		rests();
+		assertEquals("[1, 1, 5]", Arrays.toString((int[]) FailedStepTest.field(ImagePlus.class, "position").get(imp)));
+	}
+
+	private String noted(int[] p) throws Exception {
+		return (String) HeldOpening.within(HeldOpening.later(() -> {
+			imp.updatePosition(p[0], p[1], p[2]);
+			return Arrays.toString(new int[] { imp.getChannel(), imp.getSlice(), imp.getFrame() });
+		}), 10000);
+	}
+
 	/** What lets Steps.told look at who asks, on the event thread, only where the window's lock is held. */
 	@Test
 	public void theWindowsLock() throws Exception {
