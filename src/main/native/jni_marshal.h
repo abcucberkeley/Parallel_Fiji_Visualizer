@@ -602,10 +602,17 @@ template <typename Conv, typename S, typename D> struct PlainCopy { static const
 template <typename T> struct PlainCopy<Cast<T, T>, T, T> { static const bool value = true; };
 
 // Whether fillPlanes turns S elements that conv makes D a block at a time:
-// bytes, and 16-bit elements copied as they are. For the others blocks are
-// slower than one by one on some computers or for some sizes of plane.
+// bytes, and except on Windows 16-bit elements copied as they are. For the
+// others blocks are slower than one by one on some computers or for some sizes
+// of plane; those of 16 bits are faster on Windows too, but the slowest tenth
+// of the calls took up to twice as long there with two or more threads.
+#ifdef _WIN32
+const size_t largestTurned = 1;
+#else
+const size_t largestTurned = 2;
+#endif
 template <typename S, typename D, typename Conv> struct Turned {
-	static const bool value = sizeof(S) == 1 || (sizeof(S) == 2 && PlainCopy<Conv, S, D>::value);
+	static const bool value = sizeof(S) == 1 || (sizeof(S) == 2 && largestTurned == 2 && PlainCopy<Conv, S, D>::value);
 };
 
 // Turns 8 x 8 elements of one or two bytes: the columns at s, ss apart, into
