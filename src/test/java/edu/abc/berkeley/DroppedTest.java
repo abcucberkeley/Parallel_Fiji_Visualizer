@@ -819,19 +819,24 @@ public class DroppedTest {
 		for (boolean beside : new boolean[] { true, false }) {
 			int n = 12;
 			List<File> files = tiffs(beside ? "b" : "g", n);
+			String[] paths = files.stream().map(File::getPath).toArray(String[]::new);
+			String none = new File(tmp.getRoot(), "none.tif").getPath();
+			Thread opener = Thread.currentThread();
 			AtomicInteger tried = new AtomicInteger();
 			HeapFit.allocatedForTests = new ArrayList<WeakReference<Object>>() {
 				@Override
 				public boolean add(WeakReference<Object> plane) {
 					tried.incrementAndGet();
-					// (gone, the file no longer tells its size)
-					if (!beside) for (File f : files.subList(0, n - 1)) f.delete();
+					// (the last try of a file, which is open: from now on its path, asked for its size, is one of no
+					// file. The file itself could not be deleted on Windows)
+					if (!beside && Thread.currentThread() == opener) Arrays.fill(paths, 0, n - 1, none);
 					throw new OutOfMemoryError("Java heap space");
 				}
 			};
 			HeapFit.Claim other = HeapFit.keep();
 			if (beside) other.hold(MB);
-			try (FolderPrefetch p = FolderPrefetch.startDropped(files.stream().map(File::getPath).toArray(String[]::new), 4, 64L << 30)) {
+			try (FolderPrefetch p = FolderPrefetch.startDropped(paths, 4, 64L << 30)) {
+				boolean unsized = false;
 				for (int k = 0; k < n; k++) {
 					int before = tried.get();
 					try {
@@ -839,6 +844,8 @@ public class DroppedTest {
 						fail("opened " + k);
 					}
 					catch (RuntimeException | OutOfMemoryError e) {
+						unsized |= k < n - 1 && e instanceof OutOfMemoryError && paths[k].equals(none);
+						if (k == n - 1) assertTrue("no file failed for memory without telling its size", beside || unsized);
 						if (k == n - 1) assertTrue((beside ? "beside another image: " : "after one of no size: ") + e, tried.get() > before);
 					}
 				}
