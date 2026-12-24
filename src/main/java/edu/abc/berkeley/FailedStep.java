@@ -9,6 +9,7 @@ import java.util.Set;
 
 import ij.IJ;
 import ij.Macro;
+import ij.WindowManager;
 import ij.macro.Interpreter;
 
 /**
@@ -143,6 +144,9 @@ public final class FailedStep {
 					// (what run(...) does at its end)
 					Macro.setOptions(null);
 					set("macroRunning", false);
+					// (and run(imp, ...): or imp stays this thread's current image, whichever is
+					// chosen next. In batch mode that before it is not known: it stays)
+					if (here[run - 1].getClassName().equals("ij.IJ") && !Interpreter.isBatchMode()) WindowManager.setTempCurrentImage(null);
 				}
 				return !macro;
 			}

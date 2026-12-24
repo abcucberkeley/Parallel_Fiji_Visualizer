@@ -4,6 +4,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.junit.Assume.assumeTrue;
@@ -489,7 +490,9 @@ public class FailedStepTest {
 					measured = "slice " + imp.getCurrentSlice();
 				}
 				catch (RuntimeException e) {
-					measured = "ended";
+					java.io.StringWriter text = new java.io.StringWriter();
+					e.printStackTrace(new java.io.PrintWriter(text, true));   // (as a script's console does)
+					measured = text.toString().contains("IllegalStateException: f20.tif" + GONE) ? "ended" : "ended by " + text;
 					if (how.equals("steps")) throw e;
 				}
 				return;
@@ -656,13 +659,47 @@ public class FailedStepTest {
 			assertFalse(how, macro.isAlive());
 			assertEquals(how, "ended", measured);
 			assertEquals(how + ": " + said, how.equals("tries"), on.exists());
-			assertTrue(how + " told nothing: " + said, said.toString().contains("f20.tif" + GONE));
+			assertEquals(how + ", told once in the Log: " + said, 2, (" " + said).split("(^ |\\n)f20\\.tif cannot be read", -1).length);
 			assertEquals(how + ": " + said, how.equals("steps"), said.toString().contains("The macro that came to it was ended"));
 		}
 		drag('z', 18);
 		IJ.run(imp, "Next Slice [>]", "");
 		assertEquals("the command after it", 19, imp.getCurrentSlice());
 		assertFalse("ImageJ takes a macro to run", IJ.macroRunning());
+		// By the user, from the menu: ImageJ shows the error
+		drag('z', 20);
+		said.reset();
+		measured = null;
+		IJ.doCommand(imp, "Goes steps");
+		assertTrue(said.toString(), until(() -> said.toString().contains("at " + Goes.class.getName() + ".run")));
+		assertEquals("ended", measured);
+	}
+
+	/** After such an error the image is not its thread's current one any more, which would hide the window chosen next; one that the caller had set is. */
+	@Test
+	public void theCurrentImageAfterAFoldersGoneFile() throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("current");
+		drag('z', 20);
+		boolean[] ended = new boolean[2];
+		ImagePlus[] current = new ImagePlus[2];
+		EventQueue.invokeAndWait(() -> {
+			for (int k = 0; k < 2; k++) {
+				imp.setSlice(20);
+				WindowManager.setTempCurrentImage(k == 0 ? null : imp);
+				try {
+					if (k == 0) IJ.run(imp, "Next Slice [>]", "");
+					else IJ.run("Next Slice [>]", "");
+				}
+				catch (RuntimeException e) {
+					ended[k] = true;
+				}
+				current[k] = WindowManager.getTempCurrentImage();
+				WindowManager.setTempCurrentImage(null);
+			}
+		});
+		assertTrue(ended[0] && ended[1]);
+		assertNull("run(imp, ...)", current[0]);
+		assertSame("run(...)", imp, current[1]);
 	}
 
 	/** Scripts and macros that come to the slice again and again end no other that runs commands all the time. */
@@ -724,6 +761,7 @@ public class FailedStepTest {
 				return null;
 			});
 			assertTrue(said.toString(), said.toString().contains("f20.tif" + GONE));
+			assertFalse("ImageJ takes a macro to run", IJ.macroRunning());
 			drag('z', 18);
 			IJ.run(imp, "Next Slice [>]", "");
 			assertEquals("the command after it", 19, imp.getCurrentSlice());
