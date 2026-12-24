@@ -527,6 +527,20 @@ public class EarlyFolderTest {
 		}
 	}
 
+	/** Small, plain files go on being read through one open of each, which tells what they are now, whatever was said of them before. */
+	@Test
+	public void smallFilesByOneOpen() throws Exception {
+		File dir = folder("small", 12, EarlyFolderTest::name, i -> image(16, i, 1));
+		int before = SmallTiff.images.get();
+		ImagePlus imp = early(dir, null, () -> {
+			ImagePlus other = image(16, 30, 1);
+			other.setProperty("Info", String.join("", Collections.nCopies(500, "longer ")));
+			save(new File(dir, name(7)), other);
+		});
+		assertEquals(12, SmallTiff.images.get() - before);
+		assertEquals(all(ParallelFolderOpener.open(dir.getPath(), null)), all(imp));
+	}
+
 	/** Closed by the user: the read ends without a message, and nothing is returned to be shown. */
 	@Test
 	public void closed() throws Exception {

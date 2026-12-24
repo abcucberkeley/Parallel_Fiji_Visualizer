@@ -14,6 +14,7 @@ import java.awt.datatransfer.DataFlavor;
 import java.awt.datatransfer.Transferable;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
 import java.io.PrintStream;
 import java.io.RandomAccessFile;
 import java.lang.ref.WeakReference;
@@ -247,6 +248,137 @@ public class DroppedTest {
 			Prefs.set(Opening.KEY, false);
 			HeldOpening.asOutsideTests();
 		}
+	}
+
+	/** Among many files dropped too: with the setting, those that are opened by themselves are shown before they are read, and in the end every image is the same. */
+	@Test
+	public void theFirstPlaneOfTheBigOnesAmongMany() throws Exception {
+		List<File> files = items();
+		File big = megabytes("big", 1, 6, true).get(0);
+		lengthen(big, 68);
+		files.add(5, big);
+		AtomicInteger early = new AtomicInteger();
+		Opening.beforeRead = early::incrementAndGet;
+		Opening.least = 1;
+		List<Map<String, String>> images = new ArrayList<Map<String, String>>();
+		try {
+			for (boolean wanted : new boolean[] { false, true }) {
+				Prefs.set(Opening.KEY, wanted);
+				Map<String, String> all = new TreeMap<String, String>();
+				Dropped.open(files);
+				finish();
+				HeldOpening.settle();
+				for (ImagePlus imp : shown()) assertNull(all.put(imp.getTitle(), HeldOpening.sum(imp) + HeldOpening.about(imp)));
+				images.add(all);
+				// (the big one, the Zarr group and the Zarr named as a TIFF; the readers' are not)
+				assertEquals(wanted ? 3 : 0, early.get());
+			}
+		}
+		finally {
+			Prefs.set(Opening.KEY, false);
+			HeldOpening.asOutsideTests();
+		}
+		assertTrue(images.get(0).containsKey("big000.tif"));
+		assertEquals(images.get(0), images.get(1));
+	}
+
+	/** Files dropped beside a folder that is shown while it is read: all of its planes count, and every file opens. */
+	@Test
+	public void besideAFolderBeingRead() throws Exception {
+		File dir = moved(megabytes("f", 10, 8, true), tmp.newFolder("folder"));
+		Object[] planes = folder(dir, "").getStack().getImageArray().clone();
+		List<File> files = megabytes("d", 12, 8, true);
+		CountDownLatch reads = new CountDownLatch(1), go = new CountDownLatch(1);
+		PRT.readsForTests = path -> {
+			if (!path.endsWith("f005.tif")) return;
+			reads.countDown();
+			try {
+				assertTrue(go.await(60, TimeUnit.SECONDS));
+			}
+			catch (InterruptedException e) {
+				throw new RuntimeException(e);
+			}
+		};
+		Opening.least = 1;
+		Prefs.set(Opening.KEY, true);
+		Thread opener = new Thread(() -> ParallelFolderOpener.dropped(dir.getPath(), "", null));
+		try {
+			room(80, 80 + 40);
+			HeapFit.heapForTests += HeapFit.heapForTests / 7; // (the planes shown early)
+			opener.start();
+			assertTrue(reads.await(60, TimeUnit.SECONDS));
+			HeldOpening.settle();
+			long left = HeapFit.heap() - HeapFit.needed(80, MB);
+			assertEquals("the folder counts whole", left, HeapFit.room() + HeapFit.claimed());
+			Dropped.open(files);
+			for (long end = System.nanoTime() + 60_000_000_000L; WindowManager.getImageCount() < 13 || threads().contains("PFV open"); Thread.sleep(5))
+				assertTrue("shown: " + WindowManager.getImageCount(), System.nanoTime() < end);
+		}
+		finally {
+			go.countDown();
+			opener.join(60_000);
+			HeldOpening.settle();
+			HeldOpening.settle();
+			HeldOpening.asOutsideTests();
+		}
+		List<ImagePlus> images = shown();
+		ImagePlus early = images.remove(0);
+		assertEquals("folder", early.getTitle());
+		assertEquals(names(files), titles(images));
+		assertTrue("all in memory", virtual(images) > 0);
+		assertEquals(80, early.getStackSize());
+		for (int n = 1; n <= 80; n++) assertArrayEquals("plane " + n, (byte[]) planes[n - 1], (byte[]) early.getStack().getPixels(n));
+	}
+
+	/** Under ImageJ's inverting lookup table an 8-bit file is opened as without the setting after all, with all that its description says. */
+	@Test
+	public void anInvertedOneKeepsItsDescription() throws Exception {
+		ImagePlus made = IJ.createImage("inverted", "8-bit ramp", W, H, 3);
+		made.getCalibration().pixelWidth = 0.25;
+		made.getCalibration().setUnit("micron");
+		// (longer than what may be left in memory of a file that is closed)
+		made.setProperty("Info", String.join("", Collections.nCopies(30_000, "what it is ")));
+		File f = new File(tmp.getRoot(), "inverted.tif");
+		IJ.saveAsTiff(made, f.getPath());
+		new PRT(f.getPath(), false); // (the first of all is described on a thread of its own)
+		Opening.least = 1;
+		Prefs.set(Opening.KEY, true);
+		Prefs.useInvertingLut = true;
+		try {
+			ImagePlus imp = PRT.dropped(f.getPath()).getImp();
+			assertEquals(HeldOpening.about(new PRT(f.getPath(), false).getImp()), HeldOpening.about(imp));
+			assertEquals("micron", imp.getCalibration().getUnit());
+		}
+		finally {
+			HeldOpening.asOutsideTests();
+		}
+	}
+
+	/** Java's open of a file that is shown with its first plane is closed before: whoever sees the image may delete the file. */
+	@Test
+	public void closedBeforeItIsShown() throws Exception {
+		File f = tiff("closed.tif", 5, 1);
+		List<String> events = Collections.synchronizedList(new ArrayList<String>());
+		PRT.closedForTests = file -> {
+			try {
+				events.add(file.file.getFD().valid() ? "open" : "closed");
+			}
+			catch (IOException e) {
+				throw new AssertionError(e);
+			}
+		};
+		Opening.least = 1;
+		Opening.showsForTests = imp -> events.add("shown");
+		Prefs.set(Opening.KEY, true);
+		try {
+			PRT.dropped(f.getPath());
+			HeldOpening.settle();
+		}
+		finally {
+			PRT.closedForTests = null;
+			HeldOpening.asOutsideTests();
+		}
+		assertEquals(Arrays.asList("closed", "shown"), events);
 	}
 
 	/** Every item opens, or fails, as it does dropped by itself, which goes no other way than it did. */
