@@ -391,7 +391,9 @@ public class FailedStepTest {
 		assertEquals(21, imp.getCurrentSlice());
 		short[] empty = (short[]) imp.getProcessor().getPixels();
 		assertFalse("the plane before", java.util.Arrays.equals((short[]) good, empty));
-		assertEquals(0, empty[W * H - 1]);
+		// (left of the text, which reaches the last row's other pixels with some systems' fonts)
+		assertEquals(0, empty[W * (H - 1)]);
+		assertTrue("the test's own pixel", ((short[]) good)[W * (H - 1)] != 0);
 		assertFalse("it does not say which file", java.util.Arrays.equals(new short[W * H], empty));
 		wheel(1);
 		drag('z', 31);
