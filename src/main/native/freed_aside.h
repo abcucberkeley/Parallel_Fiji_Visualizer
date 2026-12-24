@@ -107,7 +107,9 @@ inline bool freeAside(JNIEnv* env, void* buf) {
 	if (a.bytes == 0 && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&freesAside), &library)) {
 		a.buf = buf;
 		a.bytes = bytes;
-		const HANDLE thread = CreateThread(nullptr, (SIZE_T)64 << 10, freesAside, library, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+		// (with the usual stack: what other programs loaded into this one, such as
+		// drivers and virus scanners, runs on it too, as every thread starts)
+		const HANDLE thread = CreateThread(nullptr, 0, freesAside, library, 0, nullptr);
 		begun = thread != nullptr;
 		if (begun) {
 			CloseHandle(thread);

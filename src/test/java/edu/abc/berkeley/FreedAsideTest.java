@@ -119,11 +119,11 @@ public class FreedAsideTest {
 		for (Read first : reads())
 			for (Read next : reads()) for (boolean physical : new boolean[] { true, false }) {
 				noneLeft();
-				ParallelReadNative.freedAsideForTests(1, PLENTY, PLENTY, 300);
+				ParallelReadNative.freedAsideForTests(1, PLENTY, PLENTY, 1000);
 				long waited = waits(), before = count();
 				first.run();
 				assertTrue(freeing() > 0);
-				ParallelReadNative.freedAsideForTests(1, physical ? 1 << 20 : PLENTY, physical ? PLENTY : 1 << 20, 300);
+				ParallelReadNative.freedAsideForTests(1, physical ? 1 << 20 : PLENTY, physical ? PLENTY : 1 << 20, 1000);
 				next.run();
 				assertEquals("waited", waited + 1, waits());
 				assertEquals("and freed its own, as there is no room", 0, freeing());
