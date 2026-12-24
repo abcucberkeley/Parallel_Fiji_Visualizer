@@ -163,10 +163,10 @@ stack instead of failing. When the plugin has to free the memory of closed
 images first, Fiji keeps that memory for the next image instead of giving it
 back to the system, which makes opening one big image after another faster.
 To give it back, close the images and click the status bar of ImageJ's window.
-Virtual stacks are ordinary ImageJ images: macros, Duplicate, ImageJ's own
-Save As and its tools work on them. If a TIFF that ImageJ saved is
-replaced by one of another size or type while it is open as a virtual stack,
-open it again. If the slider or the mouse wheel comes to a plane that can no
+Virtual stacks are ordinary ImageJ images: you can measure, project, duplicate
+and save them. What to take care with is under "Virtual stacks" below. If a TIFF
+that ImageJ saved is replaced by one of another size or type while it is open as
+a virtual stack, open it again. If the slider or the mouse wheel comes to a plane that can no
 longer be read, a message says why.
 
 Large planes (131,072 pixels or more, such as 512 × 256) of 8, 16 and 32 bits
@@ -192,15 +192,17 @@ you come to them.
   where they, like **a macro or script that runs a filter with the option
   `stack`, change only some of the slices, or none, and not always the one
   shown, and no message says so.** What you then measure, project or save can mix
-  filtered and unfiltered slices. Duplicate the stack first; the copy is in
-  memory. `is("Virtual Stack")` in a macro, or `imp.getStack().isVirtual()` in a
-  script, tells whether a stack is virtual.
+  filtered and unfiltered slices. Duplicate the stack first: the copy is in
+  memory, if it fits. `is("Virtual Stack")` in a macro, or
+  `imp.getStack().isVirtual()` in a script, tells whether a stack is virtual.
 - **The files must stay where they are, and as they are,** while it is open. A
   file of a folder that is rewritten meanwhile can go on showing its old pixels:
   open the folder again.
-  The plugin's saves refuse to write over a file or into a Zarr of the stack.
-  ImageJ's own Save As does not check that for a folder's files and would
-  destroy the file: choose another name there.
+- The plugin's saves do not destroy the files that a virtual stack is read from:
+  they refuse, or replace a file only once the new one is complete. **ImageJ's
+  own Save As can destroy them: choose a new name there.** It does not check for
+  a folder's files at all, and for a single TIFF it refuses only the full path,
+  not a link, a relative path or another spelling.
 - A file of a folder that is damaged in its pixels, or gone since the folder was
   opened, does not keep the others from being shown. In its place the window
   shows an empty slice with the file's name; a message says why, once for each
@@ -278,11 +280,12 @@ threads convert and write. ImageJ's writer does it all for images under 512 MB,
 FFTs, plots, and images ImageJ saves as 48-bit color, or if the ImageJ that
 Fiji runs is found to write a different file.
 
-A virtual stack is read while it is saved. So the saves that write straight to
-the file or folder you chose (as ImageJ's own, and Save as Zarr into a folder
-that already holds something) refuse the one the stack is read from, and the
-folder of its OME-Zarr image. Up to 1.6.4 such a save could destroy the
-original.
+A virtual stack is read while it is saved. So those of the plugin's saves that
+write straight to the file or folder you chose (RGB images, images from TIFFs
+that ImageJ saved, and Save as Zarr into a folder that already holds something)
+refuse the one the stack is read from, and the folder of its OME-Zarr image. Up
+to 1.6.4 such a save could destroy the original. ImageJ's own Save As still can:
+see "Virtual stacks".
 
 ### Saving as Zarr
 **Save as Zarr** writes a Zarr v2 array in MATLAB's axis order, as PetaKit5D
