@@ -278,6 +278,22 @@ public class ParallelReadNative {
 	static native void setTiffSlabBytes(long bytes);
 
 	/**
+	 * On Windows only (the natives of other systems do not have it), for tests:
+	 * from how many bytes on a read's native buffer is freed on a thread of its
+	 * own (freed_aside.h; 0 or less: the default, 256 MiB), how much memory it
+	 * takes the computer to have free, and to be able to promise (physical
+	 * negative: what Windows says), and how long the thread waits first.
+	 */
+	static native void freedAsideForTests(long least, long physical, long promised, int holdMillis);
+
+	/**
+	 * On Windows only, for tests: the bytes of the buffer being freed on a
+	 * thread of its own (0: none), how many have been, and how many reads have
+	 * waited for one.
+	 */
+	static native long[] freedAside();
+
+	/**
 	 * For tests: the 8.3 short form Windows gives the path of a file or folder
 	 * that exists, which the natives pass to the readers for a path that has
 	 * no UTF-8 (one with a lone surrogate); null if there is none, or
