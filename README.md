@@ -74,6 +74,15 @@ as one stack, or use
 one per line. Unless the files are big, several are read at once, ahead of the
 one being opened; the images are the same, in the same order.
 
+With **Use virtual stack** ticked in the dialog, a folder's images are read only
+when they are shown, a few files at a time. The plugin reads TIFFs of one size
+and type this way: every slice of every file, BigTIFFs too, as a hyperstack if
+the names tell channels and time points. Other folders (other formats, a mix of
+sizes or types, another type chosen in the dialog, or overlays) open with
+ImageJ's own virtual stack, which shows one slice of each file unless the first
+has several, and cannot read BigTIFFs. See [what a virtual stack can and cannot
+do](#virtual-stacks).
+
 Drop several TIFF files and Zarr folders together to open each as an image of
 its own. From three on they are read a few at a time too, and each appears as
 soon as it is read: in the order they were dropped, except that one that takes
@@ -110,6 +119,24 @@ images opened a moment after the plugin's window has appeared, or later.
 
 8-bit color TIFFs open as RGB images, and 16-bit or float color as one channel
 per color, as ImageJ shows them.
+
+### Virtual stacks
+A virtual stack is not in memory: its slices are read from the files each time
+you come to them.
+
+- You can scroll and play it, measure, project, plot, duplicate all of it or a
+  part, and save it.
+- **Changes to its pixels are not kept.** What you draw or filter in the slice
+  shown is gone when that slice is next read from its file. ImageJ's menus
+  refuse to filter all slices, but **a macro or script that runs a filter with
+  the option `stack` changes nothing, and no message says so.** Duplicate the
+  stack first; the copy is in memory. `is("Virtual Stack")` in a macro, or
+  `imp.getStack().isVirtual()` in a script, tells whether a stack is virtual.
+- **The files must stay where they are, and as they are,** while it is open.
+  The plugin's saves refuse to write over a file of the stack. ImageJ's own Save
+  As does not check that for a folder's files and would destroy the file: choose
+  another name there.
+- A folder has the display range and the pixel size of its first file.
 
 ### Saving
 **Save as Tiff** and **Save as Zarr** save in the background, so Fiji stays

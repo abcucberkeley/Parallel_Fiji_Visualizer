@@ -204,6 +204,14 @@ public class PRT {
 		this(fileName,true);
 	}
 
+	/** The file that tiff describes as a virtual stack, whatever the heap has room for; nothing is said in the Log. */
+	static ImagePlus virtual(TiffImage tiff) {
+		FileInfo[] info = read(tiff.path, tiff);
+		return new PRT().image(new File(tiff.path), tiff, info != null && info.length > 0 ? info[0] : null, null);
+	}
+
+	private PRT() {}
+
 	/** Whether a file starts with the BigTIFF header ("II" 43 0 or "MM" 0 43). */
 	public static boolean isBigTiff(String path) {
 		try (RandomAccessFile f = new RandomAccessFile(path, "r")) {

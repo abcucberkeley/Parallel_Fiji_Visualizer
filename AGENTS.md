@@ -23,8 +23,7 @@ libraries (JNI) built on the packages `cpp-tiff` and `cpp-zarr`, which are bundl
 
 Fiji's updater is the channel. In Fiji: Help › Update…, Manage Update Sites, Add Unlisted Site (name
 `Parallel-Fiji-Visualizer`, URL `https://sites.imagej.net/Parallel-Fiji-Visualizer/`), Apply and Close, Apply
-Changes, restart. Without a desktop, from the Fiji folder (the stable Linux download's launcher;
-others differ):
+Changes, restart. Without a desktop, from the Fiji folder (stable Linux download; other launchers differ):
 
 ```sh
 ./ImageJ-linux64 --update add-update-site Parallel-Fiji-Visualizer https://sites.imagej.net/Parallel-Fiji-Visualizer/
@@ -69,8 +68,7 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 - **The window:** drop a TIFF file (`.tif`, `.tiff`, any case), a Zarr folder (it holds `.zarray`, `zarr.json`
   or `.zgroup`, or is named `.zarr`) or a folder of images (one stack by `ParallelFolderOpener`, after its dialog).
   Buttons: Save as Tiff and Save as Zarr save the current image in the background; Import from Text List
-  opens what a text file lists, one path a line. "Zarr axis order" sets the order
-  of unnamed Zarr axes.
+  opens what a text file lists, one path a line. "Zarr axis order" is for unnamed Zarr axes.
 - **Macros** can only open the window (`run(...)` above) and set the axis order:
   `call("ij.Prefs.set", "pfv.zarrAxisOrder", "tzyxc");` (under `--headless`,
   for that run only); not open or save a given path.
@@ -105,7 +103,7 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
 ### Threads and memory
 
 - Native reads and writes use OpenMP: every core, unless `OMP_NUM_THREADS` was set when Fiji started. A TIFF
-  read uses at most about one thread per MiB it reads.
+  read: at most about one per MiB.
 - Opening a folder reads up to 8 files at once (at most half the cores). Of small files it reads more after about 16:
   32 to 64 of up to 1 MB (twice the cores, at most one for 8 files; not on a Mac's disk), 8 to 32 of up to 16 MB (one
   per core), fewer when those read ahead would pass 4 GiB or an eighth of the heap. Each reader thread's OpenMP count
@@ -115,14 +113,15 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
 - So are 3 or more TIFFs and Zarrs dropped together (`Dropped`), from the first on; each is shown once read, in the
   order dropped unless one takes long. Those over 256 MB or 1/32 of the heap or much bigger than the others, and all
   under a global calibration, get a thread each.
-- An image that does not fit in Fiji's memory, or runs out of it while being read, opens as a virtual stack,
-  read in blocks of planes.
+- An image that does not fit in Fiji's memory, or runs out of it while being read, opens as a virtual stack.
+- A folder opened with the dialog's virtual box is one too (`FolderPlanes`), if its files are TIFFs of one size and
+  type: 4, 8, then 16 planes a block. Else it is ImageJ's own `VirtualStack`.
 - A virtual stack reads blocks along the axis its planes are asked for in (z, time, or channels shown together) and
   keeps the last ones: at most three of 16 planes (fewer for large planes), or, for channels shown together, two of
   up to 8 channels and slice 1's, within an eighth of the heap, if that is more.
   Where a TIFF's directories lie is looked up once, until its file changes.
-- To make room for an image the plugin may run a Java collection. With G1 it keeps the heap at its size (the flag
-  `MaxHeapFreeRatio` is 100 meanwhile), so closed images' memory serves the next.
+- To make room for an image the plugin may run a Java collection. With G1 it keeps the heap at its size meanwhile
+  (`MaxHeapFreeRatio` 100), so closed images' memory serves the next.
 - A save holds a run of planes, not a copy of the image: about 1 GB (TIFF) to 5 GB (Zarr) beside Fiji's
   memory; a Zarr save holds at least 256 planes, about 17 GB for planes of 8192 × 4096 16-bit pixels. Saving a
   virtual stack as TIFF reads the next run while one is written: 2 GB, or half of it if that is not free.
@@ -187,11 +186,11 @@ mvn -B -ntp package -Pnative              # the suite, as CI runs it (costs unde
 python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or newer, seconds
 ```
 
-- A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the
-  suite passes with `-Pnative`. No linter or formatter: follow the surrounding code.
+- A pass is `BUILD SUCCESS` (some tests skip elsewhere). Before a commit the suite passes with `-Pnative`.
+  No linter or formatter: follow the surrounding code.
 - The suite needs no display; unset `DISPLAY` remotely (an unreachable X server fails tests).
-- Without `-Pnative` the tests that need the natives skip (171 run, 72 of them skipped, on Linux); `-Dpfv.requireNatives=true` makes them fail instead.
-- CI checks the staged natives after zipping them: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
+- Without `-Pnative` the tests that need the natives skip (on Linux 73 of 172); `-Dpfv.requireNatives=true` makes them fail instead.
+- CI checks the staged natives, zipped: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (the others: `tests.yml`).
 
 ### Tests that CI does not run
@@ -228,7 +227,6 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - The version is `<version>` in `pom.xml` (the jar's name follows); the "Checked against release" line follows it.
 - A release is a tag `vX.Y.Z`, the jar with the natives of Linux x64, Windows x64 and macOS arm64 on the
   ImageJ update site, and a GitHub release with that jar. The release build is not part of this repository.
-- Agents only prepare a release (see "Never").
 
 ## Never
 

@@ -176,6 +176,12 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * entry (in order) that fails throws is thrown, as one after another would.
 	 */
 	static void lookUp(int n, IntConsumer entry) {
+		// Few entries are not worth a thread each
+		lookUp(n, Math.min(LOOKUPS, n / 8), entry);
+	}
+
+	/** {@link #lookUp(int, IntConsumer)}, up to atOnce entries at a time. */
+	static void lookUp(int n, int atOnce, IntConsumer entry) {
 		final AtomicInteger next = new AtomicInteger();
 		final Object lock = new Object();
 		final int[] failedAt = { n };
@@ -199,8 +205,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			}
 		};
 		List<Thread> helpers = new ArrayList<Thread>();
-		// Few entries are not worth a thread each
-		for (int k = 1; k < Math.min(LOOKUPS, n / 8); k++) {
+		for (int k = 1; k < Math.min(atOnce, n); k++) {
 			Thread t = new Thread(work, "PFV folder lookup " + k);
 			t.setDaemon(true);
 			try {

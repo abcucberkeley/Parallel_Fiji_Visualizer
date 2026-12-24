@@ -8,6 +8,7 @@ import java.awt.image.ColorModel;
 import java.util.*;
 
 import edu.abc.berkeley.FastPlanes;
+import edu.abc.berkeley.FolderPlanes;
 import edu.abc.berkeley.FolderPrefetch;
 import edu.abc.berkeley.PRT;
 import edu.abc.berkeley.PRZ;
@@ -213,6 +214,9 @@ public class ParallelFolderOpener implements PlugIn {
 		// Matt: why the first TIFF the check below passed by could not be
 		// opened, thrown if no file tells the size
 		RuntimeException unopened = null;
+		// PFV: the files as planes that are read as they are shown (null: they are
+		// opened one after another, below)
+		FolderPlanes planes = null;
 		try {
 			for (int i=0; i<list.length; i++) {
 				Opener opener = new Opener();
@@ -421,13 +425,17 @@ public class ParallelFolderOpener implements PlugIn {
 			// window subtitle (60 characters at most) shows the tile/time point
 			// of the current slice instead of a shared prefix
 			String[] labels = SeriesLayout.distinguishingNames(files);
+			// PFV: TIFFs of one size and type, shown as they are, need not be opened
+			// one by one for a virtual stack
+			if (openAsVirtualStack && scale==100.0 && !convertToRGB && !(stackWidth>0 && stackHeight>0) && !dicomImages)
+				planes = FolderPlanes.of(directory, files, files, described, layout, bitDepth);
 			// Matt: small TIFFs and Zarrs are read several at a time, ahead of
 			// this loop, which still takes them one by one in order
 			FolderPrefetch prefetch = openAsVirtualStack ? null : FolderPrefetch.start(directory, files, described);
 			ProgressEstimator.beginBatch(files.length);
 			try {
 			// open images as stack
-			for (int i=0; i<files.length; i++) {
+			for (int i=0; planes==null && i<files.length; i++) {
 				ProgressEstimator.batchItem(i+1);
 				Opener opener = new Opener();
 				opener.setSilentMode(true);
@@ -615,6 +623,17 @@ public class ParallelFolderOpener implements PlugIn {
 			IJ.outOfMemory("FolderOpener");
 			if (stack!=null) stack.trim();
 		}
+		if (planes!=null) {
+			// PFV: the first file tells the rest, as of ImageJ's virtual stacks
+			ImagePlus one = planes.takeFirst();
+			fi = one.getOriginalFileInfo();
+			info1 = (String)one.getProperty("Info");
+			cal = one.getCalibration();
+			min = one.getProcessor().getMin();
+			max = one.getProcessor().getMax();
+			stack = new ParallelVirtualStack(planes);
+			stack.setColorModel(one.getProcessor().getColorModel());
+		}
 		if (stack!=null && stack.size()>0) {
 			
 			/*
@@ -694,6 +713,11 @@ public class ParallelFolderOpener implements PlugIn {
 					imp2.setDimensions(layout.channels, 1, layout.frames);
 					imp2.setOpenAsHyperStack(true);
 				}
+			}
+			// PFV: the same for planes that are read in this order already
+			if (planes!=null && planes.isHyperstack) {
+				imp2.setDimensions(planes.channels, planes.depth, planes.frames);
+				imp2.setOpenAsHyperStack(true);
 			}
 			if (arg==null && !saveImage) {
 				String time = (System.currentTimeMillis()-t0)/1000.0 + " seconds";

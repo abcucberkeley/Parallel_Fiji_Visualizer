@@ -87,6 +87,9 @@ public class PWT {
 	}
 
 	private static void writeTiff(ImagePlus cImagePlus, ImageStack cImageStack, String fileName) {
+		// (a folder's file also by the writer below, which would leave it whole
+		// but replace one of the folder's images by all of them)
+		if(cImageStack instanceof ParallelVirtualStack && ((ParallelVirtualStack) cImageStack).fileNames() != null) refuseOwnSource(cImagePlus, new File(fileName));
 		// Special case for ImageJ images
 		FileInfo info = cImagePlus.getOriginalFileInfo();
 		if(info!=null) {
@@ -261,8 +264,10 @@ public class PWT {
 			String folder = stack.getDirectory();
 			// (the slices of one file have one name: looked at once)
 			Set<String> names = new LinkedHashSet<String>();
-			for(int i = 1, n = stack.getSize(); folder != null && i <= n; i++) {
-				String name = stack.getFileName(i);
+			// (every file of a folder the plugin reads, also of slices deleted since: they are read along with others)
+			String[] all = stack instanceof ParallelVirtualStack ? ((ParallelVirtualStack) stack).fileNames() : null;
+			for(int i = 1, n = all != null ? all.length : stack.getSize(); folder != null && i <= n; i++) {
+				String name = all != null ? all[i - 1] : stack.getFileName(i);
 				if(name != null && names.add(name) && name.equalsIgnoreCase(target.getName()) && isOrIsIn(new File(folder, name), target)) return true;
 			}
 			// Under another name it can be one of them too: through a link, symbolic or hard

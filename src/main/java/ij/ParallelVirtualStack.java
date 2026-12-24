@@ -14,13 +14,14 @@ import java.util.Properties;
 
 import edu.abc.berkeley.FailedStep;
 import edu.abc.berkeley.FastPlanes;
+import edu.abc.berkeley.FolderPlanes;
 import edu.abc.berkeley.HeapFit;
 import edu.abc.berkeley.TiffImage;
 import edu.abc.berkeley.ZarrImage;
 
 /**
- * The planes of a Zarr or TIFF image too large for memory, read as they are
- * shown. An ImageJ VirtualStack, so that ImageJ's own commands (Save As Tiff,
+ * The planes of a Zarr or TIFF image too large for memory, or of a folder's
+ * files, read as they are shown. An ImageJ VirtualStack, so that ImageJ's own commands (Save As Tiff,
  * Duplicate, Substack) treat it as one. Every public method of VirtualStack
  * is overridden, as VirtualStack's own fields describe a folder of files and
  * stay empty here; so must be any that a later ImageJ adds.
@@ -68,6 +69,7 @@ public class ParallelVirtualStack extends VirtualStack {
 	// under way, which is often the very block it needs.
 	private ZarrImage zarr;
 	private TiffImage tiff;
+	private FolderPlanes folder;
 	private long x0, y0, z0;          // the window's corner in the image
 	private int depth = 1, channels = 1, frames = 1;
 	private int maxBlockPlanes = 16;   // caps the stall of a single fetch
@@ -99,6 +101,11 @@ public class ParallelVirtualStack extends VirtualStack {
 	private int fromC, toC = 1;         // the channels of a block
 	private int run = 1;                // its planes along z or t
 	private long usedKept;              // planes kept beside the block read ahead
+
+	// --- Whether the planes asked for follow each other (of a folder, see planesPerBlock) ---
+	private static final long FEW_BYTES = 64L << 20;   // of the planes read at once after a jump
+	private int asked = 1, stride;      // the plane asked for last, and the step to it
+	private int travelled;              // steps in a row that were short, or like the one before
 
 	/** The channels asked for at one place. */
 	private static final class Channels {
@@ -226,9 +233,29 @@ public class ParallelVirtualStack extends VirtualStack {
 	 * blocks held stay reusable. Three blocks may be held (see planesKept):
 	 * their pixels are at most three eighths of the heap, which large planes
 	 * may take twice (HeapFit).
+	 * <p>
+	 * A folder's planes may each be in a file of its own, and a block then
+	 * takes as many reads: after a jump 4 planes (or 64 MB of them, if that is
+	 * fewer) are read at once, and up to four times as many while the planes
+	 * asked for follow each other.
 	 */
 	private int planesPerBlock() {
-		return Integer.highestOneBit((int) Math.max(1, Math.min(maxBlockPlanes, planesInAnEighth())));
+		long most = Math.min(maxBlockPlanes, planesInAnEighth());
+		if (folder != null) {
+			int times = travelled < 8 ? 1 : travelled < 16 ? 2 : 4;
+			most = Math.min(most, Math.min(4 * times, FEW_BYTES * times / planeBytes()));
+		}
+		return Integer.highestOneBit((int) Math.max(1, most));
+	}
+
+	/** Notes that plane n is asked for. */
+	private void travel(int n) {
+		// (plane 1 again and again is no move, see planeOne)
+		if (n == asked || (n == 1 && lastC >= 0)) return;
+		int step = n - asked;
+		travelled = Math.abs(step) <= 16 || step == stride ? travelled + 1 : 0;
+		stride = step;
+		asked = n;
 	}
 
 	/**
@@ -308,6 +335,7 @@ public class ParallelVirtualStack extends VirtualStack {
 	 * Overridable for tests.
 	 */
 	protected Object[] readBox(int cStart, int cEnd, int zStart, int zEnd, int tStart, int tEnd, boolean showProgress) {
+		if (folder != null) return folder.read(cStart, cEnd, zStart, zEnd, tStart, tEnd, showProgress);
 		if (cEnd - cStart == 1 && tEnd - tStart == 1) return readBlock(cStart, tStart, zStart, zEnd, showProgress);
 		return readZarr(cStart, cEnd, zStart, zEnd, tStart, tEnd, showProgress);
 	}
@@ -328,7 +356,7 @@ public class ParallelVirtualStack extends VirtualStack {
 
 	/** The pixels of plane n (1-based, in czt order), reading its block if needed. Called holding this stack's lock. */
 	private Object pixelsOf(int n) {
-		if (zarr == null && tiff == null) throw new IllegalStateException("This virtual stack has no image to read");
+		if (!hasImage()) throw new IllegalStateException("This virtual stack has no image to read");
 		int i = n - 1;
 		int c = i % channels, z = (i / channels) % depth, t = i / (channels * depth);
 		// One read at a time: wait for the one under way, then look again
@@ -832,6 +860,20 @@ public class ParallelVirtualStack extends VirtualStack {
 		Arrays.fill(names, "");
 	}
 
+	/** The planes of a folder's files, in ImageJ's czt order. */
+	public ParallelVirtualStack(FolderPlanes folder) {
+		super(folder.width, folder.height);
+		this.folder = folder;
+		this.width = folder.width;
+		this.height = folder.height;
+		this.channels = folder.channels;
+		this.depth = folder.depth;
+		this.frames = folder.frames;
+		this.path = folder.directory;
+		this.bitDepth = folder.bits;
+		nSlices = folder.planes;
+	}
+
 	/** Creates a virtual stack with no backing storage.
 	This example creates a one million slice virtual
 	stack that uses just 1MB of RAM:
@@ -854,9 +896,15 @@ public class ParallelVirtualStack extends VirtualStack {
 		this.bitDepth = depth;
 	}
 
-	/** Whether the planes come from an image (a Zarr or a TIFF) rather than from files or nothing. */
+	/** Whether the planes are read by the plugin (from a Zarr, a TIFF or a folder's files) rather than there being none. */
 	private boolean hasImage() {
-		return zarr != null || tiff != null;
+		return zarr != null || tiff != null || folder != null;
+	}
+
+	/** The image's plane (1-based) that slice n shows. */
+	private int planeOf(int n) {
+		n = translate(n);  // update n for hyperstacks not in the default CZT order
+		return planeOfSlice != null ? planeOfSlice[n-1] : n;
 	}
 
 	/** Adds an image to the end of the stack. The argument 
@@ -982,16 +1030,16 @@ public class ParallelVirtualStack extends VirtualStack {
 			return ip;
 		}
 		int after = nSlices - n;
-		n = translate(n);  // update n for hyperstacks not in the default CZT order
-		if (planeOfSlice != null) n = planeOfSlice[n-1];
+		n = planeOf(n);
 		Object pixels;
 		try {
 			synchronized (this) {
+				travel(n);
 				pixels = pixelsOf(n);
 			}
 		}
 		catch (RuntimeException | OutOfMemoryError e) {
-			if (hasImage()) failedStep.tell(tiff != null ? tiff.title : zarr.title, e);
+			if (hasImage()) failedStep.tell(folder != null ? folder.title : tiff != null ? tiff.title : zarr.title, e);
 			throw e;
 		}
 		int w = getWidth(), h = getHeight();
@@ -1036,6 +1084,8 @@ public class ParallelVirtualStack extends VirtualStack {
 	/** Returns the label of the Nth image. */
 	@Override
 	public String getSliceLabel(int n) {
+		if (folder!=null)
+			return folder.label(planeOf(n)-1);
 		if (labels==null)
 			return null;
 		String label = labels[n-1];
@@ -1076,6 +1126,11 @@ public class ParallelVirtualStack extends VirtualStack {
 		return tiff != null ? tiff.path : zarr != null ? zarr.path : null;
 	}
 
+	/** The names of all files of the folder whose planes these are, or null for any other stack. */
+	public String[] fileNames() {
+		return folder != null ? folder.fileNames() : null;
+	}
+
 	/** Returns the path to the directory containing the images. */
 	@Override
 	public String getDirectory() {
@@ -1085,6 +1140,8 @@ public class ParallelVirtualStack extends VirtualStack {
 	/** Returns the file name of the specified slice, were 1<=n<=nslices. */
 	@Override
 	public String getFileName(int n) {
+		if (folder!=null)
+			return folder.fileName(planeOf(n)-1);
 		return names[n-1];
 	}
 	
