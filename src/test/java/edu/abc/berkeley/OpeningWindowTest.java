@@ -14,6 +14,7 @@ import static org.junit.Assume.assumeFalse;
 
 import java.awt.Adjustable;
 import java.awt.Button;
+import java.awt.Color;
 import java.awt.Component;
 import java.awt.Container;
 import java.awt.Dialog;
@@ -42,6 +43,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -70,7 +72,9 @@ import ij.gui.StackWindow;
 import ij.io.FileSaver;
 import ij.plugin.Duplicator;
 import ij.plugin.ParallelFolderOpener;
+import ij.plugin.frame.ContrastAdjuster;
 import ij.process.ColorProcessor;
+import ij.process.LUT;
 
 /**
  * Images shown with their first plane while the rest is read (Opening), in
@@ -150,6 +154,7 @@ public class OpeningWindowTest {
 			run("a folder", dir.getPath(), InWindows::folder);
 			run("a folder dropped", dir.getPath(), InWindows::folderDropped);
 			run("composites dropped", dir.getPath(), InWindows::compositesDropped);
+			run("composites dropped beside the adjuster", dir.getPath(), InWindows::compositesDroppedBesideTheAdjuster);
 			// (the last: the two threads never let go of each other if it fails)
 			run("the wheel beside a command", deep, InWindows::wheelBesideACommand);
 			FOUND.add("done");
@@ -247,21 +252,118 @@ public class OpeningWindowTest {
 				closed(imp);
 			}
 			ImagePlus.removeImageListener(changes);
-			// Changed between the two, its range is drawn as ImageJ draws it
-			int[] sums = new int[2];
-			for (boolean ahead : new boolean[] { false, true }) {
-				ImagePlus imp = HeldOpening.made(6, 300, 200);
-				for (int n = 1; n <= 6; n++) for (int k = 0; k < 60000; k++) ((short[]) imp.getStack().getPixels(n))[k] = (short) (k % 300 * n);
-				imp.setDimensions(3, 2, 1);
-				CompositeImage composite = ahead ? new DrawnComposite(imp, IJ.COMPOSITE) : new CompositeImage(imp, IJ.COMPOSITE);
-				if (ahead) ((DrawnComposite) composite).drawAhead();
-				else composite.getImage();
-				composite.getProcessor().setMinAndMax(0, 77);
-				composite.show();
-				sums[ahead ? 1 : 0] = Arrays.hashCode((int[]) new ColorProcessor(composite.getImage()).getPixels());
-				closed(composite);
+			// Changed between the two, it is drawn as ImageJ draws it, and not as it was
+			LUT gray = LUT.createLutFromColor(Color.white);
+			for (String change : new String[] { "nothing", "a range", "a table", "active channels", "the projection" }) {
+				int[] sums = new int[2], first = new int[2];
+				for (int k = 0; k < 2; k++) {
+					ImagePlus imp = HeldOpening.made(6, 300, 200);
+					for (int n = 1; n <= 6; n++) for (int i = 0; i < 60000; i++) ((short[]) imp.getStack().getPixels(n))[i] = (short) (i % 300 * n);
+					imp.setDimensions(3, 2, 1);
+					CompositeImage composite = k == 1 ? new DrawnComposite(imp, IJ.COMPOSITE) : new CompositeImage(imp, IJ.COMPOSITE);
+					// (what is summed up differs from the brightest only where the colors overlap)
+					if (change.equals("the projection")) for (int c = 1; c <= 3; c++) composite.setChannelLut(gray, c);
+					if (k == 1) ((DrawnComposite) composite).drawAhead();
+					first[k] = Arrays.hashCode((int[]) new ColorProcessor(composite.getImage()).getPixels());
+					if (change.equals("a range")) composite.getProcessor().setMinAndMax(0, 77);
+					else if (change.equals("a table")) composite.setLuts(new LUT[] { gray, gray, gray });
+					else if (change.equals("active channels")) composite.getActiveChannels()[1] = false;
+					else if (change.equals("the projection")) composite.setProp("CompositeProjection", "Max");
+					composite.show();
+					sums[k] = Arrays.hashCode((int[]) new ColorProcessor(composite.getImage()).getPixels());
+					if (k == 1) check("drawn ahead, then changed: " + change + ", its picture used", change.equals("nothing"), ((DrawnComposite) composite).isUsed);
+					closed(composite);
+				}
+				check("drawn ahead, then changed: " + change, sums[0], sums[1]);
+				check("the pictures before and after the change: " + change + ", the same", change.equals("nothing"), first[0] == sums[0]);
 			}
-			check("a range set after it was drawn ahead", sums[0], sums[1]);
+			// A change of an image that is still to be drawn is told once it is
+			AtomicInteger told = new AtomicInteger();
+			ImagePlus made = HeldOpening.made(3, 300, 200);
+			made.setDimensions(3, 1, 1);
+			DrawnComposite composite = new DrawnComposite(made, IJ.COMPOSITE);
+			ImageListener counts = new ImageListener() {
+				@Override
+				public void imageOpened(ImagePlus i) { }
+
+				@Override
+				public void imageClosed(ImagePlus i) { }
+
+				@Override
+				public void imageUpdated(ImagePlus i) {
+					if (i == composite) told.incrementAndGet();
+				}
+			};
+			ImagePlus.addImageListener(counts);
+			composite.setTitle("another title");
+			EventQueue.invokeAndWait(() -> {});
+			check("changes told before it is drawn", 0, told.get());
+			composite.drawAhead();
+			EventQueue.invokeAndWait(() -> {});
+			check("changes told once it is drawn", 1, told.get());
+			ImagePlus.removeImageListener(counts);
+		}
+
+		/** Composites dropped while ImageJ's window for brightness and contrast is open leave the selection on the image that is open: their readers draw one after another. */
+		private static void compositesDroppedBesideTheAdjuster() throws Exception {
+			File dir = new File(path, "adjuster");
+			dir.mkdir();
+			List<File> files = new ArrayList<File>();
+			for (int i = 0; i < 6; i++) {
+				ImagePlus imp = HeldOpening.made(3, 300, 200);
+				imp.setDimensions(3, 1, 1);
+				files.add(new File(dir, "a" + i + ".tif"));
+				new FileSaver(new CompositeImage(imp, IJ.COMPOSITE)).saveAsTiffStack(files.get(i).getPath());
+			}
+			AtomicInteger now = new AtomicInteger(), most = new AtomicInteger();
+			// (the window's update takes the selection off the current image and puts it back)
+			ImagePlus open = new ImagePlus("open", HeldOpening.made(1, 300, 200).getProcessor()) {
+				@Override
+				public void deleteRoi() {
+					boolean reader = Thread.currentThread().getName().startsWith("PFV folder reader");
+					if (reader) most.accumulateAndGet(now.incrementAndGet(), Math::max);
+					super.deleteRoi();
+					if (!reader) return;
+					IJ.wait(200);
+					now.decrementAndGet();
+				}
+			};
+			ContrastAdjuster[] adjuster = new ContrastAdjuster[1];
+			EventQueue.invokeAndWait(() -> {
+				open.show();
+				adjuster[0] = new ContrastAdjuster();
+				adjuster[0].run("");
+			});
+			settle();
+			EventQueue.invokeAndWait(() -> {
+				WindowManager.setCurrentWindow(open.getWindow());
+				open.setRoi(20, 30, 40, 50);
+			});
+			int before = WindowManager.getImageCount();
+			CyclicBarrier both = new CyclicBarrier(2);
+			System.setProperty(FolderPrefetch.READERS_PROPERTY, "3");
+			FolderPrefetch.readsForTests = i -> {
+				if (i < 2) try {
+					both.await(20, TimeUnit.SECONDS);
+				}
+				catch (Exception e) {
+					throw new RuntimeException(e);
+				}
+			};
+			try {
+				Dropped.open(files);
+				check("composites opened beside the adjuster", true, FailedStepTest.until(() -> WindowManager.getImageCount() == before + 6));
+				settle();
+			}
+			finally {
+				FolderPrefetch.readsForTests = null;
+				System.clearProperty(FolderPrefetch.READERS_PROPERTY);
+			}
+			check("readers that updated the adjuster at once", 1, most.get());
+			check("the selection", "java.awt.Rectangle[x=20,y=30,width=40,height=50]", open.getRoi() == null ? null : open.getRoi().getBounds().toString());
+			EventQueue.invokeAndWait(() -> adjuster[0].close());
+			for (File f : files) closed(WindowManager.getImage(f.getName()));
+			closed(open);
 		}
 
 		/** A folder's image, there with its first file, takes the range of all files as they are read, unless the user sets one, and is then drawn as one opened without this. */

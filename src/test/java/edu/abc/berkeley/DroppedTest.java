@@ -19,6 +19,8 @@ import java.io.PrintStream;
 import java.io.RandomAccessFile;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -811,6 +813,40 @@ public class DroppedTest {
 		room(1, 12);
 		List<ImagePlus> images = dropped(files);
 		assertEquals("in memory", 12, images.size() - virtual(images), 1);
+	}
+
+	/** Room is kept for files too whose description is damaged: they open without it, with as many as virtual stacks. */
+	@Test
+	public void roomForFilesOfADamagedDescription() throws Exception {
+		int n = 24;
+		int[] virtual = new int[2];
+		for (int damaged = 0; damaged < 2; damaged++) {
+			List<File> files = new ArrayList<File>();
+			for (int k = 0; k < n; k++) {
+				ImageStack stack = new ImageStack(256, 256);
+				for (int z = 0; z < 8; z++) stack.addSlice(null, new short[256 * 256]);
+				File f = new File(tmp.getRoot(), "damaged" + damaged + "_" + k + ".tif");
+				assertTrue(new FileSaver(new ImagePlus(f.getName(), stack)).saveAsTiffStack(f.getPath()));
+				if (damaged == 1) {
+					// (the description's length, in the first directory, is one that no file has)
+					ByteBuffer b = ByteBuffer.wrap(Files.readAllBytes(f.toPath()));
+					b.order(b.get(0) == 'I' ? ByteOrder.LITTLE_ENDIAN : ByteOrder.BIG_ENDIAN);
+					int entry = b.getInt(4) + 2;
+					while (b.getShort(entry) != 270) entry += 12;
+					b.putInt(entry + 4, Integer.MAX_VALUE);
+					Files.write(f.toPath(), b.array());
+				}
+				files.add(f);
+			}
+			HeapFit.heapForTests = taken() + HeapFit.headroom(8, 2 * 256 * 256) + n / 2 * HeapFit.needed(8, 2 * 256 * 256);
+			List<ImagePlus> images = dropped(files);
+			assertEquals(lines().toString(), n, images.size());
+			for (ImagePlus imp : images) assertEquals(8, imp.getStackSize());
+			virtual[damaged] = virtual(images);
+			images.clear();
+		}
+		assertTrue("virtual: " + virtual[0], virtual[0] > n / 2);
+		assertEquals("virtual", virtual[0], virtual[1], 1);
 	}
 
 	/** What fails while the plugin opens something else does not keep the files after it from being tried, nor does a file whose size cannot be told. */

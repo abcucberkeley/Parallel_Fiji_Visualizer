@@ -1,11 +1,15 @@
 package edu.abc.berkeley;
 
 import java.awt.Image;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 import ij.CompositeImage;
 import ij.IJ;
 import ij.ImagePlus;
 import ij.process.ImageProcessor;
+import ij.process.LUT;
 
 /**
  * ImageJ's image whose channels are shown together, of a file dropped with
@@ -21,6 +25,7 @@ final class DrawnComposite extends CompositeImage {
 	private Image drawn;
 	private int channel, slice, frame;
 	private double min, max;
+	private List<Object> colors;
 	/** The thread that is in show(), and it alone may use the picture: what others change is to be seen. */
 	private Thread showing;
 	/** Whether listeners may hear of changes, and whether there was one that they are still to hear of. */
@@ -49,7 +54,18 @@ final class DrawnComposite extends CompositeImage {
 		frame = getFrame();
 		min = ip.getMin();
 		max = ip.getMax();
+		colors = colors();
 		drawn = picture;
+	}
+
+	/** What else the picture depends on: the channels' tables and ranges, which of them are shown, and how they are put together. */
+	private List<Object> colors() {
+		List<Object> colors = new ArrayList<Object>();
+		// (their values: the objects are changed in place, and Java 8's equals does not look at a table's colors)
+		for (LUT lut : getLuts()) colors.addAll(Arrays.<Object>asList(lut.min, lut.max, Arrays.toString(lut.getBytes())));
+		colors.add(Arrays.toString(getActiveChannels()));
+		colors.add(getProp("CompositeProjection"));
+		return colors;
 	}
 
 	/**
@@ -106,6 +122,7 @@ final class DrawnComposite extends CompositeImage {
 	/** Whether the picture is what drawing the image would make now. */
 	private boolean isDrawn() {
 		return drawn != null && showing == Thread.currentThread() && img == drawn && getMode() == IJ.COMPOSITE && ip != null
-			&& getChannel() == channel && getSlice() == slice && getFrame() == frame && ip.getMin() == min && ip.getMax() == max;
+			&& getChannel() == channel && getSlice() == slice && getFrame() == frame && ip.getMin() == min && ip.getMax() == max
+			&& colors().equals(colors);
 	}
 }

@@ -1,5 +1,6 @@
 package edu.abc.berkeley;
 
+import java.awt.Window;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -26,7 +27,9 @@ import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
 import ij.Prefs;
+import ij.WindowManager;
 import ij.io.FileInfo;
+import ij.plugin.frame.ContrastAdjuster;
 
 /**
  * Opens a folder's TIFFs and Zarrs several at a time, ahead of the folder
@@ -382,7 +385,13 @@ public final class FolderPrefetch implements AutoCloseable {
 	private static int together(TiffImage t) {
 		int channels = t.channels();
 		if (channels == 1 && t.planes() > 1) {
-			FileInfo[] info = ImageJDescription.read(t.path, t.directories());
+			FileInfo[] info;
+			try {
+				info = ImageJDescription.read(t.path, t.directories());
+			}
+			catch (RuntimeException | Error e) {
+				return 1; // (a damaged one: PRT opens the file without it)
+			}
 			String text = info != null && info.length > 0 ? info[0].description : null;
 			if (text == null || !text.contains("mode=composite")) return 1;
 			Matcher m = CHANNELS.matcher(text);
@@ -1130,9 +1139,32 @@ public final class FolderPrefetch implements AutoCloseable {
 		if (imp != null) imp.getStack();
 		// A dropped image's window is made next. Drawing a big plane for it takes
 		// longer than making it, so the reader does that too
-		if (dropped && imp instanceof DrawnComposite) ((DrawnComposite) imp).drawAhead();
-		else if (dropped && imp.getWidth() * (long) imp.getHeight() >= DRAWN) imp.getImage();
+		if (dropped && imp instanceof CompositeImage && isAdjusterOpen()) {
+			synchronized (ADJUSTER) {
+				draw(imp);
+			}
+		}
+		else if (dropped) draw(imp);
 		return imp;
+	}
+
+	private static void draw(ImagePlus imp) {
+		if (imp instanceof DrawnComposite) ((DrawnComposite) imp).drawAhead();
+		else if (imp.getWidth() * (long) imp.getHeight() >= DRAWN) imp.getImage();
+	}
+
+	/**
+	 * Taken by a reader that draws a composite while ImageJ's window for
+	 * brightness and contrast is open. The first drawing updates that window,
+	 * which takes the selection off the current image for a moment: of two at
+	 * once, the second found none and left the image without. Only readers
+	 * take it, before all else, and nothing but the drop's opener waits for them.
+	 */
+	private static final Object ADJUSTER = new Object();
+
+	private static boolean isAdjusterOpen() {
+		for (Window w : WindowManager.getAllNonImageWindows()) if (w instanceof ContrastAdjuster) return true;
+		return false;
 	}
 
 	/** Exactly how the folder opener opens a TIFF or Zarr. */
