@@ -358,7 +358,7 @@ public class FolderPrefetchTest {
 			big.setLength(100L << 20);
 		}
 		System.setProperty(FolderPrefetch.READERS_PROPERTY, "4");
-		FolderPrefetch prefetch = FolderPrefetch.start(dir.getPath(), names, null);
+		FolderPrefetch prefetch = FolderPrefetch.start(dir.getPath(), names, null, null);
 		System.clearProperty(FolderPrefetch.READERS_PROPERTY);
 		assertNotNull(prefetch);
 		try {
@@ -559,7 +559,7 @@ public class FolderPrefetchTest {
 		long image = HeapFit.needed(1, 2L * w * h);
 		// 24 readers' window is 48 files; an eighth of the heap holds as many images as given
 		for (int[] c : new int[][] { { 1000, 48 }, { 32, 31 }, { 16, 16 } }) {
-			FolderPrefetch p = FolderPrefetch.start(dir.getPath(), names, first, 24, 8 * c[0] * image);
+			FolderPrefetch p = FolderPrefetch.start(dir.getPath(), names, first, null, 24, 8 * c[0] * image);
 			try {
 				for (int i = 0; i <= 16; i++) {
 					assertNotNull(p.take(i));
@@ -572,7 +572,7 @@ public class FolderPrefetchTest {
 			}
 		}
 		// Not described: the images taken tell
-		FolderPrefetch p = FolderPrefetch.start(dir.getPath(), names, null, 24, 8 * 32 * image);
+		FolderPrefetch p = FolderPrefetch.start(dir.getPath(), names, null, null, 24, 8 * 32 * image);
 		try {
 			assertEquals("one for 8 files", 18, p.readers);
 			for (int i = 0; i <= 16; i++) p.take(i);
@@ -595,7 +595,7 @@ public class FolderPrefetchTest {
 		for (boolean mac : new boolean[] { true, false }) {
 			FolderPrefetch.macDiskForTests = p -> mac;
 			for (boolean list : new boolean[] { false, true }) {
-				try (FolderPrefetch p = list ? FolderPrefetch.startList(paths, 10, 64L << 30) : FolderPrefetch.start(dir.getPath(), names, first, 10, 64L << 30)) {
+				try (FolderPrefetch p = list ? FolderPrefetch.startList(paths, 10, 64L << 30) : FolderPrefetch.start(dir.getPath(), names, first, null, 10, 64L << 30)) {
 					for (int i = 0; i < names.length; i++) assertNotNull(p.take(i));
 					assertEquals("readers, a Mac's disk: " + mac + ", a list: " + list, mac ? 5 : 32, p.readersNow());
 				}
@@ -613,7 +613,7 @@ public class FolderPrefetchTest {
 		first = TiffImage.open(paths[0]);
 		FolderPrefetch.macDiskForTests = p -> true;
 		for (boolean list : new boolean[] { false, true }) {
-			try (FolderPrefetch p = list ? FolderPrefetch.startList(paths, 10, 64L << 30) : FolderPrefetch.start(compressed.getPath(), names, first, 10, 64L << 30)) {
+			try (FolderPrefetch p = list ? FolderPrefetch.startList(paths, 10, 64L << 30) : FolderPrefetch.start(compressed.getPath(), names, first, null, 10, 64L << 30)) {
 				for (int i = 0; i < names.length; i++) assertNotNull(p.take(i));
 				assertEquals("readers of bigger images, a list: " + list, 10, p.readersNow());
 			}
@@ -651,7 +651,7 @@ public class FolderPrefetchTest {
 		String[] names = numbered(dir, 200), paths = new String[60];
 		for (int i = 0; i < paths.length; i++) paths[i] = new File(dir, names[i]).getPath();
 		for (int[] c : new int[][] { { 60, 8 }, { 71, 8 }, { 80, 10 }, { 200, 25 } }) {
-			try (FolderPrefetch p = FolderPrefetch.start(dir.getPath(), java.util.Arrays.copyOf(names, c[0]), null, 24, 64L << 30)) {
+			try (FolderPrefetch p = FolderPrefetch.start(dir.getPath(), java.util.Arrays.copyOf(names, c[0]), null, null, 24, 64L << 30)) {
 				assertEquals(c[0] + " files", c[1], p.readers);
 			}
 		}
@@ -664,7 +664,7 @@ public class FolderPrefetchTest {
 		}
 		String[] same = new String[60];
 		java.util.Arrays.fill(same, "a.tif");
-		try (FolderPrefetch p = FolderPrefetch.start(bigger.getPath(), same, null, 24, 64L << 30)) {
+		try (FolderPrefetch p = FolderPrefetch.start(bigger.getPath(), same, null, null, 24, 64L << 30)) {
 			assertEquals("files over 1 MB", 24, p.readers);
 		}
 	}
@@ -695,7 +695,7 @@ public class FolderPrefetchTest {
 		TiffImage first = TiffImage.open(new File(dir, names[0]).getPath());
 		long image = HeapFit.needed(1, 2L * 512 * 512);
 		// 3/4 of this heap are 120 images; it has room for 10 readers
-		FolderPrefetch p = FolderPrefetch.start(dir.getPath(), names, first, 24, 160 * image);
+		FolderPrefetch p = FolderPrefetch.start(dir.getPath(), names, first, null, 24, 160 * image);
 		try {
 			assertEquals(10, p.readers);
 			for (int i = 0; i < names.length; i++) {
@@ -716,7 +716,7 @@ public class FolderPrefetchTest {
 		Files.copy(new File(dir, names[0]).toPath(), new File(big, names[0]).toPath());
 		writer.parallelWriteTiff(new File(big, names[1]).getPath(), new short[1][2048 * 4096], 2048, 4096, 1, 16);
 		for (int f = 2; f < 100; f++) Files.copy(new File(big, names[1]).toPath(), new File(big, names[f]).toPath());
-		p = FolderPrefetch.start(big.getPath(), java.util.Arrays.copyOf(names, 100), first, 24, 16 * 12 * image);
+		p = FolderPrefetch.start(big.getPath(), java.util.Arrays.copyOf(names, 100), first, null, 24, 16 * 12 * image);
 		try {
 			assertEquals(12, p.readers);
 			for (int i = 0; i < 100; i++) {
@@ -730,7 +730,7 @@ public class FolderPrefetchTest {
 
 		// Readers asked for by the property are there from the start, and stay
 		System.setProperty(FolderPrefetch.READERS_PROPERTY, "12");
-		p = FolderPrefetch.start(dir.getPath(), names, first, 24, 160 * image);
+		p = FolderPrefetch.start(dir.getPath(), names, first, null, 24, 160 * image);
 		try {
 			for (int i = 0; i < names.length; i++) {
 				p.take(i);
@@ -762,7 +762,7 @@ public class FolderPrefetchTest {
 			names[f] = String.format("f%03d.tif", f);
 			if (f > 0) Files.copy(new File(dir, names[0]).toPath(), new File(dir, names[f]).toPath());
 		}
-		FolderPrefetch p = FolderPrefetch.start(dir.getPath(), names, null);
+		FolderPrefetch p = FolderPrefetch.start(dir.getPath(), names, null, null);
 		assertNotNull(p);
 		assertNotNull(p.take(0));
 		p.close();
@@ -782,7 +782,7 @@ public class FolderPrefetchTest {
 
 	private static FolderPrefetch ahead(File dir, String[] names, boolean list, int readers) {
 		System.setProperty(FolderPrefetch.READERS_PROPERTY, Integer.toString(readers));
-		if (!list) return FolderPrefetch.start(dir.getPath(), names, null);
+		if (!list) return FolderPrefetch.start(dir.getPath(), names, null, null);
 		String[] paths = new String[names.length];
 		for (int f = 0; f < names.length; f++) paths[f] = new File(dir, names[f]).getPath();
 		return FolderPrefetch.startList(paths);
@@ -1076,7 +1076,10 @@ public class FolderPrefetchTest {
 				if (!kind.equals("sub") && !kind.equals("group") && !kind.equals("dirlink")) kept.add(name);
 			}
 		}
-		assertArrayEquals(kept.toArray(), FolderPrefetch.withoutSubfolders(dir.getPath(), all.toArray(new String[0])));
+		List<String> inOrder = new ArrayList<String>(java.util.Arrays.asList(dir.list()));
+		assertEquals(new HashSet<String>(all), new HashSet<String>(inOrder));
+		inOrder.retainAll(kept);
+		for (boolean atOnce : new boolean[] { false, true }) assertEquals(inOrder, java.util.Arrays.asList(FolderListing.of(dir.getPath(), atOnce).withoutSubfolders()));
 	}
 
 	/** Counts the lookups and opens of one folder's entries, through the checks Java makes before each. */
@@ -1141,7 +1144,8 @@ public class FolderPrefetchTest {
 			System.setSecurityManager(before);
 		}
 		assertEquals(3, imp.getStackSize());
-		assertTrue("entries asked for at once: " + requests.most, requests.most >= 8);
+		// (Windows tells all in one listing: FolderListingTest.askedOnce; it asks for none, but where a security manager is to be asked too)
+		if (!IJ.isWindows()) assertTrue("entries asked for at once: " + requests.most, requests.most >= 8);
 		assertEquals(requests.opens.toString(), 3, requests.opens.size());
 		assertEquals("opens of each TIFF by Java: " + requests.opens, new HashSet<Integer>(Collections.singleton(1)), new HashSet<Integer>(requests.opens.values()));
 	}

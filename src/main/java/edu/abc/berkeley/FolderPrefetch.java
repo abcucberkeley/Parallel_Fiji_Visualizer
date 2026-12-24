@@ -155,22 +155,6 @@ public final class FolderPrefetch implements AutoCloseable {
 	static volatile boolean noThreadsForTests = false;
 
 	/**
-	 * The entries of a folder that are not subfolders, in their order; Zarr
-	 * images are folders, told apart by their metadata.
-	 */
-	public static String[] withoutSubfolders(String directory, String[] names) {
-		final boolean[] keep = new boolean[names.length];
-		lookUp(names.length, i -> {
-			File f = new File(directory, names[i]);
-			keep[i] = !f.isDirectory() || ZarrMetadata.isImage(f);
-		});
-		List<String> kept = new ArrayList<String>(names.length);
-		for (int i = 0; i < names.length; i++)
-			if (keep[i]) kept.add(names[i]);
-		return kept.size() < names.length ? kept.toArray(new String[0]) : names;
-	}
-
-	/**
 	 * Asks for each of n entries, up to {@link #LOOKUPS} at a time on threads
 	 * of its own and this one, and returns when all are done. What the first
 	 * entry (in order) that fails throws is thrown, as one after another would.
@@ -237,23 +221,30 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * Reads ahead for the folder's files (in the order the opener takes them),
 	 * or returns null when one at a time is as fast: for big files, or fewer
 	 * than two the plugin opens itself. described is a TIFF of the folder the
-	 * opener has described (it tells what an image holds), or null.
+	 * opener has described (it tells what an image holds), or null; listing,
+	 * if not null, spares asking for the sizes of the files it knows.
 	 */
-	public static FolderPrefetch start(String directory, String[] files, TiffImage described) {
-		return start(directory, files, described, Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory());
+	public static FolderPrefetch start(String directory, String[] files, TiffImage described, FolderListing listing) {
+		return start(directory, files, described, listing, Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory());
 	}
 
-	static FolderPrefetch start(String directory, String[] files, TiffImage described, int cores, long maxHeap) {
+	static FolderPrefetch start(String directory, String[] files, TiffImage described, FolderListing listing, int cores, long maxHeap) {
 		final String[] paths = new String[files.length];
-		final boolean[] ours = new boolean[files.length];
+		final boolean[] ours = new boolean[files.length], folder = new boolean[files.length];
 		final long[] stored = new long[files.length];
 		lookUp(files.length, i -> {
 			paths[i] = directory + File.separator + files[i];
+			long listed = listing == null ? -1 : listing.size(files[i]);
+			if (listed >= 0) {
+				ours[i] = PRT.isTiff(files[i]); // (a Zarr is a folder)
+				stored[i] = listed;
+				return;
+			}
 			File f = new File(paths[i]);
 			ours[i] = !"RoiSet.zip".equals(files[i]) && (PRT.isTiff(files[i]) || ZarrMetadata.isZarr(f));
-			if (ours[i] && !f.isDirectory()) stored[i] = f.length();
+			if (ours[i] && !(folder[i] = f.isDirectory())) stored[i] = f.length();
 		});
-		return start(paths, ours, stored, null, described, described != null ? Arrays.asList(files).indexOf(described.title) : -1, false, false, false, cores, maxHeap);
+		return start(paths, ours, stored, folder, null, described, described != null ? Arrays.asList(files).indexOf(described.title) : -1, false, false, false, cores, maxHeap);
 	}
 
 	/**
@@ -264,11 +255,13 @@ public final class FolderPrefetch implements AutoCloseable {
 	static void rehearse(String directory, String[] files) {
 		String[] paths = new String[files.length];
 		boolean[] ours = new boolean[files.length];
+		long[] stored = new long[files.length];
 		for (int i = 0; i < files.length; i++) {
 			paths[i] = directory + File.separator + files[i];
 			ours[i] = true;
+			stored[i] = new File(paths[i]).length();
 		}
-		try (FolderPrefetch p = start(paths, ours, new long[files.length], null, null, -1, false, false, true, 4, Runtime.getRuntime().maxMemory())) {
+		try (FolderPrefetch p = start(paths, ours, stored, new boolean[files.length], null, null, -1, false, false, true, 4, Runtime.getRuntime().maxMemory())) {
 			for (int i = 0; p != null && i < files.length; i++) p.take(i);
 		}
 	}
@@ -308,35 +301,36 @@ public final class FolderPrefetch implements AutoCloseable {
 	/** For files each of which opens as an image of its own. */
 	private static FolderPrefetch start(String[] paths, boolean dropped, int cores, long maxHeap) {
 		if (paths.length < 3 || ImagePlus.getStaticGlobalCalibration() != null) return null;
-		final boolean[] ours = new boolean[paths.length];
+		final boolean[] ours = new boolean[paths.length], folder = new boolean[paths.length];
 		final long[] stored = new long[paths.length];
 		final boolean[] mac = new boolean[paths.length];
 		lookUp(paths.length, i -> {
 			File f = new File(paths[i]);
 			ours[i] = true;
-			if (!f.isDirectory()) stored[i] = f.length();
+			if (!(folder[i] = f.isDirectory())) stored[i] = f.length();
 			else if (dropped) {
 				stored[i] = zarrBytes(f);
 				ours[i] = stored[i] > 0 && !PRT.isTiff(paths[i]); // (open goes by the name, and would take it for a TIFF)
 			}
 			mac[i] = onMacDisk(paths[i]);
 		});
-		return start(paths, ours, stored, mac, null, -1, true, dropped, false, cores, maxHeap);
+		return start(paths, ours, stored, folder, mac, null, -1, true, dropped, false, cores, maxHeap);
 	}
 
 	/**
+	 * stored are the files' sizes, of a folder (a Zarr) 0 or what its pixels take.
 	 * described is the file at index at (-1: of none, and it tells nothing).
 	 * mac tells which files are on a Mac's disk, where most of them must be
 	 * for the list to count as there; null: the first file's folder tells.
 	 */
-	private static FolderPrefetch start(String[] paths, boolean[] ours, long[] stored, boolean[] mac, TiffImage described, int at, boolean list,
-		boolean dropped, boolean rehearsal, int cores, long maxHeap)
+	private static FolderPrefetch start(String[] paths, boolean[] ours, long[] stored, boolean[] folder, boolean[] mac, TiffImage described, int at,
+		boolean list, boolean dropped, boolean rehearsal, int cores, long maxHeap)
 	{
 		int count = 0;
 		for (boolean o : ours)
 			if (o) count++;
 		if (count < 2) return null;
-		long size = typicalSize(paths, ours);
+		long size = typicalSize(paths, ours, stored, folder);
 		// A TIFF much bigger than the typical file is read by the
 		// opener itself, with every core, rather than by a reader given a few
 		for (int i = 0; i < paths.length; i++) {
@@ -473,12 +467,11 @@ public final class FolderPrefetch implements AutoCloseable {
 	}
 
 	/** The median size of the first 16 files the plugin opens (a Zarr's from its metadata). */
-	static long typicalSize(String[] paths, boolean[] ours) {
+	private static long typicalSize(String[] paths, boolean[] ours, long[] stored, boolean[] folder) {
 		List<Long> sizes = new ArrayList<Long>();
 		for (int i = 0; i < paths.length && sizes.size() < 16; i++) {
 			if (!ours[i]) continue;
-			File f = new File(paths[i]);
-			sizes.add(f.isDirectory() ? zarrBytes(f) : f.length());
+			sizes.add(folder[i] ? zarrBytes(new File(paths[i])) : stored[i]);
 		}
 		if (sizes.isEmpty()) return 0;
 		Long[] s = sizes.toArray(new Long[0]);
@@ -890,9 +883,9 @@ public final class FolderPrefetch implements AutoCloseable {
 			// A compressed file's size does not tell how big its image is: a reader
 			// opens one much bigger than those before it with every core, as if it
 			// had been dropped alone
-			TiffImage tiff = TiffImage.open(paths[i]);
-			if (Thread.currentThread() instanceof Reader && tiff.planeBytes() > Math.max(biggest(size, dropped), imageHeap)) ParallelReadNative.limitThreads(0);
-			return new PRT(paths[i], false, tiff).getImp();
+			return new PRT(paths[i], false, null, tiff -> {
+				if (Thread.currentThread() instanceof Reader && tiff.planeBytes() > Math.max(biggest(size, dropped), imageHeap)) ParallelReadNative.limitThreads(0);
+			}).getImp();
 		}
 		if (PRT.isTiff(paths[i])) return new PRT(paths[i], false, described).getImp();
 		return new PRZ(paths[i], false).getImp();

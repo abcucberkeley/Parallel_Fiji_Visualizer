@@ -102,7 +102,11 @@ public class DroppedTest {
 	}
 
 	private static List<String> threads() {
-		return Thread.getAllStackTraces().keySet().stream().map(Thread::getName).filter(n -> n.equals("PFV open") || n.startsWith("PFV folder reader")).collect(Collectors.toList());
+		// (Thread.getAllStackTraces leaves out a thread that has only just been started)
+		ThreadGroup all = Thread.currentThread().getThreadGroup();
+		while (all.getParent() != null) all = all.getParent();
+		Thread[] threads = new Thread[2 * all.activeCount() + 100];
+		return Arrays.stream(threads, 0, all.enumerate(threads)).map(Thread::getName).filter(n -> n.equals("PFV open") || n.startsWith("PFV folder reader")).collect(Collectors.toList());
 	}
 
 	/** The images shown, in that order; they are open no longer. */

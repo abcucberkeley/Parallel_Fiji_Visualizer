@@ -36,8 +36,13 @@ final class ImageJDescription {
 	 * description either.
 	 */
 	static FileInfo[] read(String path, long directories) {
+		return read(path, directories, null);
+	}
+
+	/** {@link #read(String, long)} through opened, the same file already open (null: none); it stays open. */
+	static FileInfo[] read(String path, long directories, Blocks opened) {
 		try {
-			return Decoder.read(path, directories);
+			return Decoder.read(path, directories, opened);
 		}
 		catch (IOException e) {
 			// as Opener answers for a file it cannot read
@@ -66,17 +71,25 @@ final class ImageJDescription {
 			in = new RandomAccessStream(file);
 		}
 
-		static FileInfo[] read(String path, long directories) throws IOException {
+		static FileInfo[] read(String path, long directories, Blocks opened) throws IOException {
 			// The file named as Opener does: the description holds the parts
 			Opener o = new Opener();
 			String directory = o.getDir(path), name = o.getName(path);
-			try (Blocks file = new Blocks(new File(IJ.addSeparator(directory) + name))) {
-				if (file.isBigTiff()) return null;
-				file.seeksLeft = (directories + 1) * SEEKS;
-				Decoder decoder = new Decoder(directory, name, file);
-				if (IJ.debugMode) decoder.enableDebugging();
-				return decoder.getTiffInfo();
+			File f = new File(IJ.addSeparator(directory) + name);
+			// (of a file in the root folder, Opener loses the folder)
+			if (opened != null && opened.of.equals(f)) return read(directory, name, opened, directories);
+			try (Blocks file = new Blocks(f)) {
+				return read(directory, name, file, directories);
 			}
+		}
+
+		private static FileInfo[] read(String directory, String name, Blocks file, long directories) throws IOException {
+			file.seeksLeft = Long.MAX_VALUE;
+			if (file.isBigTiff()) return null;
+			file.seeksLeft = (directories + 1) * SEEKS;
+			Decoder decoder = new Decoder(directory, name, file);
+			if (IJ.debugMode) decoder.enableDebugging();
+			return decoder.getTiffInfo();
 		}
 	}
 
@@ -100,9 +113,45 @@ final class ImageJDescription {
 		private long end = Long.MAX_VALUE;
 		/** The seeks after which the reading goes round in circles. */
 		long seeksLeft = Long.MAX_VALUE;
+		/** The file read. */
+		final File of;
+		/** Only {@link #closeFile} closes the file. */
+		private volatile boolean kept = false;
+
+		/** For tests: how many files have been opened. */
+		static final AtomicInteger opened = new AtomicInteger();
 
 		Blocks(File f) throws IOException {
 			super(f, "r");
+			of = f;
+			opened.incrementAndGet();
+		}
+
+		/** The file stays open when ImageJ's decoder, which closes what it has read, is done with it. */
+		void keepOpen() {
+			kept = true;
+		}
+
+		/** Closes the file, after a read of it that another thread is at. */
+		synchronized void closeFile() {
+			kept = false;
+			try {
+				super.close();
+			}
+			catch (IOException e) {
+				// it was only read
+			}
+		}
+
+		@Override
+		public void close() throws IOException {
+			if (!kept) super.close();
+		}
+
+		/** What has been read is read from the file again. */
+		void forget() {
+			held = 0;
+			end = Long.MAX_VALUE;
 		}
 
 		/** Whether the file starts with the BigTIFF header ("II" 43 0 or "MM" 0 43). */
@@ -123,8 +172,11 @@ final class ImageJDescription {
 			// (what lies just before a directory is often read after it)
 			start = goesOn ? at : at & -SMALLEST;
 			held = 0;
-			super.seek(start);
-			held = Math.max(0, super.read(block, 0, block.length));
+			// (SmallTiff reads the pixels through the same file)
+			synchronized (this) {
+				super.seek(start);
+				held = Math.max(0, super.read(block, 0, block.length));
+			}
 			if (at < start + held) return true;
 			end = length();
 			return false;

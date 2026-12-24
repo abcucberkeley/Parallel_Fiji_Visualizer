@@ -70,7 +70,7 @@ public class ImageJDescriptionTest {
 	public TemporaryFolder tmp = new TemporaryFolder();
 
 	/** A FileInfo's every field, whatever ImageJ's version has, by its name. */
-	private static Map<String, Object> fields(FileInfo fi) {
+	static Map<String, Object> fields(FileInfo fi) {
 		Map<String, Object> fields = new TreeMap<String, Object>();
 		for (Class<?> c = fi.getClass(); c != Object.class; c = c.getSuperclass()) {
 			for (Field f : c.getDeclaredFields()) {
@@ -161,7 +161,7 @@ public class ImageJDescriptionTest {
 	}
 
 	/** An image with everything ImageJ keeps in a TIFF. */
-	private static ImagePlus full(String type, int channels, int slices, int frames, int labelLength) {
+	static ImagePlus full(String type, int channels, int slices, int frames, int labelLength) {
 		ImagePlus imp = IJ.createHyperStack("full", 32, 20, channels, slices, frames, type.equals("8-bit") ? 8 : type.equals("16-bit") ? 16 : type.equals("32-bit") ? 32 : 24);
 		ImageStack stack = imp.getStack();
 		StringBuilder longer = new StringBuilder();
