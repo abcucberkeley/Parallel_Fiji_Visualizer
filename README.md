@@ -92,7 +92,9 @@ another size than the first are left out, and the Log names them. Other folders
 the dialog, or an overlay in the first file) open with ImageJ's own virtual
 stack, which shows one slice of each file unless the first has several, and
 cannot read BigTIFFs or Zarrs: it shows Zarrs blank, and the Log says so. If
-only later files have overlays, these are not shown.
+only later files have overlays, these are not shown. A folder that opens as a
+virtual stack because it does not fit in memory shows no overlays, but when
+memory runs short partway, those of the files read so far.
 
 Drop several TIFF files and Zarr folders together to open each as an image of
 its own. From three on they are read a few at a time too, and each appears as
@@ -150,12 +152,16 @@ you come to them.
   The plugin's saves refuse to write over a file or into a Zarr of the stack.
   ImageJ's own Save As does not check that for a folder's files and would
   destroy the file: choose another name there.
-- A file of a folder that is damaged, or gone, does not keep the others from
-  being shown. In its place the window shows an empty slice with the file's
-  name; a message says why, once for each cause, and the Log lists every such
-  file. Commands, macros and scripts that come to it (a projection over the
-  folder, a save) stop with an error rather than count it as zeros. If the first
-  file cannot be read, the folder does not open.
+- A file of a folder that is damaged in its pixels, or gone since the folder was
+  opened, does not keep the others from being shown. In its place the window
+  shows an empty slice with the file's name; a message says why, once for each
+  cause, and the Log lists every such file. **Do not measure in it:** commands on
+  the slice shown (Measure, Crop, saving it as PNG) take its zeros and the text
+  for data. What reads the slice from the files (a projection over the folder, a
+  save, a macro or script that goes to it) stops with an error instead.
+- If the first file cannot be read, the folder does not open. A TIFF that is empty
+  or was cut short, or a Zarr without valid metadata, can keep the folder from
+  opening wherever it is: move it away.
 - A folder has the display range and the pixel size of its first file. (In
   memory the range covers all its files, so that a conversion to 8-bit gives
   other values.) Its slices are labelled with the files' names, without the text

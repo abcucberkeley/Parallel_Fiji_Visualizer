@@ -766,6 +766,15 @@ public class ParallelFolderOpener implements PlugIn {
 				final ImagePlus planar = imp2;
 				final FolderPlanes grid = planes;
 				imp2 = FolderPrefetch.newImage(() -> HyperStackConverter.toHyperStack(planar, grid.channels, grid.depth, grid.frames, "xyczt", grid.channels<=7 ? "Composite" : "Color"));
+				if (imp2.isComposite() && bitDepth==8 && (min!=0 || max!=255)) {
+					// (the composite took the channels' ranges from the stack, which has none)
+					LUT[] luts = imp2.getLuts();
+					for (LUT lut : luts) {
+						lut.min = min;
+						lut.max = max;
+					}
+					((CompositeImage)imp2).setLuts(luts);
+				}
 			} else if (planes!=null && planes.isHyperstack) {
 				imp2.setDimensions(planes.channels, planes.depth, planes.frames);
 				imp2.setOpenAsHyperStack(true);

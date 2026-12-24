@@ -481,6 +481,115 @@ public class FolderDamageTest {
 		}
 	}
 
+	/** A folder that is cut short keeps the lines of its files that opened as virtual stacks. */
+	@Test
+	public void aFolderCutShortKeepsItsFilesLines() throws Exception {
+		File dir = folder("cut lines", 40, 2);
+		assertTrue(new FileSaver(new ImagePlus("p", new ShortProcessor(W, H))).saveAsPng(new File(dir, "q.png").getPath()));
+		java.util.concurrent.atomic.AtomicInteger read = new java.util.concurrent.atomic.AtomicInteger();
+		HeapFit.allocatedForTests = new ArrayList<java.lang.ref.WeakReference<Object>>() {
+			@Override
+			public boolean add(java.lang.ref.WeakReference<Object> plane) {
+				int n = read.incrementAndGet();
+				if (n >= 40) HeapFit.heapForTests = 100;
+				if (n >= 52) throw new OutOfMemoryError("Java heap space");
+				return true;
+			}
+		};
+		System.setProperty("pfv.folderReaders", "1");
+		try {
+			ParallelFolderOpener.open(dir.getPath(), "", null);
+		}
+		finally {
+			System.clearProperty("pfv.folderReaders");
+			HeapFit.allocatedForTests = null;
+			HeapFit.heapForTests = -1;
+		}
+		String lines = said.toString();
+		assertTrue(lines, lines.contains("cut lines: opened in part only"));
+		assertTrue(lines, lines.contains("f21.tif" + HeapFit.VIRTUAL));
+	}
+
+	/** Beside a damaged file of one channel the other's block stays held, where little memory is kept. */
+	@Test
+	public void theOtherChannelsBlockIsKept() throws Exception {
+		File dir = tmp.newFolder("two");
+		for (int c = 0; c < 2; c++)
+			for (int t = 0; t < 2; t++) new FileSaver(image(2 * t + c, 32)).saveAsTiffStack(new File(dir, String.format("scan_Cam%s_ch0_t%04d.tif", c == 0 ? "A" : "B", t)).getPath());
+		String[] names = new java.util.TreeSet<String>(Arrays.asList(dir.list())).toArray(new String[0]);
+		SeriesLayout layout = SeriesLayout.detect(names);
+		List<String> reads = new ArrayList<String>();
+		ParallelVirtualStack stack = new ParallelVirtualStack(FolderPlanes.of(dir.getPath(), layout.order, layout.order, null, layout, 16, false)) {
+			@Override
+			protected long maxHeapBytes() {
+				return 8L * 4 * 2 * W * H;   // (4 planes are kept)
+			}
+			@Override
+			protected Object[] readBox(int c0, int c1, int z0, int z1, int t0, int t1, boolean show) {
+				reads.add(c0 + "-" + c1 + " " + z0 + "-" + z1);
+				return super.readBox(c0, c1, z0, z1, t0, t1, show);
+			}
+		};
+		stack.setReadAhead(false);
+		assertTrue(new File(dir, "scan_CamB_ch0_t0000.tif").delete());
+		for (int z = 0; z < 32; z++) {
+			assertEquals(value(0, z), ((short[]) stack.getPixels(1 + 2 * z))[0]);
+			error(stack, 2 + 2 * z);
+		}
+		assertEquals("read again: " + reads, new java.util.HashSet<String>(reads).size(), reads.size());
+	}
+
+	/** A camera folder of 8-bit files that is too large shows the first file's range in each channel, as in memory. */
+	@Test
+	public void eightBitDisplayRangeOfAComposite() throws Exception {
+		File dir = tmp.newFolder("range of cameras");
+		for (int t = 0; t < 4; t++)
+			for (int c = 0; c < 2; c++) {
+				byte[] p = new byte[W * H];
+				for (int k = 0; k < p.length; k++) p[k] = (byte) (k + 9 * t + c);
+				ImagePlus imp = new ImagePlus("r", new ij.process.ByteProcessor(W, H, p, null));
+				imp.setDisplayRange(5, 99);
+				assertTrue(new FileSaver(imp).saveAsTiff(new File(dir, String.format("scan_Cam%s_ch0_t%04d.tif", c == 0 ? "A" : "B", t)).getPath()));
+			}
+		ImagePlus memory = ParallelFolderOpener.open(dir.getPath(), "", null);
+		HeapFit.heapForTests = 100;
+		ImagePlus large = ParallelFolderOpener.open(dir.getPath(), "", null);
+		HeapFit.heapForTests = -1;
+		assertTrue(large.getStack().isVirtual() && large.isComposite() && memory.isComposite());
+		for (int t : new int[] { 1, 3 })
+			for (int c = 1; c <= 2; c++) {
+				memory.setPosition(c, 1, t);
+				large.setPosition(c, 1, t);
+				String what = "channel " + c + ", t " + t;
+				assertEquals(what, 5, memory.getDisplayRangeMin(), 0);
+				assertEquals(what, memory.getDisplayRangeMin(), large.getDisplayRangeMin(), 0);
+				assertEquals(what, memory.getDisplayRangeMax(), large.getDisplayRangeMax(), 0);
+				for (int v = 0; v < 256; v++) assertEquals(what, memory.getLuts()[c - 1].getRGB(v), large.getLuts()[c - 1].getRGB(v));
+				assertArrayEquals(what, (int[]) memory.flatten().getProcessor().getPixels(), (int[]) large.flatten().getProcessor().getPixels());
+			}
+	}
+
+	/** So does one of one channel, with z and time. */
+	@Test
+	public void eightBitDisplayRangeOfOneChannel() throws Exception {
+		File dir = tmp.newFolder("range of one channel");
+		for (int t = 0; t < 4; t++) {
+			ij.ImageStack z = new ij.ImageStack(W, H);
+			for (int k = 0; k < 3; k++) z.addSlice("", new byte[W * H]);
+			ImagePlus imp = new ImagePlus("r", z);
+			imp.setDisplayRange(5, 99);
+			assertTrue(new FileSaver(imp).saveAsTiffStack(new File(dir, String.format("scan_CamA_ch0_t%04d.tif", t)).getPath()));
+		}
+		HeapFit.heapForTests = 100;
+		ImagePlus large = ParallelFolderOpener.open(dir.getPath(), "", null);
+		HeapFit.heapForTests = -1;
+		assertTrue(large.getStack().isVirtual());
+		assertArrayEquals(new int[] { W, H, 1, 3, 4 }, large.getDimensions());
+		large.setPosition(1, 2, 3);
+		assertEquals(5, large.getDisplayRangeMin(), 0);
+		assertEquals(99, large.getDisplayRangeMax(), 0);
+	}
+
 	/** The display range that 8-bit files were saved with is that of the first, on every slice. */
 	@Test
 	public void eightBitDisplayRange() throws Exception {
