@@ -110,8 +110,9 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
   they are big, once the heap is nearly full, and under ImageJ's global calibration or inverting LUT.
 - So are 3 or more TIFFs and Zarrs dropped together (`Dropped`), from the first on; each is shown once read, in the
   order dropped unless one takes long. If the images do not all fit, the first leave the others room as virtual
-  stacks. A thread each get files over 256 MB or much bigger than the others, Zarr groups, and all if the typical
-  file passes 1/32 of the heap, or under a global calibration or inverting LUT.
+  stacks (those of a single plane open until the memory is full). A thread each get files over 256 MB or much bigger
+  than the others, Zarr groups, and all if the typical file passes 1/32 of the heap, or under a global calibration
+  or inverting LUT.
 - An image that does not fit in Fiji's memory, or runs out of it while being read, opens as a virtual stack. So does
   a folder of TIFFs or Zarrs of one type (`FolderPlanes`), always with the virtual box. Other folders are cut short,
   with a Log line, and with the box are ImageJ's `VirtualStack`.

@@ -151,6 +151,13 @@ public class DroppedTest {
 		return lines;
 	}
 
+	/** The lines, but for the names that the dialogs about files dropped together begin with where the message has none. */
+	private List<String> withoutNames(List<File> files) {
+		List<String> lines = lines();
+		for (File f : files) lines.replaceAll(l -> l.replace(f.getName() + " was not opened: ", ""));
+		return lines;
+	}
+
 	private static List<String> titles(List<ImagePlus> images) {
 		return images.stream().map(ImagePlus::getTitle).collect(Collectors.toList());
 	}
@@ -400,7 +407,7 @@ public class DroppedTest {
 			log.addAll(lines);
 		}
 		List<ImagePlus> together = dropped(files);
-		List<String> lines = lines();
+		List<String> lines = withoutNames(files);
 		Collections.sort(log);
 		Collections.sort(lines);
 		assertEquals(log, lines);
@@ -685,10 +692,10 @@ public class DroppedTest {
 		}
 	}
 
-	/** Images of 512 x 512 pixels whose channels are shown together, or one at a time: Zarrs, TIFFs with a sample for each channel, or ImageJ's. */
+	/** Images of 256 x 256 pixels whose channels are shown together, or one at a time: Zarrs, TIFFs with a sample for each channel, or ImageJ's. */
 	private List<File> channels(String kind, int n, int channels) throws Exception {
 		List<File> files = new ArrayList<File>();
-		int side = 512;
+		int side = 256;
 		for (int k = 0; k < n; k++) {
 			File f = new File(tmp.getRoot(), String.format("%s%d_%03d.%s", kind, channels, k, kind.equals("zarr") ? "zarr" : "tif"));
 			if (kind.equals("zarr")) ZarrFixture.writeV2(f, new long[] { channels, side, side }, new long[] { channels, side, side }, 'C', "{\"_ARRAY_DIMENSIONS\": [\"c\", \"y\", \"x\"]}");
@@ -712,7 +719,7 @@ public class DroppedTest {
 	 */
 	@Test
 	public void roomForTheCopiesOfChannelsShownTogether() throws Exception {
-		int n = 60, pixels = 512 * 512;
+		int n = 60, pixels = 256 * 256;
 		for (String kind : new String[] { "samples", "composite", "zarr" }) {
 			// (with few readers, what is kept for each image as it opens tells; with many, what is kept for those being opened)
 			if (kind.equals("composite")) System.clearProperty(FolderPrefetch.READERS_PROPERTY);
@@ -743,12 +750,12 @@ public class DroppedTest {
 	/** Channels shown one at a time have one copy, so that images which fit with it open in memory. */
 	@Test
 	public void noRoomForCopiesThatAreNotMade() throws Exception {
-		int n = 60, pixels = 512 * 512;
+		int n = 60, pixels = 256 * 256;
 		for (int channels : new int[] { 3, 9 }) {
 			List<File> files = channels(channels == 9 ? "samples" : "color", n, channels);
 			HeapFit.heapForTests = taken() + HeapFit.headroom(channels, 2 * pixels) + n * (HeapFit.needed(channels, 2 * pixels) + HeapFit.needed(1, pixels));
 			List<ImagePlus> images = dropped(files);
-			assertEquals(names(files), titles(images));
+			assertEquals(lines().toString(), names(files), titles(images));
 			assertEquals(channels + " channels, virtual", 0, virtual(images));
 			images.clear();
 		}
@@ -757,10 +764,10 @@ public class DroppedTest {
 	/** The copies of images open before count too, also of virtual stacks whose channels the user has shown together. */
 	@Test
 	public void theCopiesOfImagesOpenBeforeCount() throws Exception {
-		int n = 60, pixels = 512 * 512;
+		int n = 60, pixels = 256 * 256;
 		List<File> files = channels("samples", n, 2);
 		// (ImageJ's class, whose planes are not the plugin's)
-		ImageStack stack = new VirtualStack(512, 512, null, null) {
+		ImageStack stack = new VirtualStack(256, 256, null, null) {
 			@Override
 			public int getSize() {
 				return 3;
@@ -768,7 +775,7 @@ public class DroppedTest {
 
 			@Override
 			public ImageProcessor getProcessor(int slice) {
-				return new ShortProcessor(512, 512);
+				return new ShortProcessor(256, 256);
 			}
 		};
 		List<ImagePlus> open = new ArrayList<ImagePlus>();
@@ -803,6 +810,96 @@ public class DroppedTest {
 		room(1, 12);
 		List<ImagePlus> images = dropped(files);
 		assertEquals("in memory", 12, images.size() - virtual(images), 1);
+	}
+
+	/** What fails while the plugin opens something else does not keep the files after it from being tried, nor does a file whose size cannot be told. */
+	@Test
+	public void triedAgainWhereTheHeapNeedNotBeFull() throws Exception {
+		for (boolean beside : new boolean[] { true, false }) {
+			int n = 12;
+			List<File> files = tiffs(beside ? "b" : "g", n);
+			AtomicInteger tried = new AtomicInteger();
+			HeapFit.allocatedForTests = new ArrayList<WeakReference<Object>>() {
+				@Override
+				public boolean add(WeakReference<Object> plane) {
+					tried.incrementAndGet();
+					// (gone, the file no longer tells its size)
+					if (!beside) for (File f : files.subList(0, n - 1)) f.delete();
+					throw new OutOfMemoryError("Java heap space");
+				}
+			};
+			HeapFit.Claim other = HeapFit.keep();
+			if (beside) other.hold(MB);
+			try (FolderPrefetch p = FolderPrefetch.startDropped(files.stream().map(File::getPath).toArray(String[]::new), 4, 64L << 30)) {
+				for (int k = 0; k < n; k++) {
+					int before = tried.get();
+					try {
+						p.take(k);
+						fail("opened " + k);
+					}
+					catch (RuntimeException | OutOfMemoryError e) {
+						if (k == n - 1) assertTrue((beside ? "beside another image: " : "after one of no size: ") + e, tried.get() > before);
+					}
+				}
+			}
+			finally {
+				other.release();
+				HeapFit.allocatedForTests = null;
+			}
+		}
+	}
+
+	/** The opener is told whether a file has been read that it has not taken. */
+	@Test
+	public void tellsWhetherAFileIsReady() throws Exception {
+		String[] paths = tiffs("t", 4).stream().map(File::getPath).toArray(String[]::new);
+		CountDownLatch go = new CountDownLatch(1);
+		FolderPrefetch.readsForTests = i -> {
+			try {
+				assertTrue(go.await(60, TimeUnit.SECONDS));
+			}
+			catch (InterruptedException e) {
+				throw new RuntimeException(e);
+			}
+		};
+		try (FolderPrefetch p = FolderPrefetch.startDropped(paths, 4, 64L << 30)) {
+			assertFalse("before any is read", p.isReady());
+			Thread later = new Thread(() -> {
+				for (long end = System.nanoTime() + 60_000_000_000L; p.submitted < 4 && System.nanoTime() < end;) Thread.yield();
+				assertFalse("while they are read", p.isReady());
+				go.countDown();
+			});
+			later.start();
+			assertNotNull(p.take(p.next()));
+			later.join();
+			for (int k = 1; k < 4; k++) {
+				FailedStepTest.until(p::isReady);
+				assertNotNull(p.take(p.next()));
+			}
+			assertFalse("once all are taken", p.isReady());
+		}
+		finally {
+			go.countDown();
+		}
+	}
+
+	/** A dialog about a file dropped with others names it, also where the memory ran out. */
+	@Test
+	public void theDialogNamesTheFile() throws Exception {
+		List<File> files = tiffs("n", 5);
+		File big = new File(tmp.getRoot(), "big.tif");
+		new ParallelWriteNative().parallelWriteTiff(big.getPath(), new short[2][96 * 96], 96, 96, 2, 16);
+		files.add(2, big);
+		HeapFit.allocatedForTests = new ArrayList<WeakReference<Object>>() {
+			@Override
+			public boolean add(WeakReference<Object> plane) {
+				if (((short[]) plane.get()).length == 96 * 96) throw new OutOfMemoryError("Java heap space");
+				return true;
+			}
+		};
+		assertEquals(5, dropped(files).size());
+		List<String> lines = lines();
+		assertTrue(lines.toString(), lines.stream().anyMatch(l -> l.contains("big.tif was not opened: ")));
 	}
 
 	/** Once there is no memory for one image at all, none with planes as big is tried until an image is closed; smaller ones are. */
@@ -865,7 +962,7 @@ public class DroppedTest {
 			}
 		};
 		assertEquals(names(files), titles(dropped(all)));
-		List<String> lines = lines();
+		List<String> lines = withoutNames(all);
 		assertEquals(Collections.emptyList(), dropped(Collections.singletonList(big)));
 		assertFalse("no error", lines.isEmpty());
 		assertEquals("as dropped alone", lines(), lines);

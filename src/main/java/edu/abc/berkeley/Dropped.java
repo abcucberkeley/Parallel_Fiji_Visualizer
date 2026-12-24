@@ -57,7 +57,7 @@ final class Dropped {
 		});
 		List<String> images = new ArrayList<String>();
 		for (int i = 0; i < n; i++) {
-			if (failed[i] != null) fail(failed[i]);
+			if (failed[i] != null) fail(failed[i], files.get(i).getName());
 			else if (unsuitable[i] != null) IJ.log(unsuitable[i]);
 			else if (image[i]) images.add(files.get(i).getPath());
 			else openFolder(files.get(i).getPath());
@@ -85,8 +85,11 @@ final class Dropped {
 					break;
 				}
 				ProgressEstimator.batchItem(k);
+				String name = null;
 				try {
-					ImagePlus imp = ahead.take(ahead.next());
+					int next = ahead.next();
+					name = ahead.name(next);
+					ImagePlus imp = ahead.take(next);
 					// On a Mac show() waits 25 ms for a window to get ImageJ's menu
 					// bar. As with ImageJ's commands that show several images, only
 					// the last one's does, one's that is followed by none yet, and one
@@ -99,7 +102,7 @@ final class Dropped {
 					last = imp;
 				}
 				catch (RuntimeException | Error e) {
-					fail(e);
+					fail(e, name);
 				}
 			}
 		}
@@ -110,9 +113,15 @@ final class Dropped {
 		}
 	}
 
-	/** Shows a failure as Background does: on a thread of its own, as the dialog waits for the user and the files after this one do not. */
-	private static void fail(Throwable e) {
+	/**
+	 * Shows a failure as Background does: on a thread of its own, as the dialog
+	 * waits for the user and the files after this one do not. If it does not
+	 * say which file it is (name, or null), as when the memory is full, that is said.
+	 */
+	private static void fail(Throwable e, String name) {
 		Background.run("PFV open", () -> {
+			String why = String.valueOf(e.getMessage() != null ? e.getMessage() : e);
+			if (name != null && !why.contains(name)) throw new RuntimeException(name + " was not opened: " + why, e);
 			if (e instanceof Error) throw (Error) e;
 			throw (RuntimeException) e;
 		});

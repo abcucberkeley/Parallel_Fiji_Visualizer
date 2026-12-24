@@ -653,6 +653,11 @@ public final class FolderPrefetch implements AutoCloseable {
 		return false;
 	}
 
+	/** The name of the file at index i. */
+	String name(int i) {
+		return new File(paths[i]).getName();
+	}
+
 	/** Whether the dropped file at index i is opened here and has not been taken. */
 	boolean isLeft(int i) {
 		return ours[i] && !gone[i];
@@ -808,8 +813,10 @@ public final class FolderPrefetch implements AutoCloseable {
 		synchronized (isOpen) {
 			if (HeapFit.claimed() != (kept == null ? 0 : keeps)) return;
 		}
+		long plane = imageSize(i, false)[1];
+		if (plane <= 0) return; // (it cannot be told: every file would count as too big)
 		fullHeld = HeapFit.held();
-		fullPlane = imageSize(i, false)[1];
+		fullPlane = plane;
 	}
 
 	/**
