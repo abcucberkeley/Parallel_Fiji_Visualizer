@@ -104,7 +104,12 @@ public class DroppedTest {
 	}
 
 	private static List<String> threads() {
-		return Thread.getAllStackTraces().keySet().stream().map(Thread::getName).filter(n -> n.equals("PFV open") || n.startsWith("PFV folder reader")).collect(Collectors.toList());
+		// (not by getAllStackTraces: it lists the threads and then leaves out those that have ended
+		// since, and so can miss both one that opens and those that it has just started)
+		ThreadGroup all = Thread.currentThread().getThreadGroup();
+		while (all.getParent() != null) all = all.getParent();
+		Thread[] threads = new Thread[all.activeCount() + 1000];
+		return Arrays.stream(threads, 0, all.enumerate(threads)).map(Thread::getName).filter(n -> n.equals("PFV open") || n.startsWith("PFV folder reader")).collect(Collectors.toList());
 	}
 
 	/** The images shown, in that order; they are open no longer. */
@@ -213,9 +218,12 @@ public class DroppedTest {
 		try {
 			for (boolean wanted : new boolean[] { false, true }) {
 				Prefs.set(Opening.KEY, wanted);
-				assertEquals(1, dropped(Arrays.asList(tiff("one.tif", 5, 1))).size());
-				assertEquals(2, dropped(Arrays.asList(tiff("two.tif", 5, 2), zarr)).size());
-				assertEquals(1, dropped(Arrays.asList(zarr)).size());
+				for (List<File> files : Arrays.asList(Arrays.asList(tiff("one.tif", 5, 1)), Arrays.asList(tiff("two.tif", 5, 2), zarr), Arrays.asList(zarr))) {
+					Dropped.open(files);
+					finish();
+					HeldOpening.settle(); // (they are shown on the event thread)
+					assertEquals(files.size(), shown().size());
+				}
 				assertEquals(wanted ? 4 : 0, early.get());
 			}
 		}

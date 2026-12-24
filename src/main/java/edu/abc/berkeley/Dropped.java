@@ -106,10 +106,10 @@ final class Dropped {
 		});
 	}
 
-	/** Opens a folder of images as one, after its dialog. */
+	/** Opens a folder of images as one, after its dialog: a large one is shown once its first file is read, if the user has set that. */
 	private static void openFolder(String path) {
 		Background.run("PFV open", () -> {
-			ImagePlus nStack = ParallelFolderOpener.open(null, path);
+			ImagePlus nStack = ParallelFolderOpener.dropped(null, null, path);
 			if (nStack != null) nStack.show();
 		});
 	}

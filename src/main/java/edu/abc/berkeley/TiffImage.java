@@ -66,11 +66,19 @@ public final class TiffImage {
 	 * @throws RuntimeException when the file cannot be read as a TIFF
 	 */
 	public static TiffImage open(String path) {
+		return open(path, null);
+	}
+
+	/**
+	 * The same by known, what {@link #describe} said of the file a moment ago
+	 * (or null): it is not described again, unless it may have changed since.
+	 */
+	static TiffImage open(String path, TiffImage known) {
 		// A cold file is read into the page cache while its directories are
 		// walked and its planes allocated, so that both find it there
 		TiffReadAhead ahead = TiffReadAhead.arm(path);
 		try {
-			TiffImage tiff = new TiffImage(path);
+			TiffImage tiff = known != null && known.isUnchanged() ? new TiffImage(known) : new TiffImage(path);
 			if (ahead != null) {
 				// An image whose planes do not fit in the heap opens as a virtual
 				// stack (PRT decides by the same rule), which reads only what is shown
@@ -92,6 +100,8 @@ public final class TiffImage {
 
 	/** The file's state when it was opened; null if it could not be told. */
 	private final List<Object> opened;
+	/** Whether any change of the file since then shows in its state. */
+	private final boolean settled;
 
 	/** For tests: how many files have been described. */
 	static final AtomicInteger described = new AtomicInteger();
@@ -102,7 +112,7 @@ public final class TiffImage {
 		this.title = new File(path).getName();
 		List<Object> before = state();
 		this.opened = before;
-		boolean settled = settled(before);
+		this.settled = settled(before);
 		// (the places are not checked here, which would open every file of a
 		// folder twice: most images are read whole, without them. The first
 		// block read by them is, as each is, and if they do not hold, the
@@ -126,6 +136,28 @@ public final class TiffImage {
 		if (claimedSlices < 1 || claimedSlices > Integer.MAX_VALUE / Math.max(1, channels()))
 			throw new IllegalArgumentException(title + " has more planes than ImageJ can show (" + Long.toUnsignedString(claimedSlices) + " slices)");
 		this.slices = heldSlices();
+	}
+
+	/** The file as is describes it, for a read of its own. */
+	private TiffImage(TiffImage is) {
+		path = is.path;
+		title = is.title;
+		opened = is.opened;
+		settled = is.settled;
+		info = is.info;
+		known = is.known;
+		width = is.width;
+		height = is.height;
+		claimedSlices = is.claimedSlices;
+		bits = is.bits;
+		samples = is.samples;
+		sampleFormat = is.sampleFormat;
+		slices = is.slices;
+	}
+
+	/** Whether the file is the one described. */
+	private boolean isUnchanged() {
+		return settled && opened.equals(state());
 	}
 
 	/**

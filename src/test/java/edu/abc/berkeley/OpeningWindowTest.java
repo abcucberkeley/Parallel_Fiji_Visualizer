@@ -65,6 +65,7 @@ import ij.gui.ImageWindow;
 import ij.gui.StackWindow;
 import ij.io.FileSaver;
 import ij.plugin.Duplicator;
+import ij.plugin.ParallelFolderOpener;
 
 /**
  * Images shown with their first plane while the rest is read (Opening), in
@@ -141,6 +142,7 @@ public class OpeningWindowTest {
 			run("the window's title", stack, InWindows::title);
 			run("a wait on the event thread", stack, InWindows::waitOnTheEventThread);
 			run("closing a changed image", stack, InWindows::savedOnClosing);
+			run("a folder", dir.getPath(), InWindows::folder);
 			// (the last: the two threads never let go of each other if it fails)
 			run("the wheel beside a command", deep, InWindows::wheelBesideACommand);
 			FOUND.add("done");
@@ -171,6 +173,79 @@ public class OpeningWindowTest {
 
 		private static HeldOpening held() throws Exception {
 			return new HeldOpening(path, null, true);
+		}
+
+		/** A folder's image, there with its first file, takes the range of all files as they are read, unless the user sets one, and is then drawn as one opened without this. */
+		private static void folder() throws Exception {
+			for (boolean cameras : new boolean[] { false, true }) for (boolean ranged : new boolean[] { false, true }) {
+				String what = (cameras ? "cameras" : "files") + (ranged ? ", with a range: " : ": ");
+				File dir = new File(path, "folder" + cameras + ranged);
+				dir.mkdir();
+				for (int i = 0; i < 12; i++) {
+					ImagePlus imp = HeldOpening.made(3, 300, 200);
+					for (int n = 1; n <= 3; n++) for (int k = 0; k < 60000; k++) ((short[]) imp.getStack().getPixels(n))[k] = (short) (3 * i + n - 1 + k % 300 * (1 + i * 7 % 12));
+					new FileSaver(imp).saveAsTiffStack(new File(dir, cameras ? String.format("s_Cam%s_t%03d.tif", i % 2 == 0 ? "A" : "B", i / 2) : String.format("f%02d.tif", i)).getPath());
+				}
+				ImagePlus today = ParallelFolderOpener.open(dir.getPath(), null);
+				EventQueue.invokeAndWait(today::show);
+				String plain = titleOf(today);
+				Prefs.set(Opening.KEY, true);
+				Opening.least = 1;
+				System.setProperty(FolderPrefetch.READERS_PROPERTY, "3");
+				CountDownLatch there = new CountDownLatch(1), more = new CountDownLatch(1), all = new CountDownLatch(1);
+				AtomicReference<ImagePlus> shown = new AtomicReference<ImagePlus>();
+				Opening.showsForTests = i -> {
+					i.show();
+					shown.set(i);
+					there.countDown();
+				};
+				FolderPrefetch.readsForTests = i -> {
+					if (i >= 3) await(i < 9 ? more : all);
+				};
+				Future<?> opened = later(() -> String.valueOf(ParallelFolderOpener.dropped(dir.getPath(), null, null)));
+				await(there);
+				ImagePlus imp = shown.get();
+				Thread.sleep(500);
+				String first = titleOf(imp);
+				check(what + "the title " + first, true, first.matches(Pattern.quote(plain) + " \\(loading (8|16|25) %\\)"));
+				more.countDown();
+				FailedStepTest.until(() -> titleOf(imp).endsWith("(loading 75 %)"));
+				check(what + "the title then", plain + " (loading 75 %)", titleOf(imp));
+				int[] at = imp.convertIndexToPosition(32);
+				for (ImagePlus i : new ImagePlus[] { today, imp }) {
+					check(what + "a step to a file not read yet", id(today.getStack().getProcessor(32)), within(later(() -> {
+						i.setPosition(at[0], at[1], at[2]);
+						return id(i.getProcessor());
+					}), 5000));
+					if (ranged) EventQueue.invokeAndWait(() -> {
+						i.setDisplayRange(100, 900);
+						i.updateAndDraw();
+					});
+				}
+				all.countDown();
+				check(what + "the end", "null", within(opened, 20000));
+				settle();
+				settle();
+				check(what + "the title in the end", plain, titleOf(imp));
+				for (int n : new int[] { 32, 1, 2, 35, 36 }) {
+					String[] drawn = new String[2];
+					for (ImagePlus i : new ImagePlus[] { today, imp }) {
+						int[] to = today.convertIndexToPosition(n);
+						EventQueue.invokeAndWait(() -> i.setPosition(to[0], to[1], to[2]));
+						EventQueue.invokeAndWait(() -> {
+							i.updateImage(); // (flatten draws the picture the window last painted, which may be of the slice before)
+							drawn[i == today ? 0 : 1] = i.getDisplayRangeMin() + " " + i.getDisplayRangeMax() + " " + Arrays.hashCode((int[]) i.flatten().getProcessor().getPixels());
+						});
+					}
+					check(what + "drawn, slice " + n, drawn[0], drawn[1]);
+				}
+				check(what + "the pixels", sum(today), sum(imp));
+				FolderPrefetch.readsForTests = null;
+				System.clearProperty(FolderPrefetch.READERS_PROPERTY);
+				HeldOpening.asOutsideTests();
+				closed(today);
+				closed(imp);
+			}
 		}
 
 		/** Runs work on the event thread, from another; what it gives, or WAITS. */

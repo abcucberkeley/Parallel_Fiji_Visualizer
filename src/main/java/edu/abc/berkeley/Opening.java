@@ -447,26 +447,36 @@ final class Opening implements ProgressEstimator.Follower {
 
 	/** Waits until every plane is there, or the image has become virtual; throws if it was closed or cannot be read. */
 	private void awaitWhole() {
-		if (Thread.currentThread() == opener) return;
-		boolean interrupted = false;
-		while (isRead()) {
+		awaitWhole(null);
+	}
+
+	/** The same, but false as soon as leaves (or null) says that the caller has something else to do. */
+	private boolean awaitWhole(BooleanSupplier leaves) {
+		if (Thread.currentThread() == opener) return true;
+		boolean interrupted = false, left = false;
+		while (isRead() && !(left = leaves != null && leaves.getAsBoolean())) {
 			synchronized (this) {
 				if (state != State.READ) break;
 				if (waits == 0) waits = System.nanoTime();
 				// (with the heap full Java can end a thread without its last lines: see HeapFit)
 				if (!opener.isAlive()) end();
-				else interrupted |= pause(this);
+				else interrupted |= pause(this, leaves != null ? 50 : 500);
 			}
 			if (EventQueue.isDispatchThread()) drawProgress();
 		}
 		if (interrupted) Thread.currentThread().interrupt();
 		if (isEnded()) throw cancelled();
+		return !left;
 	}
 
 	/** Waits on lock, which is held, for a while at most; whether it was interrupted. */
 	private static boolean pause(Object lock) {
+		return pause(lock, 500);
+	}
+
+	private static boolean pause(Object lock, int millis) {
 		try {
-			lock.wait(500);
+			lock.wait(millis);
 			return false;
 		}
 		catch (InterruptedException e) {
@@ -480,6 +490,11 @@ final class Opening implements ProgressEstimator.Follower {
 	 * heap), the caller waits for the whole read.
 	 */
 	private Object plane(int n) {
+		return plane(n, null);
+	}
+
+	/** The same, or null if leaves (or null) said, while the caller waited for the whole read, that it has something else to do. */
+	private Object plane(int n, BooleanSupplier leaves) {
 		ParallelVirtualStack source;
 		int block;
 		boolean alone; // no read of the whole image to wait for
@@ -506,8 +521,7 @@ final class Opening implements ProgressEstimator.Follower {
 				source.tellFailedStep(e);
 				throw e;
 			}
-			awaitWhole();
-			return plane(n);
+			return awaitWhole(leaves) ? plane(n, leaves) : null;
 		}
 		synchronized (this) {
 			Object there = stack.at(n);
@@ -545,15 +559,16 @@ final class Opening implements ProgressEstimator.Follower {
 		return isRead() && ((Shown) imp).raw() == stack;
 	}
 
-	/** Waits for plane n, for a step or a drawing of imp. */
-	private void fetch(ImagePlus imp, int n) {
-		if (!reads(imp)) return;
+	/** Waits for plane n, for a step or a drawing of imp; false if leaves (or null) ended that, see plane. */
+	private boolean fetch(ImagePlus imp, int n, BooleanSupplier leaves) {
+		if (!reads(imp)) return true;
 		try {
-			plane(n);
+			return plane(n, leaves) != null;
 		}
 		catch (IllegalArgumentException e) {
 			// (the read has ended meanwhile, and a command that waited for it has taken planes away)
 			if (reads(imp)) throw e;
+			return true;
 		}
 	}
 
@@ -1235,10 +1250,16 @@ final class Opening implements ProgressEstimator.Follower {
 
 		/** Waits for the planes shown at slice n: every channel's of a composite. */
 		private void fetch(int n) {
+			fetch(n, null);
+		}
+
+		private boolean fetch(int n, BooleanSupplier leaves) {
 			Opening o = opening;
-			if (o == null || !isIn(n)) return;
+			if (o == null || !isIn(n)) return true;
 			int c = channels(), first = n - (n - 1) % c;
-			for (int i = first; i < first + c; i++) o.fetch(imp, i);
+			for (int i = first; i < first + c; i++)
+				if (!o.fetch(imp, i, leaves)) return false;
+			return true;
 		}
 
 		private int channels() {
@@ -1381,7 +1402,9 @@ final class Opening implements ProgressEstimator.Follower {
 			int n = 0;
 			try {
 				while ((n = next()) > 0) {
-					fetch(n);
+					final int to = n;
+					// (a plane that cannot be read is waited for until the user goes elsewhere)
+					if (!fetch(n, () -> target != to)) continue;
 					synchronized (imp) {
 						// (a command has the image, or another's step was asked for before)
 						if ((leads > 0 || imp.isLocked()) && !isClosed()) {

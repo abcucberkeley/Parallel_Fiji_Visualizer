@@ -104,9 +104,10 @@ the others from opening.
 ### The first plane at once
 Tick **Show the first plane while the rest is read** in the plugin window, and
 the next TIFF file or Zarr folder of 1 GB or more that you drop on it appears
-with its first plane at once. You can scroll through it, zoom, set the contrast
-and draw selections while the rest is read, and the image is then the same as
-without this setting. Meanwhile:
+with its first plane at once, and a folder of TIFFs or Zarrs of one type that
+large as soon as its first file is read. You can scroll through it, zoom, set
+the contrast and draw selections while the rest is read, and the image is then
+the same as without this setting. Meanwhile:
 
 - the title of its window ends in "(loading 43 %)", an estimate; the image's own
   name stays as it is;
@@ -121,9 +122,13 @@ without this setting. Meanwhile:
   **Log** window says so. Changes to its pixels, those made before that too, are
   then lost when a plane is read again.
 
-The setting is off at first. Folders of images, text lists and scripts open
-images as before. Macros can set it with
-`call("ij.Prefs.set", "pfv.firstPlane", "true");`.
+The display range and the calibration of a folder's image are those of all its
+files, so they can change when the last one has been read, unless you have
+changed them yourself. The Escape key ends the opening of a folder only until its
+image is there; close the image after that.
+
+The setting is off at first. Text lists and scripts open images as before.
+Macros can set it with `call("ij.Prefs.set", "pfv.firstPlane", "true");`.
 
 ### Large images and color
 TIFF and Zarr images that do not fit in Fiji's memory (**Edit › Options ›

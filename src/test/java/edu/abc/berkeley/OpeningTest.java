@@ -21,6 +21,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.PrintStream;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
@@ -1319,6 +1320,34 @@ public class OpeningTest {
 		}
 	}
 
+	/** What is read for the steps counts where no claim is for it: of an image whose planes arrive, and of one that has turned virtual. */
+	@Test
+	public void theStepsPlanesCountWithoutAClaim() throws Exception {
+		Object[] planes = planes();
+		inTurn(o -> {
+			counts(o);
+			for (int n = 1; n <= PLANES; n++) o.arrive(n, planes[n - 1], null);
+		});
+		TiffImage tiff = TiffImage.open(path);
+		Opening o = Opening.begin(60, 50, PLANES, 6000, () -> new ParallelVirtualStack(tiff));
+		assertTrue(o.open(() -> Opening.image("virtual", o.stack), () -> {
+			throw new HeapFit.DoesNotFit("test");
+		}, "virtual"));
+		counts(o);
+		HeldOpening.settle();
+	}
+
+	private static void counts(Opening o) {
+		long before = counted();
+		Object[] plane = { null };
+		assertNull(within(later(() -> {
+			plane[0] = o.stack.getPixels(30);
+			return null;
+		}), 5000));
+		assertTrue("plane 30 is counted", counted() - before >= HeapFit.needed(1, 6000));
+		assertEquals(3000, ((short[]) plane[0]).length);
+	}
+
 	/** What HeapFit counts once nothing is being read ahead: planes are counted a moment, until those read for the window are taken off. */
 	private static long counted() {
 		long least = Long.MAX_VALUE;
@@ -1531,6 +1560,50 @@ public class OpeningTest {
 			for (int n = 6; n <= PLANES; n++) o.arrive(n, planes[n - 1], null);
 		}, "folder"));
 		for (int n = 1; n <= PLANES; n++) assertSame(planes[n - 1], o.stack.getPixels(n));
+	}
+
+	/** The progress bar is the whole read's, not each file's; it ends when that fails too, and what a whole one took is learned. */
+	@Test
+	public void theProgressOfPlanesThatArrive() throws Exception {
+		int planes = 200;
+		path = HeldOpening.write(tmp.getRoot(), "ij", 1, planes, 60, 50);
+		TiffImage tiff = TiffImage.open(path);
+		String rate = "pfv.rate2.folder", before = Prefs.get(rate, null);
+		Opening.least = 1;
+		Opening.showsForTests = i -> { };
+		try {
+			for (boolean fails : new boolean[] { true, false }) {
+				Prefs.set(rate, "1.0");
+				Opening o = Opening.beginInTurn(60, 50, planes, 6000, () -> new ParallelVirtualStack(tiff));
+				Object[] progress = { null };
+				Field done = FailedStepTest.field(ProgressEstimator.class, "done");
+				try {
+					o.openInTurn(() -> Opening.image("folder", o.stack), () -> {
+						try {
+							progress[0] = FailedStepTest.field(Opening.class, "progress").get(o);
+							assertFalse(done.getBoolean(progress[0]));
+							assertTrue("a file's own shows nothing", done.getBoolean(ProgressEstimator.begin("a file", 1L << 20, 1, "Reading a file")));
+							Thread.sleep(400);
+						}
+						catch (Exception e) {
+							throw new AssertionError(e);
+						}
+						if (fails) throw new IllegalStateException("cannot be read");
+						for (int n = 1; n <= planes; n++) o.arrive(n, new short[3000], null);
+					}, "folder");
+					assertFalse(fails);
+				}
+				catch (IllegalStateException e) {
+					assertTrue(e.toString(), fails);
+				}
+				assertTrue("the bar has ended", done.getBoolean(progress[0]));
+				assertEquals("learned", !fails, Prefs.get(rate, 1.0) != 1);
+				HeldOpening.settle();
+			}
+		}
+		finally {
+			Prefs.set(rate, before);
+		}
 	}
 
 	/** The heap runs short while others look at planes that have arrived: they find each plane, those that have gone again too. */

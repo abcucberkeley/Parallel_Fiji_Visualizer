@@ -8,6 +8,7 @@ import java.awt.image.ColorModel;
 import java.util.*;
 import java.util.function.Supplier;
 
+import edu.abc.berkeley.EarlyFolder;
 import edu.abc.berkeley.FastPlanes;
 import edu.abc.berkeley.FolderPlanes;
 import edu.abc.berkeley.FolderPrefetch;
@@ -59,6 +60,29 @@ public class ParallelFolderOpener implements PlugIn {
 	/** Open as a hyperstack when the file names describe channels x time points. */
 	private boolean detectHyperstack = true;
 	
+	// PFV: what the files opened so far tell (see addFiles)
+	private int width, height;
+	private ImageStack stack;
+	private double min, max;
+	private Calibration cal;
+	private boolean allSameCalibration;
+	private Overlay overlay;
+	private int count;
+	private boolean dicomImages;
+	// Matt: the TIFF whose description told the size, and its path until
+	// its Info has been looked at (see isDicom)
+	private TiffImage described;
+	private String infoOf;
+	private int firstZ;
+	private boolean uniformZ;
+	// PFV: the slices there were before each file, and how many files were
+	// taken when memory ran short
+	private int[] before;
+	private int reached;
+	/** PFV: a large folder is shown once its first file is read, and is then being read. */
+	private boolean showsEarly;
+	private EarlyFolder early;
+	private boolean isShown;
 
 	
 	/** Opens the images in the specified directory as a stack. Displays
@@ -78,6 +102,21 @@ public class ParallelFolderOpener implements PlugIn {
 	public static ImagePlus open(String path, String options, String rPath) {
 		ParallelFolderOpener fo = new ParallelFolderOpener();
 		fo.saveImage = true;
+		fo.setOptions(options);
+		fo.run(path, rPath);
+		return fo.image;
+	}
+
+	/**
+	 * PFV: opens a folder dropped on the plugin's window, after its dialog. A
+	 * large one is shown here, once its first file is read, if the user has set
+	 * that (see EarlyFolder), and null is returned. The arguments are those of
+	 * open(path, options, rPath).
+	 */
+	public static ImagePlus dropped(String path, String options, String rPath) {
+		ParallelFolderOpener fo = new ParallelFolderOpener();
+		fo.saveImage = true;
+		fo.showsEarly = EarlyFolder.isWanted();
 		fo.setOptions(options);
 		fo.run(path, rPath);
 		return fo.image;
@@ -194,36 +233,28 @@ public class ParallelFolderOpener implements PlugIn {
 		list = trimFileList(list);
 		if (list==null) return;
 		if (IJ.debugMode) IJ.log("FolderOpener: "+directory+" ("+list.length+" files)");
-		int width=0, height=0, stackSize=1;
-		ImageStack stack = null;
-		double min = Double.MAX_VALUE;
-		double max = -Double.MAX_VALUE;
-		Calibration cal = null;
-		boolean allSameCalibration = true;
+		width = height = 0;
+		described = null;
+		infoOf = null;
+		dicomImages = false;
+		before = new int[0];
+		reached = 0;
+		early = null;
+		isShown = false;
+		startOver();
 		IJ.resetEscape();		
-		Overlay overlay = null;
 		if (this.nFiles==0)
 			this.nFiles = list.length;
-		boolean dicomImages = false;
-		// Matt: the TIFF whose description told the size, and its path until
-		// its Info has been looked at (see isDicom)
-		TiffImage described = null;
 		ZarrImage describedZarr = null;
-		String infoOf = null;
 		SeriesLayout layout = null;
-		int firstZ = -1;
-		boolean uniformZ = true;
 		// Matt: why the first TIFF the check below passed by could not be
 		// opened, thrown if no file tells the size
 		RuntimeException unopened = null;
 		// PFV: the files as planes that are read as they are shown (null: they are
 		// opened one after another, below)
 		FolderPlanes planes = null;
-		// (makes them, where the files allow it; the slices there were before
-		// each file, and how many files were taken when memory ran short)
+		// (makes them, where the files allow it)
 		Supplier<FolderPlanes> asPlanes = null;
-		int[] before = {};
-		int reached = 0;
 		try {
 			for (int i=0; i<list.length; i++) {
 				Opener opener = new Opener();
@@ -344,11 +375,7 @@ public class ParallelFolderOpener implements PlugIn {
 				
 				return;
 			}
-			int count = 0;
 			int counter = 0;
-			ImagePlus imp = null;
-			boolean firstMessage = true;
-			boolean fileInfoStack = false;
 			
 			// Matt
 			/*
@@ -456,197 +483,31 @@ public class ParallelFolderOpener implements PlugIn {
 			// Matt: small TIFFs and Zarrs are read several at a time, ahead of
 			// this loop, which still takes them one by one in order
 			FolderPrefetch prefetch = openAsVirtualStack || planes!=null ? null : FolderPrefetch.start(directory, files, described);
-			ProgressEstimator.beginBatch(files.length);
+			// PFV: a large folder dropped on the window is shown once its first file is read
+			if (showsEarly && asPlanes!=null && planes==null && !openAsVirtualStack)
+				early = EarlyFolder.begin(described, describedZarr, files.length, asPlanes, prefetch);
+			if (early==null) ProgressEstimator.beginBatch(files.length);
 			FolderPrefetch.keepVirtual();
 			try {
-			// open images as stack
-			for (int i=0; planes==null && i<files.length; i++) {
-				ProgressEstimator.batchItem(i+1);
-				reached = i;
-				before[i] = stack!=null ? stack.size() : 0;
-				Opener opener = new Opener();
-				opener.setSilentMode(true);
-				IJ.redirectErrorMessages(true);
-				boolean opened = false; // Matt: by PRT, PRZ or ImageJ's opener here
-				if ("RoiSet.zip".equals(files[i])) {
-					IJ.open(directory+files[i]);
-					imp = null;
-				} else if (!openAsVirtualStack||stack==null) {
-					opened = true;
-					//imp = opener.openImage(directory, list[i]);
-					String cFile = directory+File.separator+files[i]; 
-					try {
-						if(prefetch!=null && prefetch.handles(i)) {
-							imp = prefetch.take(i);
-						}
-						else if(PRT.isTiff(cFile)) {
-							PRT prt = new PRT(cFile, false, described); // PFV: described once
-							imp = prt.getImp();
-						}
-						else if(ZarrMetadata.isZarr(new File(cFile))) {
-							PRZ prz = new PRZ(cFile,false);
-							imp = prz.getImp();
-						}
-						else imp = opener.openImage(directory, files[i]);
-					}
-					catch(RuntimeException e) {
-						// Matt: a TIFF's failure names the file (a read that fails,
-						// such as of a last plane still being written, does not)
-						// (and errors go to dialogs again, as after an open)
-						IJ.redirectErrorMessages(false);
-						String m = e.getMessage()!=null ? e.getMessage() : e.toString();
-						if (!PRT.isTiff(cFile) || m.contains(files[i])) throw e;
-						throw new RuntimeException(files[i]+": "+m, e);
-					}
-					stackSize = imp!=null?imp.getStackSize():1;
-					if (imp!=null) {
-						if (firstZ<0) firstZ = stackSize;
-						else if (stackSize!=firstZ) uniformZ = false;
+				if (early!=null) {
+					addFiles(files, labels, prefetch, 0, 1);
+					isShown = !IJ.escapePressed() && openEarly(title, list[0], files, labels, prefetch);
+					if (!isShown) {
+						early = null;
+						startOver();
+						ProgressEstimator.beginBatch(files.length);
 					}
 				}
-				IJ.redirectErrorMessages(false);
-				if (imp!=null && stack==null) {
-					width = imp.getWidth();
-					height = imp.getHeight();
-					if (stackWidth>0 && stackHeight>0) {
-						width = stackWidth;
-						height = stackHeight;
-					}
-					if (bitDepth==0) bitDepth = imp.getBitDepth();
-					fi = imp.getOriginalFileInfo();
-					ImageProcessor ip = imp.getProcessor();
-					min = ip.getMin();
-					max = ip.getMax();
-					cal = imp.getCalibration();
-					if (convertToRGB) bitDepth = 24;
-					ColorModel cm = imp.getProcessor().getColorModel();
-					if (openAsVirtualStack) {
-						if (stackSize>1) {
-							stack = new FileInfoVirtualStack();
-							fileInfoStack = true;
-						} else {
-							if (stackWidth>0 && stackHeight>0)
-								stack = new VirtualStack(stackWidth, stackHeight, cm, directory);
-							else
-								stack = new VirtualStack(width, height, cm, directory);
-						}
-					}  else if (this.scale<100.0)						
-						stack = FastPlanes.stack((int)(width*this.scale/100.0), (int)(height*this.scale/100.0), cm);
-					else
-						stack = FastPlanes.stack(width, height, cm);
-					if (bitDepth!=0)
-						stack.setBitDepth(bitDepth);
-					info1 = (String)imp.getProperty("Info");
-				}
-				if (imp==null)
-					continue;
-				if (imp.getWidth()!=width || imp.getHeight()!=height) {
-					if (stackWidth>0 && stackHeight>0) {
-						ImagePlus imp2 = FolderPrefetch.newImage(imp::createImagePlus);
-						ImageProcessor ip = imp.getProcessor();
-						ImageProcessor ip2 = ip.createProcessor(width,height);
-						ip2.insert(ip, 0, 0);
-						imp2.setProcessor(ip2);
-						imp = imp2;
-					} else {
-						IJ.log(files[i] + ": wrong size; "+width+"x"+height+" expected, "+imp.getWidth()+"x"+imp.getHeight()+" found");
-						continue;
-					}
-				}
-				String label = labels[i];
-				if (stackSize==1) {
-					String info = (String)imp.getProperty("Info");
-					if (info!=null) {
-						if (useInfo(info))
-							label += "\n" + info;
-					} else if (imp.getStackSize()>0) {
-						String sliceLabel = sliceLabel(imp, imp.getStack(), 1);
-						if (useInfo(sliceLabel))
-							label =  sliceLabel;
-					}
-				}
-				if (Math.abs(imp.getCalibration().pixelWidth-cal.pixelWidth)>0.0000000001)
-					allSameCalibration = false;
-				ImageStack inputStack = imp.getStack();
-				Overlay overlay2 = imp.getOverlay();
-				if (overlay2!=null && !openAsVirtualStack) {
-					if (overlay==null)
-						overlay = new Overlay();
-					for (int j=0; j<overlay2.size(); j++) {
-						Roi roi = overlay2.get(j);
-						int position = roi.getPosition();
-						if (position==0)
-							roi.setPosition(count+1);
-						overlay.add(roi);
-					}
-				}				
-				if (openAsVirtualStack) { 
-					if (fileInfoStack)
-						//Matt
-						openAsFileInfoStack((FileInfoVirtualStack)stack, directory+File.separator+files[i], !opened);
-					else
-						((VirtualStack)stack).addSlice(files[i]);
-				} else {
-					// PFV: the plane a file's virtual stack shows (null: the file is in memory)
-					ImageProcessor shown = inputStack instanceof ParallelVirtualStack ? imp.getProcessor() : null;
-					for (int slice=1; slice<=stackSize; slice++) {
-						int bitDepth2 = imp.getBitDepth();
-						String label2 = label;
-						ImageProcessor ip = null;
-						if (stackSize>1) {
-							String sliceLabel = sliceLabel(imp, inputStack, slice);
-							if (sliceLabel!=null && sliceLabel.length()<=15)
-								label2 += ":"+sliceLabel;
-							else if (label2!=null && !label2.equals(""))
-								label2 += ":"+slice;
-						}
-						ip = inputStack.getProcessor(slice);
-						if (shown!=null)
-							showAsInMemory(ip, shown);
-						if (convertToRGB) {
-							ip = ip.convertToRGB();
-							bitDepth2 = 24;
-						}
-						if (bitDepth2!=bitDepth) {
-							if (infoOf!=null && bitDepth==16 && bitDepth2==32 && this.scale==100) {
-								dicomImages = isDicom(infoOf);
-								infoOf = null;
-							}
-							if (dicomImages && bitDepth==16 && bitDepth2==32 && this.scale==100) {
-								ip = ip.convertToFloat();
-								bitDepth = 32;
-								ImageStack stack2 = FastPlanes.stack(width, height, stack.getColorModel());
-								for (int n=1; n<=stack.size(); n++) {
-									ImageProcessor ip2 = stack.getProcessor(n);
-									ip2 = ip2.convertToFloat();
-									ip2.subtract(32768);
-									String sliceLabel = stack.getSliceLabel(n);
-									stack2.addSlice(sliceLabel, ip2.convertToFloat());
-								}
-								stack = stack2;
-							}
-						}
-						if (this.scale<100.0)
-							ip = ip.resize((int)(width*this.scale/100.0), (int)(height*this.scale/100.0));
-						if (ip.getMin()<min) min = ip.getMin();
-						if (ip.getMax()>max) max = ip.getMax();
-						// PFV: the stack keeps the array, which the image may fill
-						// with its next plane (an image of another plugin's reader)
-						if (stackSize>1 && !ParallelVirtualStack.givesOwnArrays(inputStack))
-							ip = ip.duplicate();
-						stack.addSlice(label2, ip);
-					}
-				}
-				count++;
-				if (IJ.escapePressed())
-					{IJ.beep(); break;}
-			}  // open images as stack
+				if (planes==null && !isShown)
+					addFiles(files, labels, prefetch, 0, files.length);
 			} finally {
 				if (prefetch!=null) prefetch.close();
 				ProgressEstimator.endBatch();
 			}
 			
 		} catch(OutOfMemoryError e) {
+			if (early!=null) stack = null; // (it was not shown, and holds nothing but the first file)
+			early = null;
 			// PFV: the whole folder as a virtual stack, not a part of it in memory
 			if (asPlanes!=null && !openAsVirtualStack)
 				planes = FolderPlanes.afterShortage(stack, asPlanes);
@@ -680,7 +541,7 @@ public class ParallelFolderOpener implements PlugIn {
 			stack = new ParallelVirtualStack(planes);
 			stack.setColorModel(one.getProcessor().getColorModel());
 		}
-		if (stack!=null && stack.size()>0) {
+		if (stack!=null && stack.size()>0 && !isShown) {
 			
 			/*
 			String cFile = directory+File.separator+list[0];
@@ -696,80 +557,7 @@ public class ParallelFolderOpener implements PlugIn {
 			else imp2 = new ImagePlus(title, stack);
 			*/
 			
-			ImagePlus imp2 = FolderPrefetch.newImage(title, stack);
-			
-			// (PFV: of a virtual stack of 8-bit files the first one's too, as in memory)
-			if (imp2.getType()==ImagePlus.GRAY16 || imp2.getType()==ImagePlus.GRAY32 || planes!=null && imp2.getBitDepth()==8 && (min!=0 || max!=255))
-				imp2.getProcessor().setMinAndMax(min, max);
-			if (fi==null)
-				fi = new FileInfo();
-			fi.fileFormat = FileInfo.UNKNOWN;
-			fi.fileName = "";
-			fi.directory = directory;
-			imp2.setFileInfo(fi); // saves FileInfo of the first image
-			imp2.setOverlay(overlay);
-			if (stack instanceof VirtualStack) {
-				Properties props = ((VirtualStack)stack).getProperties();
-				if (props!=null)
-					imp2.setProperty("FHT", props.get("FHT"));
-			}
-			if (allSameCalibration) {
-				// use calibration from first image
-				if (this.scale!=100.0 && cal.scaled()) {
-					cal.pixelWidth /= this.scale/100.0;
-					cal.pixelHeight /= this.scale/100.0;
-				}
-				if (cal.pixelWidth!=1.0 && cal.pixelDepth==1.0)
-					cal.pixelDepth = cal.pixelWidth;
-				imp2.setCalibration(cal);
-			}
-			if (info1!=null && info1.lastIndexOf("7FE0,0010")>0) { //DICOM
-				if (sortByMetaData)
-					stack = DicomTools.sort(stack);
-				imp2.setStack(stack);
-				double voxelDepth = DicomTools.getVoxelDepth(stack);
-				if (voxelDepth>0.0) {
-					if (IJ.debugMode) IJ.log("DICOM voxel depth set to "+voxelDepth+" ("+cal.pixelDepth+")");
-					cal.pixelDepth = voxelDepth;
-					imp2.setCalibration(cal);
-				}
-				if (imp2.getType()==ImagePlus.GRAY16 || imp2.getType()==ImagePlus.GRAY32) {
-					imp2.getProcessor().setMinAndMax(min, max);
-					imp2.updateAndDraw();
-				}
-			}
-			if (imp2.getStackSize()==1) {
-				imp2.setProperty("Label", list[0]);
-				if (info1!=null)
-					imp2.setProperty("Info", info1);
-			}
-			// Matt: the file names described a channels x frames grid, so show
-			// the stack as a hyperstack with channel and frame sliders. The
-			// slices were added file by file (z fastest, then channel, then
-			// time point), which is ImageJ's "xyzct" order; files that differ
-			// only in other tokens (tiles) sit one after another along z.
-			if (layout!=null && uniformZ && firstZ>0) {
-				int zSlices = layout.filesPerCell*firstZ;
-				if (!stack.isVirtual() && stack.size()==layout.channels*zSlices*layout.frames) {
-					String mode = layout.channels<=7 ? "Composite" : "Color";
-					final ImagePlus planar = imp2;
-					final int channels = layout.channels, frames = layout.frames;
-					imp2 = FolderPrefetch.newImage(() -> HyperStackConverter.toHyperStack(planar, channels, zSlices, frames, "xyzct", mode));
-					imp2.setTitle(title);
-				} else if (stack.isVirtual() && firstZ==1 && layout.filesPerCell==1 && stack.size()==layout.channels*layout.frames) {
-					imp2.setDimensions(layout.channels, 1, layout.frames);
-					imp2.setOpenAsHyperStack(true);
-				}
-			}
-			// PFV: the same for planes that are read in this order already
-			if (planes!=null && planes.isHyperstack && !openAsVirtualStack) {
-				final ImagePlus planar = imp2;
-				final FolderPlanes grid = planes;
-				imp2 = FolderPrefetch.newImage(() -> HyperStackConverter.toHyperStack(planar, grid.channels, grid.depth, grid.frames, "xyczt", grid.channels<=7 ? "Composite" : "Color"));
-			} else if (planes!=null && planes.isHyperstack) {
-				imp2.setDimensions(planes.channels, planes.depth, planes.frames);
-				imp2.setOpenAsHyperStack(true);
-			}
+			ImagePlus imp2 = image(title, list[0], layout, planes);
 			if (arg==null && !saveImage) {
 				String time = (System.currentTimeMillis()-t0)/1000.0 + " seconds";
 				if (openAsSeparateImages && imp2.getStackSize()<=MAX_SEPARATE)
@@ -812,6 +600,320 @@ public class ParallelFolderOpener implements PlugIn {
 		}
 	}
 	
+	/** PFV: nothing is known of the files yet. */
+	private void startOver() {
+		stack = null;
+		min = Double.MAX_VALUE;
+		max = -Double.MAX_VALUE;
+		allSameCalibration = true;
+		overlay = null;
+		count = 0;
+		firstZ = -1;
+		uniformZ = true;
+	}
+
+	/**
+	 * PFV: shows the image, whose first file has been added, and adds the
+	 * others; false if it cannot be shown yet.
+	 */
+	private boolean openEarly(String title, String name, String[] files, String[] labels, FolderPrefetch prefetch) {
+		return early.open(() -> image(title, name, null, null), () -> {
+			isShown = true;
+			try {
+				addFiles(files, labels, prefetch, 1, files.length);
+				early.finish(min, max, allSameCalibration);
+			}
+			catch (OutOfMemoryError e) {
+				IJ.redirectErrorMessages(false);
+				// (what was read ahead makes room for the virtual stack)
+				if (prefetch!=null) prefetch.close();
+				FolderPrefetch.endVirtual(false);
+				early.say(reached);
+				throw e;
+			}
+		});
+	}
+
+	/**
+	 * Opens files from to to (exclusive) and adds their images to the stack,
+	 * which the first of them makes.
+	 */
+	private void addFiles(String[] files, String[] labels, FolderPrefetch prefetch, int from, int to) {
+		ImagePlus imp = null;
+		int stackSize = 1;
+		boolean fileInfoStack = false;
+		// open images as stack
+		for (int i=from; i<to; i++) {
+			ProgressEstimator.batchItem(i+1);
+			reached = i;
+			before[i] = stack!=null ? stack.size() : 0;
+			Opener opener = new Opener();
+			opener.setSilentMode(true);
+			IJ.redirectErrorMessages(true);
+			boolean opened = false; // Matt: by PRT, PRZ or ImageJ's opener here
+			if ("RoiSet.zip".equals(files[i])) {
+				IJ.open(directory+files[i]);
+				imp = null;
+			} else if (!openAsVirtualStack||stack==null) {
+				opened = true;
+				//imp = opener.openImage(directory, list[i]);
+				String cFile = directory+File.separator+files[i];
+				try {
+					if(prefetch!=null && prefetch.handles(i)) {
+						imp = prefetch.take(i);
+					}
+					else if(PRT.isTiff(cFile)) {
+						PRT prt = new PRT(cFile, false, described); // PFV: described once
+						imp = prt.getImp();
+					}
+					else if(ZarrMetadata.isZarr(new File(cFile))) {
+						PRZ prz = new PRZ(cFile,false);
+						imp = prz.getImp();
+					}
+					else imp = opener.openImage(directory, files[i]);
+				}
+				catch(RuntimeException e) {
+					// Matt: a TIFF's failure names the file (a read that fails,
+					// such as of a last plane still being written, does not)
+					// (and errors go to dialogs again, as after an open)
+					IJ.redirectErrorMessages(false);
+					String m = e.getMessage()!=null ? e.getMessage() : e.toString();
+					if (!PRT.isTiff(cFile) || m.contains(files[i])) throw e;
+					throw new RuntimeException(files[i]+": "+m, e);
+				}
+				stackSize = imp!=null?imp.getStackSize():1;
+				if (imp!=null) {
+					if (firstZ<0) firstZ = stackSize;
+					else if (stackSize!=firstZ) uniformZ = false;
+				}
+			}
+			IJ.redirectErrorMessages(false);
+			if (imp!=null && stack==null) {
+				width = imp.getWidth();
+				height = imp.getHeight();
+				if (stackWidth>0 && stackHeight>0) {
+					width = stackWidth;
+					height = stackHeight;
+				}
+				if (bitDepth==0) bitDepth = imp.getBitDepth();
+				fi = imp.getOriginalFileInfo();
+				ImageProcessor ip = imp.getProcessor();
+				min = ip.getMin();
+				max = ip.getMax();
+				cal = imp.getCalibration();
+				if (convertToRGB) bitDepth = 24;
+				ColorModel cm = imp.getProcessor().getColorModel();
+				if (openAsVirtualStack) {
+					if (stackSize>1) {
+						stack = new FileInfoVirtualStack();
+						fileInfoStack = true;
+					} else {
+						if (stackWidth>0 && stackHeight>0)
+							stack = new VirtualStack(stackWidth, stackHeight, cm, directory);
+						else
+							stack = new VirtualStack(width, height, cm, directory);
+					}
+				}  else if (early!=null)
+					stack = early.stack(cm);
+				else if (this.scale<100.0)
+					stack = FastPlanes.stack((int)(width*this.scale/100.0), (int)(height*this.scale/100.0), cm);
+				else
+					stack = FastPlanes.stack(width, height, cm);
+				if (bitDepth!=0)
+					stack.setBitDepth(bitDepth);
+				info1 = (String)imp.getProperty("Info");
+			}
+			if (imp==null)
+				continue;
+			if (imp.getWidth()!=width || imp.getHeight()!=height) {
+				if (stackWidth>0 && stackHeight>0) {
+					ImagePlus imp2 = FolderPrefetch.newImage(imp::createImagePlus);
+					ImageProcessor ip = imp.getProcessor();
+					ImageProcessor ip2 = ip.createProcessor(width,height);
+					ip2.insert(ip, 0, 0);
+					imp2.setProcessor(ip2);
+					imp = imp2;
+				} else {
+					IJ.log(files[i] + ": wrong size; "+width+"x"+height+" expected, "+imp.getWidth()+"x"+imp.getHeight()+" found");
+					continue;
+				}
+			}
+			String label = labels[i];
+			if (stackSize==1) {
+				String info = (String)imp.getProperty("Info");
+				if (info!=null) {
+					if (useInfo(info))
+						label += "\n" + info;
+				} else if (imp.getStackSize()>0) {
+					String sliceLabel = sliceLabel(imp, imp.getStack(), 1);
+					if (useInfo(sliceLabel))
+						label =  sliceLabel;
+				}
+			}
+			if (Math.abs(imp.getCalibration().pixelWidth-cal.pixelWidth)>0.0000000001)
+				allSameCalibration = false;
+			ImageStack inputStack = imp.getStack();
+			Overlay overlay2 = imp.getOverlay();
+			if (overlay2!=null && !openAsVirtualStack) {
+				if (overlay==null)
+					overlay = new Overlay();
+				for (int j=0; j<overlay2.size(); j++) {
+					Roi roi = overlay2.get(j);
+					int position = roi.getPosition();
+					if (position==0)
+						roi.setPosition(count+1);
+					overlay.add(roi);
+				}
+			}
+			if (openAsVirtualStack) {
+				if (fileInfoStack)
+					//Matt
+					openAsFileInfoStack((FileInfoVirtualStack)stack, directory+File.separator+files[i], !opened);
+				else
+					((VirtualStack)stack).addSlice(files[i]);
+			} else {
+				// PFV: the plane a file's virtual stack shows (null: the file is in memory)
+				if (early!=null) early.file(files[i], stackSize, imp.getBitDepth());
+				ImageProcessor shown = inputStack instanceof ParallelVirtualStack ? imp.getProcessor() : null;
+				for (int slice=1; slice<=stackSize; slice++) {
+					int bitDepth2 = imp.getBitDepth();
+					String label2 = label;
+					ImageProcessor ip = null;
+					if (stackSize>1) {
+						String sliceLabel = sliceLabel(imp, inputStack, slice);
+						if (sliceLabel!=null && sliceLabel.length()<=15)
+							label2 += ":"+sliceLabel;
+						else if (label2!=null && !label2.equals(""))
+							label2 += ":"+slice;
+					}
+					ip = inputStack.getProcessor(slice);
+					if (shown!=null)
+						showAsInMemory(ip, shown);
+					if (convertToRGB) {
+						ip = ip.convertToRGB();
+						bitDepth2 = 24;
+					}
+					if (bitDepth2!=bitDepth) {
+						if (infoOf!=null && bitDepth==16 && bitDepth2==32 && this.scale==100) {
+							dicomImages = isDicom(infoOf);
+							infoOf = null;
+						}
+						if (dicomImages && bitDepth==16 && bitDepth2==32 && this.scale==100) {
+							ip = ip.convertToFloat();
+							bitDepth = 32;
+							ImageStack stack2 = FastPlanes.stack(width, height, stack.getColorModel());
+							for (int n=1; n<=stack.size(); n++) {
+								ImageProcessor ip2 = stack.getProcessor(n);
+								ip2 = ip2.convertToFloat();
+								ip2.subtract(32768);
+								String sliceLabel = stack.getSliceLabel(n);
+								stack2.addSlice(sliceLabel, ip2.convertToFloat());
+							}
+							stack = stack2;
+						}
+					}
+					if (this.scale<100.0)
+						ip = ip.resize((int)(width*this.scale/100.0), (int)(height*this.scale/100.0));
+					if (ip.getMin()<min) min = ip.getMin();
+					if (ip.getMax()>max) max = ip.getMax();
+					// PFV: the stack keeps the array, which the image may fill
+					// with its next plane (an image of another plugin's reader)
+					if (stackSize>1 && !ParallelVirtualStack.givesOwnArrays(inputStack))
+						ip = ip.duplicate();
+					if (early!=null)
+						early.add(label2, ip);
+					else
+						stack.addSlice(label2, ip);
+				}
+			}
+			count++;
+			// (one that is on the screen already is closed instead)
+			if (!isShown && IJ.escapePressed())
+				{IJ.beep(); break;}
+		}  // open images as stack
+	}
+
+	/** PFV: the image with the stack, and with what the files tell; name is its label if it is a single plane. */
+	private ImagePlus image(String title, String name, SeriesLayout layout, FolderPlanes planes) {
+		ImagePlus imp2 = early!=null ? early.image(title) : FolderPrefetch.newImage(title, stack);
+
+		// (PFV: of a virtual stack of 8-bit files the first one's too, as in memory)
+		if (imp2.getType()==ImagePlus.GRAY16 || imp2.getType()==ImagePlus.GRAY32 || planes!=null && imp2.getBitDepth()==8 && (min!=0 || max!=255))
+			imp2.getProcessor().setMinAndMax(min, max);
+		if (fi==null)
+			fi = new FileInfo();
+		fi.fileFormat = FileInfo.UNKNOWN;
+		fi.fileName = "";
+		fi.directory = directory;
+		imp2.setFileInfo(fi); // saves FileInfo of the first image
+		imp2.setOverlay(overlay);
+		if (stack instanceof VirtualStack) {
+			Properties props = ((VirtualStack)stack).getProperties();
+			if (props!=null)
+				imp2.setProperty("FHT", props.get("FHT"));
+		}
+		if (allSameCalibration) {
+			// use calibration from first image
+			if (this.scale!=100.0 && cal.scaled()) {
+				cal.pixelWidth /= this.scale/100.0;
+				cal.pixelHeight /= this.scale/100.0;
+			}
+			if (cal.pixelWidth!=1.0 && cal.pixelDepth==1.0)
+				cal.pixelDepth = cal.pixelWidth;
+			imp2.setCalibration(cal);
+		}
+		if (info1!=null && info1.lastIndexOf("7FE0,0010")>0) { //DICOM
+			if (sortByMetaData)
+				stack = DicomTools.sort(stack);
+			imp2.setStack(stack);
+			double voxelDepth = DicomTools.getVoxelDepth(stack);
+			if (voxelDepth>0.0) {
+				if (IJ.debugMode) IJ.log("DICOM voxel depth set to "+voxelDepth+" ("+cal.pixelDepth+")");
+				cal.pixelDepth = voxelDepth;
+				imp2.setCalibration(cal);
+			}
+			if (imp2.getType()==ImagePlus.GRAY16 || imp2.getType()==ImagePlus.GRAY32) {
+				imp2.getProcessor().setMinAndMax(min, max);
+				imp2.updateAndDraw();
+			}
+		}
+		if (imp2.getStackSize()==1) {
+			imp2.setProperty("Label", name);
+			if (info1!=null)
+				imp2.setProperty("Info", info1);
+		}
+		// Matt: the file names described a channels x frames grid, so show
+		// the stack as a hyperstack with channel and frame sliders. The
+		// slices were added file by file (z fastest, then channel, then
+		// time point), which is ImageJ's "xyzct" order; files that differ
+		// only in other tokens (tiles) sit one after another along z.
+		if (early!=null)
+			imp2 = early.hyperstack(imp2); // (its planes are in this order already)
+		else if (layout!=null && uniformZ && firstZ>0) {
+			int zSlices = layout.filesPerCell*firstZ;
+			if (!stack.isVirtual() && stack.size()==layout.channels*zSlices*layout.frames) {
+				String mode = layout.channels<=7 ? "Composite" : "Color";
+				final ImagePlus planar = imp2;
+				final int channels = layout.channels, frames = layout.frames;
+				imp2 = FolderPrefetch.newImage(() -> HyperStackConverter.toHyperStack(planar, channels, zSlices, frames, "xyzct", mode));
+				imp2.setTitle(title);
+			} else if (stack.isVirtual() && firstZ==1 && layout.filesPerCell==1 && stack.size()==layout.channels*layout.frames) {
+				imp2.setDimensions(layout.channels, 1, layout.frames);
+				imp2.setOpenAsHyperStack(true);
+			}
+		}
+		// PFV: the same for planes that are read in this order already
+		if (planes!=null && planes.isHyperstack && !openAsVirtualStack) {
+			final ImagePlus planar = imp2;
+			final FolderPlanes grid = planes;
+			imp2 = FolderPrefetch.newImage(() -> HyperStackConverter.toHyperStack(planar, grid.channels, grid.depth, grid.frames, "xyczt", grid.channels<=7 ? "Composite" : "Color"));
+		} else if (planes!=null && planes.isHyperstack) {
+			imp2.setDimensions(planes.channels, planes.depth, planes.frames);
+			imp2.setOpenAsHyperStack(true);
+		}
+		return imp2;
+	}
+
 	/**
 	 * PFV: the label the image's slice has when the image is in memory. A file
 	 * that opened as a virtual stack for want of memory has the labels only in
