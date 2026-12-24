@@ -74,6 +74,26 @@ as one stack, or use
 one per line. Unless the files are big, several are read at once, ahead of the
 one being opened; the images are the same, in the same order.
 
+A folder of TIFFs or Zarrs that does not fit in Fiji's memory opens whole, as a
+virtual stack, and a line in the **Log** window says so. You can scroll,
+measure, project, duplicate a part and save it. Changes to its pixels are not
+kept, and the files must stay where they are: see [what a virtual stack can and
+cannot do](#virtual-stacks). A folder that holds other formats or images of
+different types too, or is converted or scaled in the dialog, is cut short where
+the memory ends, and the Log says how many files are missing.
+
+With **Use virtual stack** ticked in the dialog, a folder's images are read only
+when they are shown, a few files at a time. The plugin reads TIFFs and Zarrs of
+one size and type this way: every slice of every file, BigTIFFs too, as a
+hyperstack if the names tell channels and time points. The slices that lie in
+the same chunks of a Zarr are read together. In a folder with Zarrs, files of
+another size than the first are left out, and the Log names them. Other folders
+(other formats, TIFFs of different sizes, a mix of types, another type chosen in
+the dialog, or an overlay in the first file) open with ImageJ's own virtual
+stack, which shows one slice of each file unless the first has several, and
+cannot read BigTIFFs or Zarrs: it shows Zarrs blank, and the Log says so. If
+only later files have overlays, these are not shown.
+
 Drop several TIFF files and Zarr folders together to open each as an image of
 its own. From three on they are read a few at a time too, and each appears as
 soon as it is read: in the order they were dropped, except that one that takes
@@ -110,6 +130,39 @@ images opened a moment after the plugin's window has appeared, or later.
 
 8-bit color TIFFs open as RGB images, and 16-bit or float color as one channel
 per color, as ImageJ shows them.
+
+### Virtual stacks
+A virtual stack is not in memory: its slices are read from the files each time
+you come to them.
+
+- You can scroll and play it, measure, project, plot, duplicate all of it or a
+  part, and save it. One projection fails, in ImageJ itself: **Average
+  Intensity** of a 32-bit virtual stack. Duplicate the stack first, or divide the
+  Sum Slices projection by the number of slices.
+- **Changes to its pixels are not kept.** What you draw or filter in the slice
+  shown is gone when that slice is next read from its file; until then a save
+  holds it. ImageJ's menus refuse to filter all slices, except of a composite,
+  where they, like **a macro or script that runs a filter with the option
+  `stack`, change at most the slice shown, and no message says so.** Duplicate
+  the stack first; the copy is in memory. `is("Virtual Stack")` in a macro, or
+  `imp.getStack().isVirtual()` in a script, tells whether a stack is virtual.
+- **The files must stay where they are, and as they are,** while it is open.
+  The plugin's saves refuse to write over a file or into a Zarr of the stack.
+  ImageJ's own Save As does not check that for a folder's files and would
+  destroy the file: choose another name there.
+- A file of a folder that is damaged, or gone, does not keep the others from
+  being shown. In its place the window shows an empty slice with the file's
+  name; a message says why, once for each cause, and the Log lists every such
+  file. Commands, macros and scripts that come to it (a projection over the
+  folder, a save) stop with an error rather than count it as zeros. If the first
+  file cannot be read, the folder does not open.
+- A folder has the display range and the pixel size of its first file. (In
+  memory the range covers all its files, so that a conversion to 8-bit gives
+  other values.) Its slices are labelled with the files' names, without the text
+  that ImageJ's Info and slice labels hold in memory.
+- A script gets a virtual stack from `ParallelFolderOpener.open(path, null)` too
+  when the folder does not fit. To open only a part of the files, into memory,
+  name them: `ParallelFolderOpener.open(path, "filter=_t00", null)`.
 
 ### Saving
 **Save as Tiff** and **Save as Zarr** save in the background, so Fiji stays

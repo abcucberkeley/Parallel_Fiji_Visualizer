@@ -124,6 +124,7 @@ public class PWZ {
 		if(dir.exists() && !dir.isDirectory()) throw new RuntimeException("Could not save " + dir.getName()
 			+ ": a file of that name is in the way; choose another name");
 		PWT.refuseOwnSource(imp, dir);
+		if(!dir.exists()) PWT.refuseInFolderOfOwn(imp, dir);
 		boolean hyperstack = c > 1 || t > 1;
 		long plane = (long)w*h, planeBytes = plane*(bits/8);
 		long[] shape, chunks;

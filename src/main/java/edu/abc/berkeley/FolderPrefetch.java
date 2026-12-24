@@ -160,6 +160,12 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * entry (in order) that fails throws is thrown, as one after another would.
 	 */
 	static void lookUp(int n, IntConsumer entry) {
+		// Few entries are not worth a thread each
+		lookUp(n, Math.min(LOOKUPS, n / 8), entry);
+	}
+
+	/** {@link #lookUp(int, IntConsumer)}, up to atOnce entries at a time. */
+	static void lookUp(int n, int atOnce, IntConsumer entry) {
 		final AtomicInteger next = new AtomicInteger();
 		final Object lock = new Object();
 		final int[] failedAt = { n };
@@ -183,8 +189,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			}
 		};
 		List<Thread> helpers = new ArrayList<Thread>();
-		// Few entries are not worth a thread each
-		for (int k = 1; k < Math.min(LOOKUPS, n / 8); k++) {
+		for (int k = 1; k < Math.min(atOnce, n); k++) {
 			Thread t = new Thread(work, "PFV folder lookup " + k);
 			t.setDaemon(true);
 			try {
@@ -638,7 +643,7 @@ public final class FolderPrefetch implements AutoCloseable {
 		}
 		else {
 			List<String> said = lines.set(i, null);
-			if (said != null) for (String line : said) IJ.log(line);
+			if (said != null) for (String line : said) log(line);
 			if (failure instanceof Error) throw (Error) failure;
 			if (failure != null) throw (RuntimeException) failure;
 		}
@@ -938,9 +943,26 @@ public final class FolderPrefetch implements AutoCloseable {
 
 	/** Shows a line about the file the calling thread opens in ImageJ's Log: those of files read ahead in the files' order. */
 	static void log(String line) {
-		List<String> said = LINES.get();
+		List<String> said = LINES.get(), virtual = VIRTUAL.get();
 		if (said != null) said.add(line);
+		else if (virtual != null && line.contains(HeapFit.VIRTUAL)) virtual.add(line);
 		else IJ.log(line);
+	}
+
+	/** The lines kept of files that the calling thread opened as virtual stacks, or null. */
+	private static final ThreadLocal<List<String>> VIRTUAL = new ThreadLocal<List<String>>();
+
+	/** Keeps the lines that files opened as virtual stacks until endVirtual: if the folder becomes one itself, its line tells it. */
+	public static void keepVirtual() {
+		VIRTUAL.set(new ArrayList<String>());
+	}
+
+	/** Says the lines kept, if say, and keeps no more. */
+	public static void endVirtual(boolean say) {
+		List<String> kept = VIRTUAL.get();
+		VIRTUAL.remove();
+		if (kept != null && say)
+			for (String line : kept) IJ.log(line);
 	}
 
 	/** Stops reading ahead: files being read are finished and dropped. */
