@@ -62,6 +62,11 @@ public class PRZ {
 		}
 	}
 
+	/** The image in the folder f, which zarr describes, as a virtual stack, whatever the heap has room for; nothing is said in the Log. */
+	static ImagePlus virtual(File f, ZarrImage zarr) {
+		return image(f, zarr, 0, 0, 0, zarr.width(), zarr.height(), zarr.depth(), null);
+	}
+
 	/** The window's image: its planes, or a virtual stack when they are null. */
 	private static ImagePlus image(File f, ZarrImage zarr, long x0, long y0, long z0, long w, long h, long d, Object[] planes) {
 		long c = zarr.channels(), t = zarr.frames();

@@ -105,6 +105,7 @@ public class ParallelVirtualStack extends VirtualStack {
 	// --- Whether the planes asked for follow each other (of a folder, see planesPerBlock) ---
 	private static final long FEW_BYTES = 64L << 20;   // of the planes read at once after a jump
 	private int asked = 1, stride;      // the plane asked for last, and the step to it
+	private int maxChunkPlanes = Integer.MAX_VALUE;   // caps a read of a whole chunk's planes: less once the heap ran short
 	private int travelled;              // steps in a row that were short, or like the one before
 
 	/** The channels asked for at one place. */
@@ -187,7 +188,7 @@ public class ParallelVirtualStack extends VirtualStack {
 
 	/** Upper limit on planes of a channel fetched per block read (default 16); free memory may lower it. */
 	public void setMaxBlockPlanes(int planes) {
-		maxBlockPlanes = Math.max(1, planes);
+		maxBlockPlanes = maxChunkPlanes = Math.max(1, planes);
 	}
 
 	/** Number of block reads performed so far, read ahead or on request (diagnostics and tests). */
@@ -237,13 +238,22 @@ public class ParallelVirtualStack extends VirtualStack {
 	 * A folder's planes may each be in a file of its own, and a block then
 	 * takes as many reads: after a jump 4 planes (or 64 MB of them, if that is
 	 * fewer) are read at once, and up to four times as many while the planes
-	 * asked for follow each other.
+	 * asked for follow each other. Of a folder of Zarrs planes that lie in the
+	 * same chunks are read together, however many, once the planes asked for
+	 * follow each other, as long as they take no more than an eighth of the
+	 * heap. (After a jump that would take several times as long.)
 	 */
 	private int planesPerBlock() {
 		long most = Math.min(maxBlockPlanes, planesInAnEighth());
 		if (folder != null) {
 			int times = travelled < 8 ? 1 : travelled < 16 ? 2 : 4;
 			most = Math.min(most, Math.min(4 * times, FEW_BYTES * times / planeBytes()));
+			int chunk = folder.planesPerChunk;
+			if (chunk > most && travelled >= 8) {
+				long room = Math.min(maxChunkPlanes, maxHeapBytes() / 8 / HeapFit.needed(1, planeBytes()));
+				if (room >= chunk) return chunk;
+				most = Math.max(most, room);
+			}
 		}
 		return Integer.highestOneBit((int) Math.max(1, most));
 	}
@@ -291,15 +301,20 @@ public class ParallelVirtualStack extends VirtualStack {
 		if (together == k || (together > 0 && before.count > 2)) {
 			fromC = before.first;
 			toC = before.last + 1;
-			run = Integer.highestOneBit((int) together);
+			run = blockOf(together, k);
 			usedKept = kept - before.count * run + 1;
 		}
 		else {
 			fromC = c;
 			toC = c + 1;
-			run = Integer.highestOneBit((int) Math.max(1, Math.min(k, kept / (count + 1))));
+			run = blockOf(kept / (count + 1), k);
 			usedKept = kept - run;
 		}
+	}
+
+	/** A block of k planes, or if there is room for fewer only, the power of two below. */
+	private static int blockOf(long room, int k) {
+		return room >= k ? k : Integer.highestOneBit((int) Math.max(1, room));
 	}
 
 	/**
@@ -520,6 +535,10 @@ public class ParallelVirtualStack extends VirtualStack {
 
 	/** The aligned run of k planes around plane z. */
 	private Box runAlongZ(int c0, int c1, int z, int t, int k) {
+		if (folder != null) {
+			int[] of = folder.runAround(z, k);
+			return new Box(c0, c1, of[0], of[1], t, t + 1);
+		}
 		int start = (z / k) * k;
 		return new Box(c0, c1, start, Math.min(start + k, depth), t, t + 1);
 	}
@@ -576,8 +595,10 @@ public class ParallelVirtualStack extends VirtualStack {
 				aheadBlock = null;
 				int run = Math.max(b.z1 - b.z0, b.t1 - b.t0);
 				if (run > 1) {
-					maxBlockPlanes = Integer.highestOneBit(run - 1);
-					b = runAlongZ(b.c0, b.c1, z, t, maxBlockPlanes);
+					int fewer = Integer.highestOneBit(run - 1);
+					maxBlockPlanes = Math.min(maxBlockPlanes, fewer);
+					maxChunkPlanes = fewer;
+					b = runAlongZ(b.c0, b.c1, z, t, fewer);
 				}
 				else if (b.c1 - b.c0 > 1) {
 					apart = true;
@@ -1129,6 +1150,11 @@ public class ParallelVirtualStack extends VirtualStack {
 	/** The names of all files of the folder whose planes these are, or null for any other stack. */
 	public String[] fileNames() {
 		return folder != null ? folder.fileNames() : null;
+	}
+
+	/** What the planes of such a folder are read from. */
+	public String[] filePaths() {
+		return folder != null ? folder.paths() : null;
 	}
 
 	/** Returns the path to the directory containing the images. */

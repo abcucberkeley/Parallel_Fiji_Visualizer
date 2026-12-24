@@ -319,14 +319,19 @@ public final class HeapFit {
 		Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
 		for (ImagePlus imp : images()) {
 			if (free < 0) return true;
-			ImageStack stack = imp.getStack();
-			if (stack.isVirtual()) continue;
-			long arrays = 0;
-			for (int i = 1; i <= stack.getSize(); i++) {
-				Object p = stack.getPixels(i);
-				if (p != null && seen.add(p)) arrays++;
+			try {
+				ImageStack stack = imp.getStack();
+				if (stack.isVirtual()) continue;
+				long arrays = 0;
+				for (int i = 1; i <= stack.getSize(); i++) {
+					Object p = stack.getPixels(i);
+					if (p != null && seen.add(p)) arrays++;
+				}
+				free -= needed(arrays, (long) stack.getWidth() * stack.getHeight() * imp.getBytesPerPixel());
 			}
-			free -= needed(arrays, (long) stack.getWidth() * stack.getHeight() * imp.getBytesPerPixel());
+			catch (RuntimeException e) {
+				// (closed meanwhile: it is not certain to stay)
+			}
 		}
 		return free < 0;
 	}

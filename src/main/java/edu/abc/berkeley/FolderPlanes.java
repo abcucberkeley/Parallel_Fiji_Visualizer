@@ -10,12 +10,12 @@ import ij.ImageStack;
 import ij.io.FileInfo;
 
 /**
- * The TIFFs of a folder as the planes of one image, file after file, which a
+ * The TIFFs and Zarrs of a folder as the planes of one image, file after file, which a
  * virtual stack (ParallelVirtualStack) reads as they are shown: every plane of
  * every file, BigTIFFs included, through the plugin's reader. (ImageJ's own
  * virtual stacks read one plane at a time with ImageJ's reader, which knows no
- * BigTIFFs.) Only for files that are all TIFFs of one size and type: any other
- * folder opens without this.
+ * BigTIFFs.) Only for files that are all TIFFs or Zarrs of one size and type: any
+ * other folder opens without this.
  * <p>
  * Each file is described once, when the folder is opened. After that it is
  * open only while planes of it are read, however many files there are.
@@ -36,6 +36,12 @@ public final class FolderPlanes {
 
 		/** The file as an image of its own, a virtual stack. */
 		ImagePlus virtual();
+
+		/** How many planes that follow each other are read as fast as one of them (see ZarrImage.planesPerChunk). */
+		long planesPerChunk();
+
+		/** What the planes are read from. */
+		String path();
 
 		/** A line for the Log if it holds less than it claims, or null. */
 		String isShort();
@@ -84,9 +90,90 @@ public final class FolderPlanes {
 		}
 
 		@Override
+		public long planesPerChunk() {
+			return 1;
+		}
+
+		@Override
+		public String path() {
+			return tiff.path;
+		}
+
+		@Override
 		public String isShort() {
 			return tiff.slices < tiff.claimedSlices ? PRT.endsEarly(tiff.title, tiff.slices, tiff.claimedSlices) : null;
 		}
+	}
+
+	private static final class Zarr implements Source {
+		private final File folder;
+		private final ZarrImage zarr;
+
+		Zarr(File folder) {
+			this.folder = folder;
+			this.zarr = ZarrImage.open(folder);
+		}
+
+		@Override
+		public int width() {
+			return (int) zarr.width();
+		}
+
+		@Override
+		public int height() {
+			return (int) zarr.height();
+		}
+
+		@Override
+		public int bits() {
+			return zarr.displayBits();
+		}
+
+		@Override
+		public long planes() {
+			return zarr.channels() * zarr.depth() * zarr.frames();
+		}
+
+		@Override
+		public long bytesPerPlane() {
+			return FolderPlanes.bytesPerPlane(zarr);
+		}
+
+		@Override
+		public Object[] read(int first, int last) {
+			return zarr.readPlanes(first, last);
+		}
+
+		@Override
+		public ImagePlus virtual() {
+			return PRZ.virtual(folder, zarr);
+		}
+
+		@Override
+		public long planesPerChunk() {
+			return zarr.planesPerChunk();
+		}
+
+		@Override
+		public String path() {
+			return zarr.path;
+		}
+
+		@Override
+		public String isShort() {
+			return null;
+		}
+	}
+
+	private static long bytesPerPlane(ZarrImage zarr) {
+		return zarr.width() * zarr.height() * (zarr.displayBits() / 8);
+	}
+
+	/** The file or folder at path as such an image, or null if it is neither a TIFF nor a Zarr. */
+	private static Source describe(String path, TiffImage described) {
+		if (PRT.isTiff(path)) return new Tiff(described != null && described.path.equals(path) ? described : TiffImage.describe(path));
+		File f = new File(path);
+		return ZarrMetadata.isZarr(f) ? new Zarr(f) : null;
 	}
 
 	/** Files described at once: each waits for round trips on network storage. */
@@ -103,6 +190,10 @@ public final class FolderPlanes {
 	public final int channels, depth, frames;
 	/** Whether the files' names tell channels and time points, and the files hold as many planes as these take. */
 	public final boolean isHyperstack;
+	/** The planes of each file, or 0 if some hold more than others. */
+	private final int each;
+	/** Planes that lie in the same chunks, from each file's first plane on: a file's last ones may be fewer. */
+	public final int planesPerChunk;
 	private final Source[] files;
 	private final String[] names;
 	/** Each file's label in the stack. */
@@ -128,7 +219,13 @@ public final class FolderPlanes {
 		planes = from[files.length];
 		int each = from[1];
 		boolean uniform = true;
-		for (int i = 0; i < files.length; i++) uniform &= from[i + 1] - from[i] == each;
+		long chunk = files[0].planesPerChunk();
+		for (int i = 0; i < files.length; i++) {
+			uniform &= from[i + 1] - from[i] == each;
+			if (files[i].planesPerChunk() != chunk) chunk = 1;
+		}
+		this.each = uniform ? each : 0;
+		planesPerChunk = uniform ? (int) chunk : 1;
 		// (as the opener tells it of a folder in memory)
 		isHyperstack = layout != null && uniform && planes == (long) layout.channels * layout.filesPerCell * each * layout.frames;
 		channels = isHyperstack ? layout.channels : 1;
@@ -138,7 +235,7 @@ public final class FolderPlanes {
 
 	/**
 	 * The files of the folder, in this order, or null if they are not such as
-	 * can be shown so: not all TIFFs of one size whose planes ImageJ shows with
+	 * can be shown so: not all TIFFs or Zarrs of one size whose planes ImageJ shows with
 	 * bits bits, one that cannot be opened as one, or a DICOM series, which
 	 * ImageJ sorts by its tags. described is one of them that has been
 	 * described already, or null. For a folder that would open into memory
@@ -149,8 +246,12 @@ public final class FolderPlanes {
 	 */
 	public static FolderPlanes of(String directory, String[] names, String[] labels, TiffImage described, SeriesLayout layout, int bits, boolean inMemory) {
 		if (names.length == 0) return null;
+		// (of thousands of other files the first tells)
 		for (String name : names)
-			if (!PRT.isTiff(name)) return null;
+			if (!PRT.isTiff(name)) {
+				if (!ZarrMetadata.isZarr(new File(directory, name))) return null;
+				break;
+			}
 		final int count = names.length;
 		Source[] all = new Source[count];
 		boolean[] fits = new boolean[count];
@@ -159,9 +260,10 @@ public final class FolderPlanes {
 		int n = 0;
 		try {
 			inTurns(count, DESCRIBED_AT_ONCE, 1, i -> {
-				String path = directory + File.separator + names[i];
-				all[i] = new Tiff(described != null && described.path.equals(path) ? described : TiffImage.describe(path));
+				all[i] = describe(directory + File.separator + names[i], described);
 			});
+			for (Source f : all)
+				if (f == null) return null;
 			long planes = 0;
 			for (int i = 0; i < count; i++) {
 				fits[i] = all[i].width() == all[0].width() && all[i].height() == all[0].height();
@@ -220,6 +322,11 @@ public final class FolderPlanes {
 	 */
 	public static boolean exceedMemory(TiffImage described, int files) {
 		return described != null && HeapFit.exceeds((long) files * described.planes(), described.bytesPerPlane());
+	}
+
+	/** The same of folders like the Zarr described. */
+	public static boolean exceedMemory(ZarrImage described, int files) {
+		return described != null && HeapFit.exceeds((long) files * described.channels() * described.depth() * described.frames(), bytesPerPlane(described));
 	}
 
 	/** Whether these planes cannot be in memory together, whatever is collected. */
@@ -296,6 +403,36 @@ public final class FolderPlanes {
 	/** The names of all the files. */
 	public String[] fileNames() {
 		return names.clone();
+	}
+
+	/** What they are read from: the files, and the arrays in the Zarr folders. */
+	public String[] paths() {
+		String[] paths = new String[files.length];
+		for (int i = 0; i < paths.length; i++) paths[i] = files[i].path();
+		return paths;
+	}
+
+	/**
+	 * The planes along z to read together with plane z, about most of them, as
+	 * { first, end }: whole files if several fit, else of one file whole
+	 * chunks, or as much of the plane's chunk as most allows. The same for
+	 * every plane of them, and longer ones are made of shorter ones, so that runs
+	 * overlap little.
+	 */
+	public int[] runAround(int z, int most) {
+		int from = 0, end = depth, by = most;
+		if (each > most) {
+			from = z / each * each;
+			end = from + each;
+			if (planesPerChunk <= most) by = Integer.highestOneBit(most / planesPerChunk) * planesPerChunk;
+			else {
+				from += (z - from) / planesPerChunk * planesPerChunk;
+				end = Math.min(end, from + planesPerChunk);
+			}
+		}
+		else if (each > 0) by = Integer.highestOneBit(most / each) * each;
+		int first = from + (z - from) / by * by;
+		return new int[] { first, Math.min(end, first + by) };
 	}
 
 	/** Planes of one file that follow each other, and the places they go to. */

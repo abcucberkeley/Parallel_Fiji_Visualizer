@@ -208,6 +208,7 @@ public class ParallelFolderOpener implements PlugIn {
 		// Matt: the TIFF whose description told the size, and its path until
 		// its Info has been looked at (see isDicom)
 		TiffImage described = null;
+		ZarrImage describedZarr = null;
 		String infoOf = null;
 		SeriesLayout layout = null;
 		int firstZ = -1;
@@ -264,6 +265,7 @@ public class ParallelFolderOpener implements PlugIn {
 				else if(ZarrMetadata.isZarr(new File(cFile))) {
 					ZarrImage zarr = ZarrImage.open(new File(cFile));
 					IJ.redirectErrorMessages(false);
+					describedZarr = zarr;
 					width = (int)zarr.width();
 					height = (int)zarr.height();
 					if (this.bitDepth==0) {
@@ -431,7 +433,7 @@ public class ParallelFolderOpener implements PlugIn {
 			// window subtitle (60 characters at most) shows the tile/time point
 			// of the current slice instead of a shared prefix
 			String[] labels = SeriesLayout.distinguishingNames(files);
-			// PFV: TIFFs of one size and type, shown as they are, need not be opened
+			// PFV: TIFFs and Zarrs of one size and type, shown as they are, need not be opened
 			// one by one for a virtual stack, and are one if they do not fit in memory
 			before = new int[files.length];
 			if (scale==100.0 && !convertToRGB && !(stackWidth>0 && stackHeight>0) && !dicomImages && !openAsSeparateImages) {
@@ -444,7 +446,7 @@ public class ParallelFolderOpener implements PlugIn {
 			}
 			if (asPlanes!=null && openAsVirtualStack)
 				planes = asPlanes.get();
-			else if (asPlanes!=null && FolderPlanes.exceedMemory(described, files.length)) {
+			else if (asPlanes!=null && (FolderPlanes.exceedMemory(described, files.length) || FolderPlanes.exceedMemory(describedZarr, files.length))) {
 				planes = asPlanes.get();
 				if (planes!=null && !planes.exceedMemory()) planes = null;
 				if (planes!=null) planes.sayVirtual(false);
