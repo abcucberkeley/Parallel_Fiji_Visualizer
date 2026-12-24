@@ -30,6 +30,7 @@
 #include "zarr.h"
 
 #include "jni_marshal.h"
+#include "stop_flag.h"
 #include "edu_abc_berkeley_ParallelReadNative.h"
 
 namespace {
@@ -305,7 +306,7 @@ struct Times {
 // "" (also when a Java exception is pending).
 template <typename S, typename D, typename Conv>
 std::string readSlab(JNIEnv* env, zarr& Zarr, const Window& w, const uint64_t* lo, const uint64_t* hi, void* buf,
-                     const uint8_t* fillElem, jobjectArray dest, Conv conv, Times& times)
+                     const uint8_t* fillElem, jobjectArray dest, Conv conv, const pfv::StopFlag& stop, Times& times)
 {
 	const size_t n = w.start.size();
 	std::vector<uint64_t> start = w.start, end = w.end, shape(n);
@@ -347,7 +348,7 @@ std::string readSlab(JNIEnv* env, zarr& Zarr, const Window& w, const uint64_t* l
 	// About 256 MB of the rectangles a batch of pinned planes
 	const uint64_t perBatch = pfv::planesPerBatch(width * height * sizeof(D));
 	const double t3 = now();
-	pfv::fillJavaPlanes<D>(env, dest, w.size[X] * w.size[Y], idx.data(), idx.size(),
+	pfv::fillJavaPlanes<D>(env, dest, w.size[X] * w.size[Y], idx.data(), idx.size(), stop,
 		[&](D* const* dst, uint64_t k0, uint64_t count) { pfv::fillPlanes<S, D>(dst, k0, count, src, layout, conv); },
 		[perBatch](uint64_t) { return perBatch; });
 	times.fills += now() - t3;
@@ -362,6 +363,9 @@ std::string readSlab(JNIEnv* env, zarr& Zarr, const Window& w, const uint64_t* l
 // every read that was running then drops them again when it ends, and so do
 // the reads running at that time, until one ends with no drop since it began.
 // (Nobody waits for another's read, and no JNI call is made under the lock.)
+// A read that was stopped (stop_flag.h) has not failed: it ended between two
+// of cpp-zarr's calls, each of which decoded its chunks to their end, and it
+// leaves the decoders to the reads beside it and after it.
 // Not covered: a healthy read that runs beside the failed one, or that starts
 // while such a read still runs; and a damaged chunk that decodes without an
 // error, as no read fails then. Only cpp-zarr can close these.
@@ -407,6 +411,7 @@ jobjectArray readToJava(JNIEnv* env, jstring fileName, jlongArray jStart, jlongA
 	const std::vector<uint64_t> end = toVector(env, jEnd);
 	pfv::NativePath path;
 	if (!pfv::nativePath(env, fileName, path)) return nullptr;
+	const pfv::StopFlag stop(env);
 	const double began = now();
 	double planned = began;
 	Times times;
@@ -433,7 +438,7 @@ jobjectArray readToJava(JNIEnv* env, jstring fileName, jlongArray jStart, jlongA
 			if (buf == nullptr) problem = "Out of native memory reading the Zarr";
 			// Every combination of one piece per axis, the slowest axis outermost
 			const std::vector<int> nest = w.order();
-			for (uint64_t r = 0; r < reads && problem.empty() && !env->ExceptionCheck(); r++) {
+			for (uint64_t r = 0; r < reads && problem.empty() && !env->ExceptionCheck() && !stop.ends(env); r++) {
 				uint64_t lo[5] = { 0, 0, 0, 0, 0 }, hi[5] = { 0, 0, 0, 0, 0 }, rest = r;
 				for (size_t k = nest.size(); k-- > 0;) {
 					const int i = nest[k];
@@ -442,7 +447,7 @@ jobjectArray readToJava(JNIEnv* env, jstring fileName, jlongArray jStart, jlongA
 					lo[i] = w.cuts[i][piece];
 					hi[i] = w.cuts[i][piece + 1];
 				}
-				problem = readSlab<S, D>(env, Zarr, w, lo, hi, buf, fillElem, dest, conv, times);
+				problem = readSlab<S, D>(env, Zarr, w, lo, hi, buf, fillElem, dest, conv, stop, times);
 			}
 		}
 	}

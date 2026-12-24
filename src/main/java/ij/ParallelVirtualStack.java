@@ -28,6 +28,8 @@ import edu.abc.berkeley.ZarrImage;
  */
 public class ParallelVirtualStack extends VirtualStack {
 	private static final int INITIAL_SIZE = 100;
+	/** Planes of a channel fetched per block read, unless setMaxBlockPlanes says otherwise. */
+	public static final int BLOCK_PLANES = 16;
 	private String path;
 	private int nSlices;
 	private String[] names;
@@ -81,6 +83,9 @@ public class ParallelVirtualStack extends VirtualStack {
 	private Thread aheadThread;         // the read ahead under way, or null
 	private Box planned;                // read around the plane shown when the user stays there, or null
 	private Box failedAhead;            // the last box a read ahead could not read: not tried again
+
+	private volatile Thread ranged;     // the thread that ranged() works for, or null, and its display range
+	private double[] range;
 
 	private final FailedStep failedStep = new FailedStep();   // tells the user of a plane that the window could not show
 
@@ -189,6 +194,22 @@ public class ParallelVirtualStack extends VirtualStack {
 	/** Upper limit on planes of a channel fetched per block read (default 16); free memory may lower it. */
 	public void setMaxBlockPlanes(int planes) {
 		maxBlockPlanes = maxChunkPlanes = Math.max(1, planes);
+	}
+
+	private volatile boolean claimed;
+
+	/**
+	 * Whether an image that is being read, whose planes this stack shows
+	 * meanwhile, has claimed the heap for them all: HeapFit does not count
+	 * those read here then.
+	 */
+	public void setClaimed(boolean claimed) {
+		this.claimed = claimed;
+	}
+
+	/** The planes per block with which this stack keeps no more than planes (see planesKept); 0 if there is no room for any. */
+	public int blockWithin(int planes) {
+		return Math.max(0, planes / (channels == 1 ? 3 : 2 * Math.min(channels, 8) + 1));
 	}
 
 	/** Number of block reads performed so far, read ahead or on request (diagnostics and tests). */
@@ -367,7 +388,9 @@ public class ParallelVirtualStack extends VirtualStack {
 	}
 
 	private Block read(Box b, boolean showProgress) {
-		return new Block(b, readBox(b.c0, b.c1, b.z0, b.z1, b.t0, b.t1, showProgress));
+		Object[] planes = readBox(b.c0, b.c1, b.z0, b.z1, b.t0, b.t1, showProgress);
+		if (claimed) HeapFit.forget(planes);
+		return new Block(b, planes);
 	}
 
 	/** The pixels of plane n (1-based, in czt order), reading its block if needed. Called holding this stack's lock. */
@@ -599,6 +622,7 @@ public class ParallelVirtualStack extends VirtualStack {
 	private Object readOnRequest(int c, int z, int t, Box b) {
 		cancelPlanned();
 		blockReads++;
+		boolean prompt = HeapFit.isPrompt();
 		for (;;) {
 			makeRoom(b.planes());   // the blocks dropped here become garbage before the read allocates
 			try {
@@ -624,8 +648,10 @@ public class ParallelVirtualStack extends VirtualStack {
 					apart = true;
 					b = new Box(c, c + 1, z, z + 1, t, t + 1);
 				}
-				else if (!kept) throw e;
-				HeapFit.collect();   // (before the retry, which would count the blocks just dropped)
+				else if (!kept && !prompt) throw e;
+				else prompt = false;
+				// (before the retry, which would count the blocks just dropped; for a user who waits, only when one plane did not fit)
+				if (!prompt) HeapFit.collect();
 			}
 		}
 	}
@@ -948,6 +974,23 @@ public class ParallelVirtualStack extends VirtualStack {
 		return planeOfSlice != null ? planeOfSlice[n-1] : n;
 	}
 
+	/** Does work, for which the calling thread gets this stack's processors with the display range min to max. */
+	public void ranged(double min, double max, Runnable work) {
+		range = new double[] { min, max };
+		ranged = Thread.currentThread();
+		try {
+			work.run();
+		}
+		finally {
+			ranged = null;
+		}
+	}
+
+	/** After a plane could not be read, because of e: tells the user, if it was for a step of the window's (see FailedStep). */
+	public void tellFailedStep(Throwable e) {
+		if (hasImage()) failedStep.tell(folder != null ? folder.title : tiff != null ? tiff.title : zarr.title, e);
+	}
+
 	/** Adds an image to the end of the stack. The argument 
 	 * can be a full file path (e.g., "C:/Users/wayne/dir1/image.tif")
 	 * if the 'path' argument in the constructor is "". File names
@@ -1082,13 +1125,15 @@ public class ParallelVirtualStack extends VirtualStack {
 		catch (RuntimeException | OutOfMemoryError e) {
 			if (folder != null && e instanceof RuntimeException && failedStep.tellOfOne(folder.fileName(n - 1), e))
 				return unread(folder.fileName(n - 1));
-			if (hasImage()) failedStep.tell(folder != null ? folder.title : tiff != null ? tiff.title : zarr.title, e);
+			tellFailedStep(e);
 			throw e;
 		}
 		ImageProcessor ip = processor(pixels, after);
 		// (as ImageJ's virtual stack does; the image keeps it up to date, see ImageStack.update)
 		if (cTable != null)
 			ip.setCalibrationTable(cTable);
+		double[] range = ranged == Thread.currentThread() ? this.range : null;
+		if (range != null && !(ip instanceof ColorProcessor)) ip.setMinAndMax(range[0], range[1]);
 		return ip;
 	}
 

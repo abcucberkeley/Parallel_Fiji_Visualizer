@@ -43,7 +43,7 @@ public final class FastPlanes {
 
 	/** Whether stack is one of stack()'s, whose planes are in memory. */
 	public static boolean isStack(ImageStack stack) {
-		return stack.getClass() == Stack.class;
+		return stack instanceof Stack;
 	}
 
 	private static boolean isLarge(int width, int height) {
@@ -58,7 +58,7 @@ public final class FastPlanes {
 	 * Public, as the processors are: a script calls their methods by
 	 * reflection, which Java refuses for a class it cannot see.
 	 */
-	public static final class Stack extends ImageStack {
+	public static class Stack extends ImageStack {
 		private final boolean own;
 		private double min = Double.MAX_VALUE, max;
 		/** Whether min and max are the stack's. */
@@ -68,6 +68,12 @@ public final class FastPlanes {
 		Stack(int width, int height, ColorModel cm, boolean own) {
 			super(width, height, cm);
 			this.own = own;
+		}
+
+		/** Of size planes, none of them there yet (see Opening). */
+		Stack(int width, int height, int size) {
+			super(width, height, size);
+			this.own = false;
 		}
 
 		@Override

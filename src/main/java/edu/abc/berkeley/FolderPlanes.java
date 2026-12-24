@@ -346,9 +346,19 @@ public final class FolderPlanes {
 		return described != null && HeapFit.exceeds((long) files * described.channels() * described.depth() * described.frames(), bytesPerPlane(described));
 	}
 
+	/** The bytes of the planes of the TIFF or the Zarr described (the other is null). */
+	static long bytes(TiffImage tiff, ZarrImage zarr) {
+		if (tiff != null) return tiff.planes() * tiff.bytesPerPlane();
+		return zarr != null ? zarr.channels() * zarr.depth() * zarr.frames() * bytesPerPlane(zarr) : 0;
+	}
+
 	/** Whether these planes cannot be in memory together, whatever is collected. */
 	public boolean exceedMemory() {
-		return HeapFit.exceeds(planes, files[0].bytesPerPlane());
+		return HeapFit.exceeds(planes, bytesPerPlane());
+	}
+
+	long bytesPerPlane() {
+		return files[0].bytesPerPlane();
 	}
 
 	/** Says in the Log which files, from this one on, end early or are left out. */
@@ -398,6 +408,22 @@ public final class FolderPlanes {
 	private int inOrder(int i) {
 		int c = i % channels, z = i / channels % depth, t = i / channels / depth;
 		return z + depth * (c + channels * t);
+	}
+
+	/** The other way round: ImageJ's plane that shows the folder's plane p (both 0-based). */
+	int place(int p) {
+		int z = p % depth, c = p / depth % channels, t = p / depth / channels;
+		return c + channels * (z + depth * t);
+	}
+
+	/** Whether file i has this name and holds so many planes. */
+	boolean isFile(int i, String name, int planes) {
+		return i < names.length && names[i].equals(name) && from[i + 1] - from[i] == planes;
+	}
+
+	/** What is known of file i, the TIFF at path, or null (of another, or where files of another size were left out before it). */
+	TiffImage tiff(int i, String path) {
+		return i < files.length && files[i] instanceof Tiff && files[i].path().equals(path) ? ((Tiff) files[i]).tiff : null;
 	}
 
 	/** The file that holds a plane of the folder. */

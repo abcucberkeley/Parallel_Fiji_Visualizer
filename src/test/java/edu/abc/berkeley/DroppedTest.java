@@ -30,6 +30,7 @@ import java.util.Random;
 import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import org.junit.After;
@@ -119,10 +120,11 @@ public class DroppedTest {
 	}
 
 	private static List<String> threads() {
-		// (Thread.getAllStackTraces leaves out a thread that has only just been started)
+		// (not by getAllStackTraces: it lists the threads and then leaves out those that have ended
+		// since, and so can miss both one that opens and those that it has just started)
 		ThreadGroup all = Thread.currentThread().getThreadGroup();
 		while (all.getParent() != null) all = all.getParent();
-		Thread[] threads = new Thread[2 * all.activeCount() + 100];
+		Thread[] threads = new Thread[all.activeCount() + 1000];
 		return Arrays.stream(threads, 0, all.enumerate(threads)).map(Thread::getName).filter(n -> n.equals("PFV open") || n.startsWith("PFV folder reader")).collect(Collectors.toList());
 	}
 
@@ -219,6 +221,32 @@ public class DroppedTest {
 		ZarrFixture.writeV2(named, new long[] { H, W, 2 }, new long[] { 16, 16, 2 }, 'F', null);
 		files.add(30, named);
 		return files;
+	}
+
+	/** With the user's setting, an image that is opened by itself is shown before it is read. */
+	@Test
+	public void theFirstPlaneAtOnce() throws Exception {
+		File zarr = new File(tmp.getRoot(), "one.zarr");
+		ZarrFixture.writeV2(zarr, new long[] { H, W, 5 }, new long[] { 16, 16, 2 }, 'F', null);
+		AtomicInteger early = new AtomicInteger();
+		Opening.least = 1;
+		Opening.beforeRead = early::incrementAndGet;
+		try {
+			for (boolean wanted : new boolean[] { false, true }) {
+				Prefs.set(Opening.KEY, wanted);
+				for (List<File> files : Arrays.asList(Arrays.asList(tiff("one.tif", 5, 1)), Arrays.asList(tiff("two.tif", 5, 2), zarr), Arrays.asList(zarr))) {
+					Dropped.open(files);
+					finish();
+					HeldOpening.settle(); // (they are shown on the event thread)
+					assertEquals(files.size(), shown().size());
+				}
+				assertEquals(wanted ? 4 : 0, early.get());
+			}
+		}
+		finally {
+			Prefs.set(Opening.KEY, false);
+			HeldOpening.asOutsideTests();
+		}
 	}
 
 	/** Every item opens, or fails, as it does dropped by itself, which goes no other way than it did. */

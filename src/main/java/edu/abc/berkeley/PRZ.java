@@ -1,7 +1,9 @@
 package edu.abc.berkeley;
 
 import java.io.File;
+import java.util.List;
 
+import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
 import ij.ParallelVirtualStack;
@@ -23,6 +25,15 @@ public class PRZ {
 	 * Every channel and time point is read.
 	 */
 	public PRZ(String fileName, long startX, long startY, long startZ, long endX, long endY, long endZ, boolean showImage){
+		this(fileName, startX, startY, startZ, endX, endY, endZ, showImage, false);
+	}
+
+	/** Opens and shows a Zarr dropped on the plugin's window: a large one with its first plane at once, if the user has set that. */
+	static PRZ dropped(String fileName) {
+		return new PRZ(fileName, 0, 0, 0, -1, -1, -1, true, Opening.isWanted());
+	}
+
+	private PRZ(String fileName, long startX, long startY, long startZ, long endX, long endY, long endZ, boolean showImage, boolean early){
 		File f = new File(fileName);
 		ZarrImage zarr = ZarrImage.open(f);
 		long y0 = startX, y1 = endX == -1 ? zarr.height() : endX;
@@ -37,6 +48,17 @@ public class PRZ {
 		long planeCount = d*c*t, bytesPerPlane = w*h*(tBits/8);
 		// -Dpfv.forceVirtual=true opens every image as a virtual stack (how the tests reach it with small files)
 		boolean forced = Boolean.getBoolean("pfv.forceVirtual");
+		if(early && !forced) {
+			// (see Opening; where it cannot be shown early, nothing has happened yet)
+			List<Object> found = zarr.state();
+			Opening opening = Opening.begin((int)w, (int)h, planeCount, bytesPerPlane, () -> new ParallelVirtualStack(zarr, x0, y0, z0, (int)w, (int)h, (int)d));
+			if(opening != null && opening.open(() -> this.imp = image(f, zarr, x0, y0, z0, w, h, d, null, opening.stack),
+				() -> {
+					Object[] planes = zarr.read(new long[] { x0, y0, z0, 0, 0 }, new long[] { x1, y1, z1, c, t }, "Reading "+f.getName());
+					if(ZarrImage.differ(found, zarr.state())) TiffImage.logChanged(zarr.title, "its files changed, or something was put into its folder,");
+					return planes;
+				}, zarr.title)) return;
+		}
 		// The heap for the planes, claimed until the image is shown (ImageJ
 		// counts it then): files opened at once count each other's
 		HeapFit.Claim heap = forced ? null : HeapFit.claim(planeCount, bytesPerPlane);
@@ -69,9 +91,24 @@ public class PRZ {
 
 	/** The window's image: its planes, or a virtual stack when they are null. */
 	private static ImagePlus image(File f, ZarrImage zarr, long x0, long y0, long z0, long w, long h, long d, Object[] planes) {
+		return image(f, zarr, x0, y0, z0, w, h, d, planes, null);
+	}
+
+	/** The same, or of one being opened, whose stack is opened (else null). */
+	private static ImagePlus image(File f, ZarrImage zarr, long x0, long y0, long z0, long w, long h, long d, Object[] planes, ImageStack opened) {
 		long c = zarr.channels(), t = zarr.frames();
 		ImagePlus imp;
-		if(planes != null) {
+		if(opened != null) {
+			imp = Opening.image(zarr.title, opened);
+			// (as HyperStackConverter does it for planes in ImageJ's order)
+			if(c > 1 || t > 1) {
+				imp.setDimensions((int)c, (int)d, (int)t);
+				if(c > 1) imp = Opening.composite(imp, c <= 7 ? IJ.COMPOSITE : IJ.COLOR);
+				imp.setOpenAsHyperStack(true);
+			}
+			name(imp, f);
+		}
+		else if(planes != null) {
 			ImageStack stack = FastPlanes.stack((int)w, (int)h, null);
 			stack.setBitDepth(zarr.displayBits());
 			for(Object plane : planes) stack.addSlice(null, plane);
@@ -79,13 +116,7 @@ public class PRZ {
 			imp = planar;
 			// The planes are in ImageJ's czt order
 			if(c > 1 || t > 1) imp = FolderPrefetch.newImage(() -> HyperStackConverter.toHyperStack(planar, (int)c, (int)d, (int)t, "xyczt", c <= 7 ? "Composite" : "Color"));
-			FileInfo fileInfo = imp.getOriginalFileInfo();
-			if (fileInfo == null) {
-			    fileInfo = new FileInfo(); // Create a new FileInfo if none exists
-			}
-			fileInfo.directory = f.getParent();
-			fileInfo.fileName = f.getName();
-			imp.setFileInfo(fileInfo);
+			name(imp, f);
 		}
 		else {
 			ParallelVirtualStack pVStack = new ParallelVirtualStack(zarr, x0, y0, z0, (int)w, (int)h, (int)d);
@@ -97,6 +128,17 @@ public class PRZ {
 		}
 		zarr.calibrate(imp);
 		return imp;
+	}
+
+	/** Notes where the image is from. */
+	private static void name(ImagePlus imp, File f) {
+		FileInfo fileInfo = imp.getOriginalFileInfo();
+		if (fileInfo == null) {
+		    fileInfo = new FileInfo(); // Create a new FileInfo if none exists
+		}
+		fileInfo.directory = f.getParent();
+		fileInfo.fileName = f.getName();
+		imp.setFileInfo(fileInfo);
 	}
 
 	// Open the entire image

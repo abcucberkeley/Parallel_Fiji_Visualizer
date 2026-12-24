@@ -11,6 +11,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import ij.CompositeImage;
 import ij.IJ;
 import ij.ImagePlus;
@@ -56,11 +57,25 @@ public class PRT {
 	 * ago (null, or another file's: it is asked here).
 	 */
 	public PRT(String fileName, boolean showImage, TiffImage described){
-		this(fileName, showImage, described, null);
+		this(fileName, showImage, described, null, null, false);
 	}
 
-	/** Opens the file; before cpp-tiff reads its pixels, about (if not null) is told what the file is. */
-	PRT(String fileName, boolean showImage, TiffImage described, Consumer<TiffImage> about){
+	/** Opens the file; before cpp-tiff reads its pixels, about is told what the file is. */
+	static PRT open(String fileName, Consumer<TiffImage> about) {
+		return new PRT(fileName, false, null, null, about, false);
+	}
+
+	/** Opens the file by known, what was said of it when its folder was looked at: it may have changed since, and is described again then. */
+	static PRT open(String fileName, TiffImage known) {
+		return new PRT(fileName, false, null, known, null, false);
+	}
+
+	/** Opens and shows a file dropped on the plugin's window: a large one with its first plane at once, if the user has set that. */
+	static PRT dropped(String fileName) {
+		return new PRT(fileName, true, null, null, null, Opening.isWanted());
+	}
+
+	private PRT(String fileName, boolean showImage, TiffImage described, TiffImage before, Consumer<TiffImage> about, boolean early){
 		File f = new File(fileName);
 		// Metadata (ImageJ's IFD scan and cpp-tiff's) can take seconds on a
 		// many-slice tiff; show life before the size is known
@@ -73,9 +88,9 @@ public class PRT {
 				file.close();
 				closed(file);
 			}
-			TiffImage tiff = known ? described : TiffImage.open(fileName);
+			TiffImage tiff = known ? described : TiffImage.open(fileName, before);
 			if(about != null) about.accept(tiff);
-			open(f, fileName, showImage, tiff, plain ? null : file);
+			open(f, fileName, showImage, tiff, plain ? null : file, early);
 		}
 	}
 
@@ -117,7 +132,7 @@ public class PRT {
 	}
 
 	/** Opens the file that tiff describes; ImageJ's description is read through file (null: an open of its own). */
-	private void open(File f, String fileName, boolean showImage, TiffImage tiff, SmallTiff file) {
+	private void open(File f, String fileName, boolean showImage, TiffImage tiff, SmallTiff file, boolean early) {
 		// An ImageJ stack whose file ends early opens the slices it holds
 		if(tiff.slices < tiff.claimedSlices) FolderPrefetch.log(endsEarly(f.getName(), tiff.slices, tiff.claimedSlices));
 		// ImageJ's description of the file (cpp-tiff's sizes are the ones the
@@ -132,6 +147,9 @@ public class PRT {
 		int planes = (int)tiff.planes();
 		// -Dpfv.forceVirtual=true opens every image as a virtual stack (how the tests reach it with small files)
 		boolean forced = Boolean.getBoolean("pfv.forceVirtual");
+		if(early && !forced && openEarly(f, tiff, planes, () -> metadata != null ? read(imageJInfo, metadata, fileName, tiff, file) : read(fileName, tiff, file), file)) return;
+		// (an image made for that has closed the file)
+		SmallTiff open = imp != null ? null : file;
 		// The heap for the planes, claimed until the image is shown (ImageJ
 		// counts it then): files opened at once count each other's
 		HeapFit.Claim heap = forced ? null : HeapFit.claim(planes, tiff.bytesPerPlane());
@@ -168,7 +186,7 @@ public class PRT {
 						if(dropped) pixels = readAgain(tiff, planes, "Reading "+f.getName());
 					}
 					else if(!isRead) {
-						info = attempt == 0 && metadata != null ? read(imageJInfo, metadata, fileName, tiff, file) : read(fileName, tiff, file);
+						info = attempt == 0 && metadata != null ? read(imageJInfo, metadata, fileName, tiff, open) : read(fileName, tiff, open);
 						isRead = true;
 					}
 					imp = image(f, tiff, info != null && info.length > 0 ? info[0] : null, pixels);
@@ -180,9 +198,9 @@ public class PRT {
 			}
 			if(dropped && pixels == null) FolderPrefetch.log(HeapFit.virtualMessage(f.getName(), planes, tiff.bytesPerPlane(), true));
 			this.imp = imp;
-			if(file != null) {
-				file.close();
-				closed(file);
+			if(open != null) {
+				open.close();
+				closed(open);
 			}
 			if(showImage) imp.show();
 		}
@@ -191,14 +209,47 @@ public class PRT {
 		}
 	}
 
+	/** Shows the image with its first plane, and then reads it (see Opening); false if it is to be opened as without that. */
+	private boolean openEarly(File f, TiffImage tiff, int planes, Supplier<FileInfo[]> described, SmallTiff file) {
+		Opening opening = Opening.begin(tiff.width, tiff.height, planes, tiff.bytesPerPlane(), () -> new ParallelVirtualStack(tiff));
+		if(opening == null) return false;
+		tiff.wholeFollows = true;
+		try {
+			return opening.open(() -> {
+				FileInfo[] info = described.get();
+				ImagePlus made = image(f, tiff, info != null && info.length > 0 ? info[0] : null, null, opening.stack);
+				this.imp = made;
+				// (closed before the image is shown, as in open)
+				if(file != null) {
+					file.close();
+					closed(file);
+				}
+				return made;
+			}, () -> tiff.readAll("Reading "+f.getName()), f.getName());
+		}
+		finally {
+			tiff.wholeFollows = false;
+		}
+	}
+
 	/** The image of tiff: its planes pixels, or a virtual stack when they are null; fi is ImageJ's description, or null. */
 	private ImagePlus image(File f, TiffImage tiff, FileInfo fi, Object[] pixels) {
-		boolean isVirtual = pixels == null;
+		return image(f, tiff, fi, pixels, null);
+	}
+
+	/** The same, or of one being opened, whose stack is opened (else null). */
+	private ImagePlus image(File f, TiffImage tiff, FileInfo fi, Object[] pixels, ImageStack opened) {
+		boolean isVirtual = pixels == null && opened == null;
 		FileOpener fo = new FileOpener(null);
 		ColorModel cm = fi != null ? fo.createColorModel(fi) : null;
 		ImageStack stack;
 		ImagePlus imp;
-		if(!isVirtual) {
+		if(opened != null) {
+			stack = opened;
+			if(cm != null) stack.setColorModel(cm);
+			imp = Opening.image(f.getName(), stack);
+		}
+		else if(!isVirtual) {
 			stack = FastPlanes.stack(tiff.width, tiff.height, cm);
 			for(Object p : pixels) stack.addSlice(null, p);
 			imp = FolderPrefetch.newImage(f.getName(), stack);
@@ -255,7 +306,7 @@ public class PRT {
 		// Composites draw every channel at once; virtual stacks stay hyperstacks
 		// that show one channel at a time, like zarrs too large for memory
 		if(!isVirtual) {
-			if(samplesAsChannels && tiff.channels() <= CompositeImage.MAX_CHANNELS) return FolderPrefetch.newImage(() -> new CompositeImage(imp, IJ.COMPOSITE));
+			if(samplesAsChannels && tiff.channels() <= CompositeImage.MAX_CHANNELS) return Opening.composite(imp, IJ.COMPOSITE);
 			if(fi != null) return makeComposite(imp, fi);
 		}
 		return imp;
@@ -393,8 +444,7 @@ public class PRT {
 				else if (fi.description.indexOf("mode=gray")!=-1)
 					mode = IJ.GRAYSCALE;
 			}
-			int shown = mode;
-			return FolderPrefetch.newImage(() -> new CompositeImage(imp, shown));
+			return Opening.composite(imp, mode);
 		}
 		return imp;
 	}

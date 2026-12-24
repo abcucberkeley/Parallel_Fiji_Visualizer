@@ -264,6 +264,29 @@ public final class ZarrImage {
 		}
 	}
 
+	/**
+	 * What tells that the array was written anew, or that chunks were added,
+	 * taken away or put in another's place in its folder: the size and time of
+	 * its metadata, and the folder's. A chunk written over in its own file, or
+	 * changed in a folder within the array's, does not show: that would take a
+	 * look at every chunk, of which there can be a million.
+	 */
+	List<Object> state() {
+		List<Object> all = new ArrayList<Object>();
+		for (String name : new String[] { "", ".zarray", "zarr.json" }) {
+			List<Object> s = TiffImage.state(new File(path, name).getPath());
+			all.add(s == null ? null : s.subList(0, 2));
+		}
+		return all;
+	}
+
+	/** Whether two of these states tell of a change: what could not be looked at does not. */
+	static boolean differ(List<Object> before, List<Object> now) {
+		for (int i = 0; i < before.size(); i++)
+			if (before.get(i) != null && now.get(i) != null && !before.get(i).equals(now.get(i))) return true;
+		return false;
+	}
+
 	/** {@link #read(long[], long[])}, showing the progress bar labeled with what. */
 	public Object[] read(long[] from, long[] to, String what) {
 		long elements = 1, units = 1;

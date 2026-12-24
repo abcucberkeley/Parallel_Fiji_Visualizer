@@ -121,15 +121,15 @@ final class Dropped {
 	/** Opens a TIFF or Zarr on a thread of its own. */
 	private static void openAlone(String path) {
 		Background.run("PFV open", () -> {
-			if (new File(path).isDirectory()) new PRZ(path);
-			else new PRT(path);
+			if (new File(path).isDirectory()) PRZ.dropped(path);
+			else PRT.dropped(path);
 		});
 	}
 
-	/** Opens a folder of images as one, after its dialog. */
+	/** Opens a folder of images as one, after its dialog: a large one is shown once its first file is read, if the user has set that. */
 	private static void openFolder(String path) {
 		Background.run("PFV open", () -> {
-			ImagePlus nStack = ParallelFolderOpener.open(null, path);
+			ImagePlus nStack = ParallelFolderOpener.dropped(null, null, path);
 			if (nStack != null) nStack.show();
 		});
 	}

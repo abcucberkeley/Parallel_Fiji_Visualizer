@@ -17,6 +17,7 @@ import java.awt.Toolkit;
 import java.awt.event.AdjustmentEvent;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseWheelEvent;
+import java.awt.event.MouseWheelListener;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.PrintStream;
@@ -26,6 +27,9 @@ import java.util.Hashtable;
 import java.util.List;
 import java.util.Vector;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.After;
 import org.junit.Before;
@@ -55,7 +59,7 @@ import ij.plugin.ZProjector;
  * wheel and keys run ImageJ's code.
  */
 public class FailedStepTest {
-	private static final String FORCE_VIRTUAL = "pfv.forceVirtual", TELLS = "\n \nThe window may still show the plane before, under the new slice number: do not measure in it.\nIts slider may not move the image any more. Open the file again.";
+	private static final String FORCE_VIRTUAL = "pfv.forceVirtual", TELLS = "\n \nThe window may still show the plane before, under the new slice number: do not measure in it.\n";
 	private static final int W = 16, H = 12;
 
 	@Rule
@@ -79,12 +83,7 @@ public class FailedStepTest {
 	public void listen() throws Exception {
 		assumeTrue("(with a display, made without its constructor, a window would be drawn)", GraphicsEnvironment.isHeadless());
 		assumeTrue(IJ.getInstance() == null);
-		// The commands of the keys, which ImageJ finds by its menus (none without a display)
-		commands = Menus.getCommands();
-		Hashtable<String, String> table = new Hashtable<String, String>();
-		table.put("Next Slice [>]", "ij.plugin.Animator(\"next\")");
-		table.put("Previous Slice [<]", "ij.plugin.Animator(\"previous\")");
-		set(Menus.class, null, "pluginsTable", table);
+		commands = keys();
 		System.setOut(new PrintStream(said, true));
 		System.setErr(new PrintStream(new ByteArrayOutputStream(), true));
 		handler = Thread.getDefaultUncaughtExceptionHandler();
@@ -97,27 +96,31 @@ public class FailedStepTest {
 		System.setErr(err);
 		Thread.setDefaultUncaughtExceptionHandler(handler);
 		System.clearProperty(FORCE_VIRTUAL);
+		HeldOpening.asOutsideTests();
 		set(Menus.class, null, "pluginsTable", commands);
 		IJ.setKeyUp(IJ.ALL_KEYS);
-		if (window == null) return;
-		set(StackWindow.class, window, "done", true);
-		synchronized (window) {
-			window.notify();
-		}
-		slider.join(5000);
-		windows().clear();
-		WindowManager.setTempCurrentImage(null);
+		if (window != null) end(window);
 	}
 
 	// --- The window ---
 
-	private static Field field(Class<?> c, String name) throws Exception {
+	/** The commands of the keys and the wheel, which ImageJ finds by its menus (none without a display); those that were there. */
+	static Hashtable<?, ?> keys() throws Exception {
+		Hashtable<?, ?> before = Menus.getCommands();
+		Hashtable<String, String> table = new Hashtable<String, String>();
+		table.put("Next Slice [>]", "ij.plugin.Animator(\"next\")");
+		table.put("Previous Slice [<]", "ij.plugin.Animator(\"previous\")");
+		set(Menus.class, null, "pluginsTable", table);
+		return before;
+	}
+
+	static Field field(Class<?> c, String name) throws Exception {
 		Field f = c.getDeclaredField(name);
 		f.setAccessible(true);
 		return f;
 	}
 
-	private static void set(Class<?> c, Object o, String name, Object value) throws Exception {
+	static void set(Class<?> c, Object o, String name, Object value) throws Exception {
 		field(c, name).set(o, value);
 	}
 
@@ -126,7 +129,7 @@ public class FailedStepTest {
 		return (Vector<Object>) field(WindowManager.class, "imageList").get(null);
 	}
 
-	private static <T> T bare(Class<T> c) throws Exception {
+	static <T> T bare(Class<T> c) throws Exception {
 		Class<?> unsafe = Class.forName("sun.misc.Unsafe");
 		return c.cast(unsafe.getMethod("allocateInstance", Class.class).invoke(field(unsafe, "theUnsafe").get(null), c));
 	}
@@ -142,8 +145,13 @@ public class FailedStepTest {
 
 	/** Shows imp in a window of ImageJ's class, with the thread that follows its sliders. */
 	private void show(ImagePlus imp) throws Exception {
+		window = windowOf(imp);
+		slider = (Thread) field(StackWindow.class, "thread").get(window);
+	}
+
+	static StackWindow windowOf(ImagePlus imp) throws Exception {
 		boolean hyper = imp.getOpenAsHyperStack();
-		window = bare(QuietWindow.class);
+		StackWindow window = bare(QuietWindow.class);
 		set(ImageWindow.class, window, "imp", imp);
 		QuietCanvas canvas = bare(QuietCanvas.class);
 		set(ij.gui.ImageCanvas.class, canvas, "srcRect", new Rectangle(W, H));
@@ -155,15 +163,27 @@ public class FailedStepTest {
 		set(StackWindow.class, window, "hyperStack", hyper);
 		for (String at : new String[] { "c", "z", "t" }) set(StackWindow.class, window, at, 1);
 		if (c > 1) set(StackWindow.class, window, "cSelector", slider(c));
-		set(StackWindow.class, window, "zSelector", slider(z));
+		if (z > 1) set(StackWindow.class, window, "zSelector", slider(z));
 		if (t > 1) set(StackWindow.class, window, "tSelector", slider(t));
 		set(ImagePlus.class, imp, "win", window);
 		windows().add(window);
 		WindowManager.setTempCurrentImage(imp);
-		slider = new Thread(window, "zSelector");
+		Thread slider = new Thread(window, "zSelector");
 		set(StackWindow.class, window, "thread", slider);
 		slider.start();
 		until(() -> slider.getState() == Thread.State.WAITING);
+		return window;
+	}
+
+	/** Ends the window's thread. */
+	static void end(StackWindow window) throws Exception {
+		set(StackWindow.class, window, "done", true);
+		synchronized (window) {
+			window.notify();
+		}
+		((Thread) field(StackWindow.class, "thread").get(window)).join(5000);
+		windows().clear();
+		WindowManager.setTempCurrentImage(null);
 	}
 
 	/** The window's drawing, for which there is no display. */
@@ -173,6 +193,9 @@ public class FailedStepTest {
 		}
 		@Override public void repaint() {}
 		@Override public boolean isVisible() { return true; }
+		@Override public String getTitle() { return "a window"; }
+		@Override public void setTitle(String title) {}
+		@Override public boolean close() { return true; }
 	}
 
 	static class QuietCanvas extends ij.gui.ImageCanvas {
@@ -194,11 +217,11 @@ public class FailedStepTest {
 		@Override public int getMaximum() { return last + 1; }
 	}
 
-	private interface Condition {
+	interface Condition {
 		boolean holds() throws Exception;
 	}
 
-	private static boolean until(Condition c) throws Exception {
+	static boolean until(Condition c) throws Exception {
 		for (long end = System.nanoTime() + 5000000000L; System.nanoTime() < end; Thread.sleep(2))
 			if (c.holds()) return true;
 		return false;
@@ -210,33 +233,61 @@ public class FailedStepTest {
 
 	/** The user drags the slider of an axis there; back once the window's thread is through with it. */
 	private void drag(char axis, int to) throws Exception {
+		pull(axis, to);
+		settle();
+	}
+
+	private void pull(char axis, int to) throws Exception {
 		assertTrue("the slider's thread has ended", slider.isAlive());
-		ScrollbarWithLabel s = selector(axis);
+		moved(window, selector(axis), to);
+	}
+
+	/** What ImageJ's scrollbar tells its window when it is moved. */
+	static void moved(StackWindow window, ScrollbarWithLabel s, int to) throws Exception {
 		s.setValue(to);
 		window.adjustmentValueChanged(new AdjustmentEvent(bare(QuietBar.class), 0, AdjustmentEvent.TRACK, to) {
 			@Override public Object getSource() { return s; }
 		});
-		settle();
 	}
 
 	/** Whether the thread is in a step, where it may wait too (for a lock, or a read). */
-	private static boolean steps(Thread t) {
+	static boolean steps(Thread t) {
 		for (StackTraceElement e : t.getStackTrace()) if (e.getMethodName().equals("setSlice")) return true;
+		return false;
+	}
+
+	/** Whether the image's own thread goes to where the window's slider or wheel leads. */
+	static boolean goes() {
+		for (Thread t : Thread.getAllStackTraces().keySet()) if (t.getName().equals("PFV wheel")) return true;
 		return false;
 	}
 
 	private void settle() throws Exception {
 		Field next = field(StackWindow.class, "slice");
-		assertTrue("the slider's thread is not through", until(() -> !slider.isAlive() || (next.getInt(window) == 0 && slider.getState() == Thread.State.WAITING && !steps(slider))));
-		for (int k = 0; k < 3; k++) EventQueue.invokeAndWait(() -> {});
+		assertTrue("the slider's thread is not through", until(() -> !slider.isAlive() || (next.getInt(window) == 0 && slider.getState() == Thread.State.WAITING && !steps(slider)) && !goes()));
+		for (int k = 0; k < 3; k++) {
+			// (the wheel's step begins on the event thread)
+			EventQueue.invokeAndWait(() -> {});
+			assertTrue("the step is not through", until(() -> !goes()));
+		}
 	}
 
 	/** A tick of the wheel over the window, down or up, as Java hands it to ImageJ's window. */
 	private void wheel(int ticks) throws Exception {
-		Canvas under = new Canvas();
-		under.addMouseWheelListener(window);
-		Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new MouseWheelEvent(under, MouseEvent.MOUSE_WHEEL, 0, 0, 1, 1, 1, 1, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 1, ticks));
+		tick(ticks);
 		settle();
+	}
+
+	private void tick(int ticks) throws Exception {
+		tick(window, ticks);
+	}
+
+	static void tick(StackWindow window, int ticks) throws Exception {
+		Canvas under = new Canvas();
+		// (an image shown while it is read has its own listener there)
+		MouseWheelListener[] its = window.getMouseWheelListeners();
+		under.addMouseWheelListener(its.length > 0 ? its[0] : window);
+		Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new MouseWheelEvent(under, MouseEvent.MOUSE_WHEEL, 0, 0, 1, 1, 1, 1, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 1, ticks));
 	}
 
 	/** The key > or <: as ImageJ runs its command, in a thread of its own; an exception it ends in goes to the console, without ImageJ's window. */
@@ -298,7 +349,10 @@ public class FailedStepTest {
 
 	private void assertTold(String what, int messages, String text, int exceptions) {
 		assertEquals(what + ", messages: " + said, messages, messages());
-		assertTrue(what + ": " + said, said.toString().contains(text + TELLS));
+		// (only the thread of ImageJ's slider ends with the exception)
+		String then = window.getImagePlus() instanceof Opening.Shown ? "The slider still goes to other planes. If they fail too, open the file again."
+			: "Its slider may not move the image any more. Open the file again.";
+		assertTrue(what + ": " + said, said.toString().contains(text + TELLS + then));
 		assertEquals(what + ", exceptions: " + ended, exceptions, ended.size());
 	}
 
@@ -444,6 +498,238 @@ public class FailedStepTest {
 		drag('z', 60);
 		assertTold("no memory", 1, "memory.zarr: Not enough memory to read the plane: Java heap space", 1);
 		assertTrue(String.valueOf(ended.get(0)), ended.get(0) instanceof OutOfMemoryError);
+	}
+
+	// --- An image that was shown while it was read (see Opening) ---
+
+	/** Such an image, its whole read held; that fails with fails then. */
+	private HeldOpening held(File f, Throwable fails) throws Exception {
+		return new HeldOpening(f.getPath(), fails, imp -> {
+			try {
+				show(imp);
+			}
+			catch (Exception e) {
+				throw new RuntimeException(e);
+			}
+		});
+	}
+
+	/** Such an image that ran short of memory, and is virtual now. */
+	private ImagePlus turnedVirtual(File f) throws Exception {
+		HeldOpening o = held(f, new HeapFit.DoesNotFit("held"));
+		o.go();
+		HeldOpening.settle();
+		assertTrue(o.imp.getClass().getName(), o.imp instanceof Opening.Shown);
+		assertTrue("virtual", ((Opening.Shown) o.imp).raw() instanceof ParallelVirtualStack);
+		assertEquals("its own listener", 1, window.getMouseWheelListeners().length);
+		((ParallelVirtualStack) o.imp.getStack()).setReadAhead(false);
+		return o.imp;
+	}
+
+	/** Closes the window and listens anew, for another. */
+	private void again() throws Exception {
+		close();
+		listen();
+		said.reset();
+		ended.clear();
+	}
+
+	@Test
+	public void anImageThatTurnedVirtualTellsOnceForEachCause() throws Exception {
+		File f = tiff("turned.tif");
+		ImagePlus imp = turnedVirtual(f);
+		drag('z', 3);
+		drag('z', 16);
+		wheel(-1);
+		assertEquals("a plane that is held: " + said, 0, messages());
+		TiffFixture.write(f, H, W + 1, 40, 1, true);
+		assertFails("a script's step", "turned.tif has changed", () -> {
+			imp.setSlice(20);
+			return null;
+		});
+		assertFails("a plugin's step", "turned.tif has changed", () -> {
+			window.showSlice(21);
+			return null;
+		});
+		imp.setSlice(16);
+		key(imp, true);
+		assertFails("Duplicate", "turned.tif has changed", () -> new Duplicator().run(imp));
+		assertEquals("told as a step of the window's: " + said, 0, messages());
+		ended.clear();
+		wheel(1);
+		assertEquals("the wheel: " + said, 1, messages());
+		assertTrue(said.toString(), said.toString().contains("turned.tif has changed since it was opened"));
+		drag('z', 30);
+		assertEquals("the slider, the same cause: " + said, 1, messages());
+		assertEquals("exceptions: " + ended, 2, ended.size());
+		assertTrue("the slider's thread goes on", slider.isAlive());
+		assertTrue(f.delete());
+		wheel(1);
+		assertTold("another cause", 2, "or its disk cannot be reached", 3);
+
+		again();
+		f = tiff("turned2.tif");
+		turnedVirtual(f);
+		drag('z', 16);
+		assertTrue(f.delete());
+		drag('z', 20);
+		assertTold("the slider first", 1, "or its disk cannot be reached", 1);
+		wheel(1);
+		assertTold("the wheel afterwards", 1, "or its disk cannot be reached", 2);
+	}
+
+	/** The same of a composite. */
+	@Test
+	public void aCompositeThatTurnedVirtualTells() throws Exception {
+		File f = zarr("turned.zarr");
+		damage(new File(f, "1/0/0/0/0"));
+		ImagePlus imp = turnedVirtual(f);
+		assertTrue(imp.getClass().getName(), imp instanceof CompositeImage);
+		drag('z', 3);
+		assertEquals(said.toString(), 0, messages());
+		assertFails("a script's step", "Reading the Zarr failed", () -> {
+			imp.setPosition(1, 3, 2);
+			return null;
+		});
+		assertEquals("told as a step of the window's: " + said, 0, messages());
+		imp.setPosition(1, 3, 1);
+		drag('t', 2);
+		assertTold("t to 2", 1, ended.get(0).getMessage(), 1);
+	}
+
+	/** Steps that wait for a plane while the image is read, and the file is gone: nothing is told until it is certain, and then once. */
+	@Test
+	public void aStepUnderWayAsTheImageTurnsVirtualTells() throws Exception {
+		for (String by : new String[] { "slider", "wheel", "script" }) {
+			File f = tiff(by + ".tif");
+			HeldOpening o = held(f, new HeapFit.DoesNotFit("held"));
+			assertTrue(f.delete());
+			Future<?> script = null;
+			if (by.equals("slider")) pull('z', 20);
+			else if (by.equals("wheel")) tick(19);   // (the first planes are read together)
+			else script = HeldOpening.later(() -> {
+				o.imp.setSlice(20);
+				return null;
+			});
+			assertTrue(by + ": no step waits", until(FailedStepTest::aStepWaits));
+			assertEquals(by + ", while the image is read: " + said, 0, messages());
+			o.go();
+			if (script != null) assertTrue("the script gets the error", String.valueOf(HeldOpening.within(script, 5000)).contains("cannot be read any more"));
+			else assertTrue(by + ": the step has not ended", until(() -> ended.size() == 1));
+			HeldOpening.settle();
+			assertEquals(by + ": " + said, script != null ? 0 : 1, messages());
+			if (script == null) {
+				wheel(9);
+				assertTold(by + ", then the wheel", 1, "or its disk cannot be reached", 2);
+			}
+			again();
+		}
+	}
+
+	/** Until the event thread gives it the virtual stack, such an image keeps its first one, which reads from the virtual one by then; and for longer if its plane cannot be read, which is not told a second time. */
+	@Test
+	public void aStepBeforeTheImageHasItsVirtualStackTells() throws Exception {
+		File f = tiff("between.tif");
+		byte[] whole = Files.readAllBytes(f.toPath());
+		HeldOpening o = held(f, new HeapFit.DoesNotFit("held"));
+		CountDownLatch free = new CountDownLatch(1);
+		EventQueue.invokeLater(() -> {
+			try {
+				free.await(20, TimeUnit.SECONDS);
+			}
+			catch (InterruptedException e) {
+				throw new RuntimeException(e);
+			}
+		});
+		o.go();
+		assertTrue(f.delete());
+		assertTrue("not yet", ((Opening.Shown) o.imp).raw() instanceof Opening.Planes);
+		pull('z', 25);
+		assertTrue("the step has not ended", until(() -> ended.size() == 1));
+		free.countDown();
+		settle();
+		assertTold("the slider", 1, "or its disk cannot be reached", 1);
+		assertEquals("told once: " + said, 2, said.toString().split("cannot be read any more", -1).length);
+		assertTrue("not at a plane that cannot be read", ((Opening.Shown) o.imp).raw() instanceof Opening.Planes);
+		wheel(9);
+		assertTold("the wheel, the same cause", 1, "or its disk cannot be reached", 2);
+		Files.write(f.toPath(), whole);
+		wheel(-1);
+		assertTold("the file is back", 1, "or its disk cannot be reached", 2);
+		HeldOpening.settle();
+		assertTrue("virtual with the next plane that can be read", ((Opening.Shown) o.imp).raw() instanceof ParallelVirtualStack);
+	}
+
+	/** ImageJ puts the pixels it shows back into the slice it leaves: not into one whose plane could not be read, where they would be another plane's. */
+	@Test
+	public void aPlaneThatCouldNotBeReadGetsNoOthersPixels() throws Exception {
+		File f = tiff("back.tif");
+		byte[] whole = Files.readAllBytes(f.toPath());
+		HeldOpening o = held(f, new HeapFit.DoesNotFit("held"));
+		// (as long as it is locked it keeps its first stack)
+		assertTrue(o.imp.lock());
+		o.go();
+		assertTrue(f.delete());
+		assertFails("the step", "or its disk cannot be reached", () -> {
+			o.imp.setSlice(20);
+			return null;
+		});
+		Files.write(f.toPath(), whole);
+		o.imp.setSlice(21);
+		o.imp.setSlice(20);
+		assertTrue(((Opening.Shown) o.imp).raw() instanceof Opening.Planes);
+		assertArrayEquals((short[]) open(f).getStack().getPixels(20), (short[]) o.imp.getProcessor().getPixels());
+		o.imp.unlock();
+	}
+
+	/** The slider's step under way as the event thread locks the image: made once it is unlocked. */
+	@Test
+	public void theSliderWaitsForTheUnlock() throws Exception {
+		HeldOpening o = held(tiff("slider.tif"), null);
+		CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
+		Opening.beforePlane = () -> {
+			asked.countDown();
+			OpeningWindowTest.InWindows.await(free);
+		};
+		pull('z', 20);
+		OpeningWindowTest.InWindows.await(asked);
+		EventQueue.invokeAndWait(() -> o.imp.lock());
+		free.countDown();
+		Thread.sleep(200);
+		assertEquals("under the command", 1, o.imp.getCurrentSlice());
+		EventQueue.invokeAndWait(() -> o.imp.unlock());
+		assertTrue("not there: " + o.imp.getCurrentSlice(), until(() -> o.imp.getCurrentSlice() == 20));
+		settle();
+		assertEquals("the slider moves the image", 20, o.imp.getCurrentSlice());
+		drag('z', 25);
+		assertEquals("the slider moves the image", 25, o.imp.getCurrentSlice());
+		o.go();
+	}
+
+	private static boolean aStepWaits() {
+		for (StackTraceElement[] t : Thread.getAllStackTraces().values()) {
+			boolean waits = false, steps = false;
+			for (StackTraceElement e : t) {
+				waits |= e.getMethodName().equals("awaitWhole");
+				steps |= e.getClassName().equals(Opening.Steps.class.getName());
+			}
+			if (waits && steps) return true;
+		}
+		return false;
+	}
+
+	/** An image that cannot be read closes, and whoever opened it says why: its steps under way tell nothing. */
+	@Test
+	public void aStepOfAnImageThatCannotBeReadTellsNothing() throws Exception {
+		File f = tiff("failed.tif");
+		HeldOpening o = held(f, new IllegalStateException("the disk is gone"));
+		assertTrue(f.delete());
+		pull('z', 20);
+		assertTrue("no step waits", until(FailedStepTest::aStepWaits));
+		assertEquals("the disk is gone", ((Throwable) o.go()).getMessage());
+		settle();
+		assertEquals(said.toString(), 0, messages());
+		assertEquals("exceptions: " + ended, 0, ended.size());
 	}
 
 	// --- Everyone else gets the error, and no message of ours ---

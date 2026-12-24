@@ -59,16 +59,26 @@ public final class TiffImage {
 	private final long[] info;
 	/** Reads a cold file ahead until the first read returns (see TiffReadAhead); null then, or if none. */
 	private final AtomicReference<TiffReadAhead> readAhead = new AtomicReference<TiffReadAhead>();
+	/** Whether a read of all planes follows the reads of a few (see Opening), for which the file goes on being read ahead. */
+	volatile boolean wholeFollows;
 
 	/**
 	 * @throws RuntimeException when the file cannot be read as a TIFF
 	 */
 	public static TiffImage open(String path) {
+		return open(path, null);
+	}
+
+	/**
+	 * The same by known, what {@link #describe} said of the file a moment ago
+	 * (or null): it is not described again, unless it may have changed since.
+	 */
+	static TiffImage open(String path, TiffImage known) {
 		// A cold file is read into the page cache while its directories are
 		// walked and its planes allocated, so that both find it there
 		TiffReadAhead ahead = TiffReadAhead.arm(path);
 		try {
-			TiffImage tiff = new TiffImage(path);
+			TiffImage tiff = known != null && known.isUnchanged() ? new TiffImage(known) : new TiffImage(path);
 			if (ahead != null) {
 				// An image whose planes do not fit in the heap opens as a virtual
 				// stack (PRT decides by the same rule), which reads only what is shown
@@ -90,6 +100,8 @@ public final class TiffImage {
 
 	/** The file's state when it was opened; null if it could not be told. */
 	private final List<Object> opened;
+	/** Whether any change of the file since then shows in its state. */
+	private final boolean settled;
 
 	/** For tests: how many files have been described. */
 	static final AtomicInteger described = new AtomicInteger();
@@ -114,7 +126,7 @@ public final class TiffImage {
 		this.title = new File(path).getName();
 		List<Object> before = plain != null ? null : state();
 		this.opened = before;
-		boolean settled = settled(before);
+		this.settled = settled(before);
 		// (the places are not checked here, which would open every file of a
 		// folder twice: most images are read whole, without them. The first
 		// block read by them is, as each is, and if they do not hold, the
@@ -138,6 +150,28 @@ public final class TiffImage {
 		if (claimedSlices < 1 || claimedSlices > Integer.MAX_VALUE / Math.max(1, channels()))
 			throw new IllegalArgumentException(title + " has more planes than ImageJ can show (" + Long.toUnsignedString(claimedSlices) + " slices)");
 		this.slices = heldSlices();
+	}
+
+	/** The file as is describes it, for a read of its own. */
+	private TiffImage(TiffImage is) {
+		path = is.path;
+		title = is.title;
+		opened = is.opened;
+		settled = is.settled;
+		info = is.info;
+		known = is.known;
+		width = is.width;
+		height = is.height;
+		claimedSlices = is.claimedSlices;
+		bits = is.bits;
+		samples = is.samples;
+		sampleFormat = is.sampleFormat;
+		slices = is.slices;
+	}
+
+	/** Whether the file is the one described. */
+	private boolean isUnchanged() {
+		return settled && opened.equals(state());
 	}
 
 	/**
@@ -246,8 +280,8 @@ public final class TiffImage {
 			return Arrays.copyOfRange(planes, from, from + (int) (last - first));
 		}
 		finally {
-			// The file has been read, or cannot be
-			if (ahead != null && readAhead.compareAndSet(ahead, null)) ahead.close();
+			// The file has been read, or cannot be; but not by a read of a few planes before the whole one
+			if (ahead != null && !(wholeFollows && last - first < planes()) && readAhead.compareAndSet(ahead, null)) ahead.close();
 		}
 	}
 
@@ -468,6 +502,44 @@ public final class TiffImage {
 			same &= file[i] == info[i];
 		if (!same) throw new IllegalStateException(title + " has changed since it was opened (it has another size, type or layout now): open it again");
 		keep(now, file, settled);
+	}
+
+	/**
+	 * Every plane, as {@link #read(long, long, String)}, of an image that is
+	 * shown before it is read (see Opening): its planes come from two reads,
+	 * some long after others. If the file has changed since it was described, a
+	 * line in the Log says so.
+	 *
+	 * @throws IllegalStateException if an ImageJ stack's file has become an
+	 * image of another size, type or layout, as {@link #readBlock}
+	 */
+	Object[] readAll(String what) {
+		Object[] planes = read(0, planes(), what);
+		if (!sameTimes(opened, state())) {
+			if (info[TIFF_IMAGEJ] != 0) checkUnchanged();
+			logChanged(title, "its file changed");
+		}
+		return planes;
+	}
+
+	/** The Log's line for an image whose file changed (as what says) while it was read. The image is there: a Log that fails does not take it away. */
+	static void logChanged(String name, String what) {
+		try {
+			FolderPrefetch.log(name + ": " + what + " while it was read, so some of its planes may be from before the change and others from after it; open it again");
+		}
+		catch (RuntimeException e) {
+			e.printStackTrace();
+		}
+	}
+
+	/**
+	 * Whether a file has the size and the time of its last change of content
+	 * that it had. (Not the other times: they change without the content, as
+	 * when macOS notes on a file that it was dropped on a program.) True if
+	 * either state could not be told: a file that is gone has been read.
+	 */
+	static boolean sameTimes(List<Object> before, List<Object> now) {
+		return before == null || now == null || before.subList(0, 2).equals(now.subList(0, 2));
 	}
 
 	/** {@link #read(long, long)}, showing the progress bar labeled with what. */

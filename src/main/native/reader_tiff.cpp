@@ -46,6 +46,7 @@
 #endif
 
 #include "jni_marshal.h"
+#include "stop_flag.h"
 #include "raw_file.h"
 #include "edu_abc_berkeley_ParallelReadNative.h"
 
@@ -154,6 +155,7 @@ struct Request {
 	TiffInfo info;
 	std::vector<uint64_t> places; // of the file's directories, if they are not to be walked to
 	uint64_t zStart = 0, slices = 0;
+	pfv::StopFlag stop;
 
 	uint64_t sliceBytes() const { return info.x * info.y * info.samples * (info.bits / 8); }
 	// Java planes: one per slice, or per sample of each slice
@@ -177,6 +179,7 @@ bool request(JNIEnv* env, jstring fileName, jlongArray jInfo, jlong zStart, jlon
 	r.path = path.native;
 	r.zStart = (uint64_t)zStart;
 	r.slices = (uint64_t)(zEnd - zStart);
+	r.stop = pfv::StopFlag(env);
 	return true;
 }
 
@@ -379,8 +382,8 @@ const uint64_t pieceBytes = (uint64_t)1 << 20;
 // through its own handle a contiguous run of pieces in file order (a
 // sequential stream, which the kernel reads ahead), the bytes of each piece
 // swapped (samples elemBytes wide) right after it is read. False if a read
-// fails or the file ends first.
-bool readRange(Handles& files, uint64_t at, void* buf, uint64_t bytes, unsigned elemBytes, bool swap) {
+// fails, the file ends first, or stop was raised.
+bool readRange(Handles& files, uint64_t at, void* buf, uint64_t bytes, unsigned elemBytes, bool swap, const pfv::StopFlag& stop) {
 	const int64_t pieces = (int64_t)((bytes + pieceBytes - 1) / pieceBytes);
 	std::atomic<bool> failed(false);
 	#pragma omp parallel for schedule(static)
@@ -388,7 +391,7 @@ bool readRange(Handles& files, uint64_t at, void* buf, uint64_t bytes, unsigned 
 		if (failed.load(std::memory_order_relaxed)) continue;
 		const uint64_t a = (uint64_t)k * pieceBytes, n = a + pieceBytes < bytes ? pieceBytes : bytes - a;
 		char* d = (char*)buf + a;
-		pfv::RawFile* f = files.mine();
+		pfv::RawFile* f = stop.isRaised() ? nullptr : files.mine();
 		if (f == nullptr || !f->readAt(d, n, at + a)) failed = true;
 		else if (swap) swapSamples(d, n, elemBytes);
 	}
@@ -418,7 +421,8 @@ const uint64_t laneAlign = 4096;
 // the kernel reads ahead. (With each batch cut afresh into runs, every thread
 // moved on to a new place in the file at each batch and its read-ahead started
 // over: the 40 GB stack read cold in 16-18 s instead of 10-12 s, the storage's
-// own rate on that day.)
+// own rate on that day.) The lanes jump over planes that are left out, whose
+// bytes do not count in the next batch's size.
 template <typename T>
 jobjectArray readIntoPlanes(JNIEnv* env, const Request& r, const ImageJStack& s, jobjectArray dest) {
 	if (!holdsRead(env, r, s)) return nullptr;
@@ -439,7 +443,7 @@ jobjectArray readIntoPlanes(JNIEnv* env, const Request& r, const ImageJStack& s,
 	Handles files(r.path);
 	std::atomic<bool> failed(false);
 	std::vector<uint64_t> idx; // the batch's planes, in file order
-	uint64_t batches = 0, largest = 0;
+	uint64_t batches = 0, largest = 0, allSkipped = 0;
 	for (;;) {
 		perLane = perLane < laneAlign ? laneAlign : perLane / laneAlign * laneAlign;
 		idx.clear();
@@ -457,7 +461,8 @@ jobjectArray readIntoPlanes(JNIEnv* env, const Request& r, const ImageJStack& s,
 		for (uint64_t l = 0; l < lanes; l++)
 			if (stop[l] > cur[l]) first[l] = (uint64_t)(std::lower_bound(idx.begin(), idx.end(), cur[l] / planeBytes) - idx.begin());
 		double t = 0;
-		const bool pinned = pfv::fillJavaPlanes<T>(env, out, n, idx.data(), idx.size(), [&](T* const* dst, uint64_t, uint64_t) {
+		std::atomic<uint64_t> skipped(0);
+		const bool pinned = pfv::fillJavaPlanes<T>(env, out, n, idx.data(), idx.size(), r.stop, [&](T* const* dst, uint64_t, uint64_t) {
 			const double a = now();
 			// Thread l reads lane l in every batch (and so through the same handle)
 			#pragma omp parallel for schedule(static, 1)
@@ -466,10 +471,16 @@ jobjectArray readIntoPlanes(JNIEnv* env, const Request& r, const ImageJStack& s,
 				for (uint64_t pos = cur[l]; pos < stop[l] && !failed.load(std::memory_order_relaxed);) {
 					const uint64_t in = pos % planeBytes;
 					while (idx[k] < pos / planeBytes) k++;
+					if (dst[k] == nullptr) {
+						const uint64_t to = std::min(stop[l], pos - in + planeBytes);
+						skipped += to - pos;
+						pos = to;
+						continue;
+					}
 					uint64_t m = planeBytes - in < pieceBytes ? planeBytes - in : pieceBytes;
 					if (m > stop[l] - pos) m = stop[l] - pos;
 					char* d = (char*)dst[k] + in;
-					pfv::RawFile* f = files.mine();
+					pfv::RawFile* f = r.stop.isRaised() ? nullptr : files.mine();
 					if (f == nullptr || !f->readAt(d, m, at + pos)) failed = true;
 					else if (s.swap) swapSamples(d, m, sizeof(T));
 					pos += m;
@@ -481,15 +492,18 @@ jobjectArray readIntoPlanes(JNIEnv* env, const Request& r, const ImageJStack& s,
 		if (failed) break;
 		cur = stop;
 		batches++;
+		batchBytes -= skipped;
+		allSkipped += skipped;
+		if (batchBytes == 0) continue; // (nothing to tell the rate by)
 		if (batchBytes > largest) largest = batchBytes;
 		const double next = t > 0 ? batchBytes / lanes * batchSeconds / t : 8.0 * perLane;
 		perLane = next < 8.0 * perLane ? (uint64_t)next : 8 * perLane;
 	}
 	if (timing())
-		fprintf(stderr, "    [native tiff] ImageJ stack read into Java planes %.3f s (%.2f GB, %llu batches of up to %.2f GB, threads %d)\n",
-			now() - t0, bytes / 1e9, (unsigned long long)batches, largest / 1e9, omp_get_max_threads());
+		fprintf(stderr, "    [native tiff] ImageJ stack read into Java planes %.3f s (%.2f GB, %.2f GB of it left out, %llu batches of up to %.2f GB, threads %d)\n",
+			now() - t0, bytes / 1e9, allSkipped / 1e9, (unsigned long long)batches, largest / 1e9, omp_get_max_threads());
 	if (failed) {
-		pfv::throwRuntime(env, readFailed);
+		if (!r.stop.ends(env)) pfv::throwRuntime(env, readFailed);
 		return nullptr;
 	}
 	return out;
@@ -517,10 +531,10 @@ bool readImageJSlabs(JNIEnv* env, const Request& r, const ImageJStack& s, Delive
 	for (uint64_t s0 = 0; s0 < r.slices && ok; s0 += per) {
 		const uint64_t s1 = s0 + per < r.slices ? s0 + per : r.slices;
 		const double a = now();
-		ok = readRange(files, s.offset + (r.zStart + s0) * sliceBytes, buf, (s1 - s0) * sliceBytes, (unsigned)(r.info.bits / 8), s.swap);
+		ok = readRange(files, s.offset + (r.zStart + s0) * sliceBytes, buf, (s1 - s0) * sliceBytes, (unsigned)(r.info.bits / 8), s.swap, r.stop);
 		const double b = now();
-		if (!ok) pfv::throwRuntime(env, readFailed);
-		else ok = deliver(buf, s0, s1);
+		if (ok) ok = deliver(buf, s0, s1);
+		else if (!r.stop.ends(env)) pfv::throwRuntime(env, readFailed);
 		tRead += b - a;
 		tDeliver += now() - b;
 	}
@@ -539,9 +553,10 @@ bool readImageJSlabs(JNIEnv* env, const Request& r, const ImageJStack& s, Delive
 // slice, or one per sample of each slice (plane s + samples*z), each element
 // converted by conv on its way. The samples are split straight into Java's
 // arrays, with no intermediate copy. False with a Java exception pending if
-// a plane is missing or the wrong size.
+// a plane is missing or the wrong size, or the read was stopped.
 template <typename S, typename D, typename Conv>
-bool slabToJava(JNIEnv* env, const TiffInfo& info, const void* buf, uint64_t s0, uint64_t s1, jobjectArray dest, Conv conv) {
+bool slabToJava(JNIEnv* env, const Request& r, const void* buf, uint64_t s0, uint64_t s1, jobjectArray dest, Conv conv) {
+	const TiffInfo& info = r.info;
 	const uint64_t samples = info.samples, n = info.x * info.y, planes = (s1 - s0) * samples;
 	std::vector<uint64_t> idx(planes), base(planes);
 	for (uint64_t p = 0; p < planes; p++) {
@@ -550,24 +565,28 @@ bool slabToJava(JNIEnv* env, const TiffInfo& info, const void* buf, uint64_t s0,
 	}
 	const pfv::PlaneLayout layout = { info.x, info.y, samples, info.x * samples, base.data() };
 	const S* src = (const S*)buf;
-	return pfv::fillJavaPlanes<D>(env, dest, n, idx.data(), planes,
+	return pfv::fillJavaPlanes<D>(env, dest, n, idx.data(), planes, r.stop,
 		[&](D* const* dst, uint64_t k0, uint64_t count) { pfv::fillPlanes<S, D>(dst, k0, count, src, layout, conv); });
 }
 
 // The same for 8-bit color: the read's slices [s0, s1) packed into ImageJ RGB
 // pixels (0xff000000 | r<<16 | g<<8 | b; alpha, if present, dropped), one
 // plane per slice, straight into Java's arrays
-bool rgbSlabToJava(JNIEnv* env, const TiffInfo& info, const void* buf, uint64_t s0, uint64_t s1, jobjectArray dest) {
-	const uint64_t slices = s1 - s0, n = info.x * info.y, samples = info.samples;
+bool rgbSlabToJava(JNIEnv* env, const Request& r, const void* buf, uint64_t s0, uint64_t s1, jobjectArray dest) {
+	const uint64_t slices = s1 - s0, n = r.info.x * r.info.y, samples = r.info.samples;
 	std::vector<uint64_t> idx(slices);
 	for (uint64_t k = 0; k < slices; k++) idx[k] = s0 + k;
 	const uint8_t* src = (const uint8_t*)buf;
-	return pfv::fillJavaPlanes<int32_t>(env, dest, n, idx.data(), slices, [&](int32_t* const* dst, uint64_t first, uint64_t count) {
+	return pfv::fillJavaPlanes<int32_t>(env, dest, n, idx.data(), slices, r.stop, [&](int32_t* const* dst, uint64_t first, uint64_t planes) {
+		std::vector<uint64_t> there; // the planes not left out
+		for (uint64_t p = 0; p < planes; p++)
+			if (dst[p] != nullptr) there.push_back(p);
+		const uint64_t count = there.size();
 		const uint64_t block = 1u << 16, per = (n + block - 1) / block;
 		const int64_t total = (int64_t)(count * per);
 		#pragma omp parallel for schedule(static) if(count * n * 4 > (1u << 20))
 		for (int64_t k = 0; k < total; k++) {
-			const uint64_t p = (uint64_t)k / per, i0 = ((uint64_t)k % per) * block, i1 = i0 + block < n ? i0 + block : n;
+			const uint64_t p = there[(uint64_t)k / per], i0 = ((uint64_t)k % per) * block, i1 = i0 + block < n ? i0 + block : n;
 			const uint8_t* s = src + (first + p) * n * samples;
 			int32_t* d = dst[p];
 			for (uint64_t i = i0; i < i1; i++) {
@@ -620,6 +639,10 @@ bool readSlabs(JNIEnv* env, const Request& r, const ImageJStack& s, Deliver deli
 	uint64_t slabs = 0;
 	double tRead = 0, tDeliver = 0;
 	for (uint64_t s0 = 0; s0 < r.slices && ok; s0 += per, slabs++) {
+		if (r.stop.ends(env)) {
+			ok = false;
+			break;
+		}
 		const uint64_t s1 = s0 + per < r.slices ? s0 + per : r.slices;
 		const double a = now();
 		void* got = readTiffParallelInfo(r.path.c_str(), r.info, buf, 0, { r.zStart + s0, r.zStart + s1 });
@@ -661,7 +684,7 @@ jobjectArray readConverted(JNIEnv* env, const Request& r, const ImageJStack& s, 
 	jobjectArray out = planesFor<D>(env, r, r.planes(), dest);
 	if (out == nullptr) return nullptr;
 	const bool ok = readSlabs(env, r, s, [&](const void* buf, uint64_t s0, uint64_t s1) {
-		return slabToJava<S, D>(env, r.info, buf, s0, s1, out, conv);
+		return slabToJava<S, D>(env, r, buf, s0, s1, out, conv);
 	});
 	return ok ? out : nullptr;
 }
@@ -772,7 +795,7 @@ JNIEXPORT jobjectArray JNICALL Java_edu_abc_berkeley_ParallelReadNative_parallel
 	jobjectArray out = planesFor<int32_t>(env, r, r.slices, dest);
 	if (out == nullptr) return nullptr;
 	const bool ok = readSlabs(env, r, s, [&](const void* buf, uint64_t s0, uint64_t s1) {
-		return rgbSlabToJava(env, r.info, buf, s0, s1, out);
+		return rgbSlabToJava(env, r, buf, s0, s1, out);
 	});
 	return ok ? out : nullptr;
 }
@@ -794,6 +817,14 @@ JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelReadNative_limitThreads
 	(JNIEnv*, jclass, jint threads)
 {
 	omp_set_num_threads(threads > 0 ? (int)threads : omp_get_num_procs());
+}
+
+// Raises a StopFlag's int (see stop_flag.h)
+JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelReadNative_raiseStopFlag
+	(JNIEnv* env, jclass, jobject flag)
+{
+	int32_t* f = flag == nullptr ? nullptr : (int32_t*)env->GetDirectBufferAddress(flag);
+	if (f != nullptr) __atomic_store_n(f, 1, __ATOMIC_RELAXED);
 }
 
 // For tests: the 8.3 short form Windows gives the path of a file or folder

@@ -87,6 +87,7 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 | Name | Effect |
 |---|---|
 | `pfv.zarrAxisOrder` | ImageJ preference: axis orders for unnamed Zarr arrays, e.g. `yxz, tzyxc`; default `Auto` (guess) |
+| `pfv.firstPlane` | ImageJ preference, the window's checkbox: a TIFF, Zarr or folder of 1 GB or more dropped there shows its first plane (file) at once, read behind it (`Opening`); default off |
 | `-Dpfv.tiffReadAhead=false` | no reading ahead of large TIFFs (default: on) |
 | `-Dpfv.forceVirtual=true` | every image but a folder's opens as a virtual stack |
 | `-Dpfv.folderReaders=<n>` | files of a folder, list or drop read at once (default: by size and count; 1: none ahead) |
@@ -185,10 +186,10 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 
 - A pass is `BUILD SUCCESS`. Before a commit the suite passes with `-Pnative`. No linter or formatter: follow the
   surrounding code.
-- It needs no display; unset `DISPLAY` remotely (an unreachable X server fails tests).
+- It needs no display (`OpeningWindowTest` skips); unset `DISPLAY` remotely (an unreachable X server fails tests).
 - Without `-Pnative` the tests that need the natives skip (on Linux 95 of 199).
 - CI checks the staged natives, zipped: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
-  then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (the others: `tests.yml`).
+  then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (others: `tests.yml`).
 
 ### Tests that CI does not run
 
@@ -215,7 +216,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - The natives name no folder of the machine that built them.
 - Bumping cpp-tiff or cpp-zarr: `CPP_TIFF_VERSION`, `CPP_ZARR_VERSION` and their `SHA256` pins in
   `src/main/native/CMakeLists.txt`, with the zstd version `check_natives_zstd.py` expects (`ZSTD_VERSION`).
-- Commit messages are one past-tense sentence: what and why. Comments say why.
+- Commit messages: one past-tense sentence, what and why. Comments say why.
 
 ### Releases
 

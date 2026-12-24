@@ -1,0 +1,1254 @@
+package edu.abc.berkeley;
+
+import static edu.abc.berkeley.HeldOpening.CANCELLED;
+import static edu.abc.berkeley.HeldOpening.WAITS;
+import static edu.abc.berkeley.HeldOpening.id;
+import static edu.abc.berkeley.HeldOpening.later;
+import static edu.abc.berkeley.HeldOpening.settle;
+import static edu.abc.berkeley.HeldOpening.sum;
+import static edu.abc.berkeley.HeldOpening.today;
+import static edu.abc.berkeley.HeldOpening.within;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.fail;
+import static org.junit.Assume.assumeFalse;
+
+import java.awt.Adjustable;
+import java.awt.Button;
+import java.awt.Component;
+import java.awt.Container;
+import java.awt.Dialog;
+import java.awt.EventQueue;
+import java.awt.Graphics;
+import java.awt.GraphicsEnvironment;
+import java.awt.Toolkit;
+import java.awt.Window;
+import java.awt.event.ActionEvent;
+import java.awt.event.ActionListener;
+import java.awt.event.AdjustmentEvent;
+import java.awt.event.KeyEvent;
+import java.awt.event.MouseEvent;
+import java.awt.event.MouseWheelEvent;
+import java.awt.event.WindowEvent;
+import java.io.File;
+import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
+
+import javax.swing.JLabel;
+
+import org.junit.BeforeClass;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import ij.IJ;
+import ij.ImageJ;
+import ij.ImageListener;
+import ij.ImagePlus;
+import ij.ImageStack;
+import ij.Prefs;
+import ij.WindowManager;
+import ij.gui.ImageWindow;
+import ij.gui.StackWindow;
+import ij.io.FileSaver;
+import ij.plugin.Duplicator;
+import ij.plugin.ParallelFolderOpener;
+
+/**
+ * Images shown with their first plane while the rest is read (Opening), in
+ * ImageJ's windows: in a Java of its own, where there is a display.
+ */
+public class OpeningWindowTest {
+	@Rule
+	public final TemporaryFolder tmp = new TemporaryFolder();
+
+	@BeforeClass
+	public static void natives() {
+		Natives.required();
+	}
+
+	@Test
+	public void inWindows() throws Exception {
+		assumeFalse("there is no display", GraphicsEnvironment.isHeadless());
+		File found = tmp.newFile("found.txt");
+		List<String> said = lines(tmp.newFile("windows.txt"), 600, InWindows.class.getName(), tmp.getRoot().getPath(), found.getPath());
+		assertEquals("(the Java said " + said + ")", Collections.singletonList("done"), Files.readAllLines(found.toPath(), StandardCharsets.UTF_8));
+	}
+
+	/** What a Java of its own prints, to out, given these arguments after the class path; fails after so many seconds. */
+	static List<String> lines(File out, int seconds, String... arguments) throws Exception {
+		File java = new File(System.getProperty("java.home"), "bin/java.exe");
+		if (!java.exists()) java = new File(System.getProperty("java.home"), "bin/java");
+		List<String> command = new ArrayList<String>(Arrays.asList(java.getPath(), "-cp", System.getProperty("java.class.path")));
+		if (System.getProperty("pfv.natives.dir") != null) command.add("-Dpfv.natives.dir=" + System.getProperty("pfv.natives.dir"));
+		command.addAll(Arrays.asList(arguments));
+		Process p = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(out).start();
+		boolean ended = p.waitFor(seconds, TimeUnit.SECONDS);
+		if (!ended) p.destroyForcibly();
+		List<String> lines = new ArrayList<String>();
+		for (String line : Files.readAllLines(out.toPath(), StandardCharsets.UTF_8))
+			if (!line.startsWith("SLF4J") && !line.startsWith("Picked up") && !line.startsWith("WARNING")) lines.add(line);
+		if (!ended) fail("still at it after " + seconds + " s: " + lines);
+		return lines;
+	}
+
+	/** Writes a line for each check that fails, and "done", to its second argument, as cpp-tiff's messages can break into any line printed. */
+	static final class InWindows {
+		private static String path;
+		private static final List<String> FOUND = Collections.synchronizedList(new ArrayList<String>());
+
+		public static void main(String[] args) throws Exception {
+			new ImageJ(ImageJ.NO_SHOW);
+			File dir = new File(args[0]);
+			String stack = HeldOpening.write(dir, "ij", 1, 40, 500, 400);
+			run("the window", stack, InWindows::window);
+			run("closing", stack, InWindows::closing);
+			run("a read error", stack, InWindows::readError);
+			run("turning virtual", stack, InWindows::turnsVirtual);
+			run("another file after a read error", stack, InWindows::anotherFile);
+			run("a listener", stack, InWindows::listener);
+			run("the wheel", stack, InWindows::wheel);
+			for (String kind : new String[] { "ij", "zarr" }) {
+				String hyper = HeldOpening.write(dir, kind, 3, 60, 500, 400);
+				run("a hyperstack, " + kind, hyper, InWindows::hyperstack);
+				run("short of heap while it is shown, " + kind, hyper, InWindows::shortWhileShown);
+				run("a smaller hyperstack, " + kind, hyper, InWindows::smaller);
+				run("closed under a command, " + kind, hyper, InWindows::closedUnderACommand);
+				if (kind.equals("zarr")) continue;
+				run("steps as the read ends", hyper, InWindows::stepsAsTheReadEnds);
+				run("the slider moves on, a hyperstack", hyper, InWindows::sliderMovesOn);
+				run("the slider moves on", stack, InWindows::sliderMovesOn);
+			}
+			String deep = new File(dir, "deep.tif").getPath();
+			ImagePlus imp = HeldOpening.made(120, 210, 131);
+			imp.setDimensions(1, 60, 2);
+			imp.setOpenAsHyperStack(true);
+			new FileSaver(imp).saveAsTiffStack(deep);
+			run("the wheel over a deep hyperstack", deep, InWindows::wheelOverHyperstack);
+			run("a tick under a command", deep, InWindows::tickUnderACommand);
+			run("the window's title", stack, InWindows::title);
+			run("a wait on the event thread", stack, InWindows::waitOnTheEventThread);
+			run("closing a changed image", stack, InWindows::savedOnClosing);
+			run("a folder", dir.getPath(), InWindows::folder);
+			// (the last: the two threads never let go of each other if it fails)
+			run("the wheel beside a command", deep, InWindows::wheelBesideACommand);
+			FOUND.add("done");
+			Files.write(new File(args[1]).toPath(), FOUND, StandardCharsets.UTF_8);
+			System.exit(0);
+		}
+
+		interface Part {
+			void run() throws Exception;
+		}
+
+		private static void run(String what, String file, Part part) {
+			path = file;
+			// (where Java was, if it crashes)
+			System.out.println("begins: " + what);
+			try {
+				part.run();
+			}
+			catch (Throwable e) {
+				FOUND.add(what + ": " + e + " at " + Arrays.toString(Arrays.copyOf(e.getStackTrace(), 6)));
+			}
+			Opening.beforePlane = null;
+		}
+
+		private static void check(String what, Object expected, Object found) {
+			if (!Objects.equals(expected, found)) FOUND.add(what + ": expected " + expected + ", found " + found);
+		}
+
+		private static HeldOpening held() throws Exception {
+			return new HeldOpening(path, null, true);
+		}
+
+		/** A folder's image, there with its first file, takes the range of all files as they are read, unless the user sets one, and is then drawn as one opened without this. */
+		private static void folder() throws Exception {
+			for (boolean cameras : new boolean[] { false, true }) for (boolean ranged : new boolean[] { false, true }) {
+				String what = (cameras ? "cameras" : "files") + (ranged ? ", with a range: " : ": ");
+				File dir = new File(path, "folder" + cameras + ranged);
+				dir.mkdir();
+				for (int i = 0; i < 12; i++) {
+					ImagePlus imp = HeldOpening.made(3, 300, 200);
+					for (int n = 1; n <= 3; n++) for (int k = 0; k < 60000; k++) ((short[]) imp.getStack().getPixels(n))[k] = (short) (3 * i + n - 1 + k % 300 * (1 + i * 7 % 12));
+					new FileSaver(imp).saveAsTiffStack(new File(dir, cameras ? String.format("s_Cam%s_t%03d.tif", i % 2 == 0 ? "A" : "B", i / 2) : String.format("f%02d.tif", i)).getPath());
+				}
+				ImagePlus today = ParallelFolderOpener.open(dir.getPath(), null);
+				EventQueue.invokeAndWait(today::show);
+				String plain = titleOf(today);
+				Prefs.set(Opening.KEY, true);
+				Opening.least = 1;
+				System.setProperty(FolderPrefetch.READERS_PROPERTY, "3");
+				CountDownLatch there = new CountDownLatch(1), more = new CountDownLatch(1), all = new CountDownLatch(1);
+				AtomicReference<ImagePlus> shown = new AtomicReference<ImagePlus>();
+				Opening.showsForTests = i -> {
+					i.show();
+					shown.set(i);
+					there.countDown();
+				};
+				FolderPrefetch.readsForTests = i -> {
+					if (i >= 3) await(i < 9 ? more : all);
+				};
+				Future<?> opened = later(() -> String.valueOf(ParallelFolderOpener.dropped(dir.getPath(), null, null)));
+				await(there);
+				ImagePlus imp = shown.get();
+				Thread.sleep(500);
+				String first = titleOf(imp);
+				check(what + "the title " + first, true, first.matches(Pattern.quote(plain) + " \\(loading (8|16|25) %\\)"));
+				more.countDown();
+				FailedStepTest.until(() -> titleOf(imp).endsWith("(loading 75 %)"));
+				check(what + "the title then", plain + " (loading 75 %)", titleOf(imp));
+				int[] at = imp.convertIndexToPosition(32);
+				for (ImagePlus i : new ImagePlus[] { today, imp }) {
+					check(what + "a step to a file not read yet", id(today.getStack().getProcessor(32)), within(later(() -> {
+						i.setPosition(at[0], at[1], at[2]);
+						return id(i.getProcessor());
+					}), 5000));
+					if (ranged) EventQueue.invokeAndWait(() -> {
+						i.setDisplayRange(100, 900);
+						i.updateAndDraw();
+					});
+				}
+				all.countDown();
+				check(what + "the end", "null", within(opened, 20000));
+				settle();
+				settle();
+				check(what + "the title in the end", plain, titleOf(imp));
+				for (int n : new int[] { 32, 1, 2, 35, 36 }) {
+					String[] drawn = new String[2];
+					for (ImagePlus i : new ImagePlus[] { today, imp }) {
+						int[] to = today.convertIndexToPosition(n);
+						EventQueue.invokeAndWait(() -> i.setPosition(to[0], to[1], to[2]));
+						EventQueue.invokeAndWait(() -> {
+							i.updateImage(); // (flatten draws the picture the window last painted, which may be of the slice before)
+							drawn[i == today ? 0 : 1] = i.getDisplayRangeMin() + " " + i.getDisplayRangeMax() + " " + Arrays.hashCode((int[]) i.flatten().getProcessor().getPixels());
+						});
+					}
+					check(what + "drawn, slice " + n, drawn[0], drawn[1]);
+				}
+				check(what + "the pixels", sum(today), sum(imp));
+				FolderPrefetch.readsForTests = null;
+				System.clearProperty(FolderPrefetch.READERS_PROPERTY);
+				HeldOpening.asOutsideTests();
+				closed(today);
+				closed(imp);
+			}
+		}
+
+		/** Runs work on the event thread, from another; what it gives, or WAITS. */
+		private static Object onWindows(long ms, Callable<Object> work) {
+			AtomicReference<Object> result = new AtomicReference<Object>();
+			return within(later(() -> {
+				EventQueue.invokeAndWait(() -> {
+					try {
+						result.set(work.call());
+					}
+					catch (Exception e) {
+						result.set(e);
+					}
+				});
+				return result.get();
+			}), ms);
+		}
+
+		private static Object command(ImagePlus imp, String name) {
+			return onWindows(3000, () -> {
+				IJ.run(imp, name, "");
+				return imp.getCurrentSlice();
+			});
+		}
+
+		private static void window() throws Exception {
+			ImagePlus today = today(path);
+			HeldOpening o = held();
+			ImagePlus imp = o.imp;
+			check("range", today.getDisplayRangeMin() + "-" + today.getDisplayRangeMax(), imp.getDisplayRangeMin() + "-" + imp.getDisplayRangeMax());
+			check("plane", 0, id(imp.getProcessor()));
+			check("key >", 2, command(imp, "Next Slice [>]"));
+			check("key > twice", 3, command(imp, "Next Slice [>]"));
+			check("key <", 2, command(imp, "Previous Slice [<]"));
+			check("contrast", 300.0, onWindows(3000, () -> {
+				imp.setDisplayRange(50, 300);
+				imp.updateAndDraw();
+				return imp.getDisplayRangeMax();
+			}));
+			// Play
+			later(() -> {
+				IJ.run(imp, "Start Animation [\\]", "");
+				return null;
+			});
+			check("it plays", true, within(later(() -> {
+				while (imp.getCurrentSlice() < 5) Thread.sleep(5);
+				return true;
+			}), 10000));
+			later(() -> {
+				IJ.run(imp, "Stop Animation", "");
+				return null;
+			});
+			Thread.sleep(500);
+			// Duplicate: its dialog opens at once, its work waits
+			Future<?> duplicate = later(() -> {
+				IJ.run(imp, "Duplicate...", "");
+				return null;
+			});
+			Dialog d = dialog(5000);
+			check("Duplicate's dialog", true, d != null);
+			if (d != null) inItsLoop(d::dispose);
+			within(duplicate, 5000);
+			Future<?> copy = later(() -> sum(new Duplicator().run(imp)));
+			check("Duplicate", WAITS, within(copy, 300));
+			check("the event thread is free", "free", onWindows(1000, () -> "free"));
+			o.go();
+			check("Duplicate's result", sum(today), within(copy, 10000));
+			check("the command whose dialog was closed", null, within(duplicate, 10000));
+			check("all planes", sum(today), sum(imp));
+			o.close();
+		}
+
+		private static Dialog dialog(long ms) throws Exception {
+			for (long end = System.currentTimeMillis() + ms; System.currentTimeMillis() < end; Thread.sleep(20))
+				for (Window w : Window.getWindows())
+					if (w instanceof Dialog && w.isShowing()) return (Dialog) w;
+			return null;
+		}
+
+		private static void closing() throws Exception {
+			HeldOpening o = held();
+			Future<?> command = later(() -> sum(new Duplicator().run(o.imp)));
+			check("a command", WAITS, within(command, 300));
+			check("closing", "closed", within(later(() -> {
+				o.close();
+				return "closed";
+			}), 5000));
+			check("the command's end", CANCELLED, within(command, 3000));
+			check("in ImageJ's list", true, WindowManager.getImage(o.imp.getID()) == null);
+			check("the opening's end", o.imp, o.go());
+
+			// ... while a step waits for the whole read, the file being away
+			HeldOpening s = held();
+			File f = new File(path), away = new File(path + ".away");
+			f.renameTo(away);
+			Future<?> step = later(() -> {
+				s.imp.setSlice(21);
+				return "back";
+			});
+			check("a step without its file", WAITS, within(step, 500));
+			check("closing beside a step", "closed", within(later(() -> {
+				s.close();
+				return "closed";
+			}), 5000));
+			check("the step's end", "back", within(step, 3000));
+			away.renameTo(f);
+			s.go();
+		}
+
+		private static void readError() throws Exception {
+			RuntimeException error = new RuntimeException("cannot be read");
+			HeldOpening o = new HeldOpening(path, error, true);
+			check("the opening's end", error, o.go());
+			settle();
+			check("the window is closed", true, WindowManager.getImage(o.imp.getID()) == null && o.imp.getWindow() == null);
+		}
+
+		private static void turnsVirtual() throws Exception {
+			HeldOpening o = new HeldOpening(path, new HeapFit.DoesNotFit("held"), true);
+			o.imp.setSlice(9);
+			o.go();
+			settle();
+			check("virtual", true, o.imp.getStack().isVirtual());
+			check("the plane shown", 8, id(o.imp.getProcessor()));
+			check("key >", 10, command(o.imp, "Next Slice [>]"));
+			check("its plane", 9, id(o.imp.getProcessor()));
+			o.close();
+		}
+
+		/** Short of heap before its window is there: it turns virtual after the window's making, not beside it, where the two could wait for each other for good. */
+		private static void shortWhileShown() throws Exception {
+			CountDownLatch over = new CountDownLatch(1);
+			ImagePlus[] shown = { null };
+			Opening.least = 1;
+			Prefs.set(Opening.KEY, true);
+			Opening.showsForTests = i -> {
+				shown[0] = i;
+				await(over);
+				check("its stack while it is shown", true, ((Opening.Shown) i).raw() instanceof Opening.Planes);
+				i.show();
+			};
+			Opening.beforeRead = () -> {
+				throw new HeapFit.DoesNotFit("at once");
+			};
+			Future<?> opened = later(() -> HeldOpening.open(path));
+			check("the opening does not wait for the window", true, within(opened, 10000) instanceof ImagePlus);
+			over.countDown();
+			check("the window", "free", onWindows(10000, () -> "free"));
+			check("virtual", true, ((Opening.Shown) shown[0]).raw().isVirtual());
+			check("all planes", sum(today(path)), sum(shown[0]));
+			closed(shown[0]);
+			// ... and as it comes
+			for (int k = 0; k < 24; k++) {
+				int ms = k % 6;
+				Opening.showsForTests = i -> {
+					shown[0] = i;
+					i.show();
+				};
+				Opening.beforeRead = () -> {
+					sleep(ms);
+					throw new HeapFit.DoesNotFit("soon");
+				};
+				if (within(later(() -> HeldOpening.open(path)), 10000) == WAITS || onWindows(10000, () -> "free") == WAITS) {
+					check("short of heap " + ms + " ms after it was to be shown, opening " + k, "shown", WAITS);
+					return;
+				}
+				check("virtual", true, ((Opening.Shown) shown[0]).raw().isVirtual());
+				closed(shown[0]);
+			}
+		}
+
+		/** A command works on a composite whose window is closed, and then the heap runs short: the command goes on, and no error is shown. */
+		private static void closedUnderACommand() throws Exception {
+			HeldOpening o = new HeldOpening(path, new HeapFit.DoesNotFit("held"), true);
+			CountDownLatch locked = new CountDownLatch(1);
+			Future<?> command = later(() -> {
+				o.imp.lockSilently();
+				locked.countDown();
+				try {
+					return sum(o.imp);
+				}
+				finally {
+					o.imp.unlock();
+				}
+			});
+			await(locked);
+			check("the command waits", WAITS, within(command, 200));
+			later(() -> {
+				o.imp.changes = false;
+				o.imp.close();
+				return null;
+			});
+			for (int k = 0; !o.imp.getWindow().isClosed() && k < 500; k++) sleep(10);
+			o.go();
+			check("the command", sum(today(path)), within(command, 10000));
+			Dialog d = dialog(500);
+			check("an error is shown", null, d == null ? null : d.getTitle());
+			if (d != null) inItsLoop(d::dispose);
+		}
+
+		private static void closed(ImagePlus imp) throws Exception {
+			EventQueue.invokeAndWait(() -> {
+				imp.changes = false;
+				imp.close();
+			});
+		}
+
+		static void await(CountDownLatch latch) {
+			try {
+				latch.await(20, TimeUnit.SECONDS);
+			}
+			catch (InterruptedException e) {
+				throw new RuntimeException(e);
+			}
+		}
+
+		private static void sleep(long ms) {
+			try {
+				Thread.sleep(ms);
+			}
+			catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+		}
+
+		/** Another file is opened between a read's error and the closing of that image's window. */
+		private static void anotherFile() throws Exception {
+			HeldOpening o = new HeldOpening(path, new RuntimeException("cannot be read"), true);
+			CountDownLatch free = new CountDownLatch(1);
+			EventQueue.invokeLater(() -> await(free));
+			o.go();
+			check("its window is still there", true, WindowManager.getImage(o.imp.getID()) != null);
+			check("another file", sum(today(path)), within(later(() -> {
+				HeapFit.Claim c = HeapFit.claim(10, 1000);
+				if (c == null) return "no heap for it";
+				c.release();
+				return sum(today(path));
+			}), 5000));
+			free.countDown();
+			settle();
+			check("the window is closed", true, WindowManager.getImage(o.imp.getID()) == null);
+		}
+
+		/** A command on the event thread, which does not wait, makes the hyperstack smaller while a step to one of its last planes is under way. */
+		private static void smaller() throws Exception {
+			HeldOpening o = held();
+			CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
+			Opening.beforePlane = () -> {
+				asked.countDown();
+				await(free);
+			};
+			Future<?> step = later(() -> {
+				o.imp.setPosition(3, 10, 2);
+				return "back";
+			});
+			await(asked);
+			o.go();
+			ImageStack s = HeldOpening.made(12, 500, 400).getStack();
+			check("the command", "made", onWindows(10000, () -> {
+				o.imp.setStack(s, 3, 2, 2);
+				return "made";
+			}));
+			free.countDown();
+			check("the step", "back", within(step, 10000));
+			check("the stack", 12, o.imp.getStackSize());
+			o.close();
+		}
+
+		/** A listener that asks for the stack on the event thread: Fiji's windows stand still until the read ends, and then go on. */
+		private static void listener() throws Exception {
+			AtomicReference<Object> heard = new AtomicReference<Object>("nothing");
+			HeldOpening[] opened = { null };
+			ImageListener ear = new ImageListener() {
+				@Override
+				public void imageOpened(ImagePlus imp) {
+				}
+
+				@Override
+				public void imageClosed(ImagePlus imp) {
+				}
+
+				@Override
+				public void imageUpdated(ImagePlus imp) {
+					heard.set("asked");
+					heard.set(imp.getStack().getSize());
+				}
+			};
+			opened[0] = held();
+			ImagePlus.addImageListener(ear);
+			try {
+				ImagePlus imp = opened[0].imp;
+				later(() -> {
+					imp.updateAndDraw();
+					return null;
+				});
+				Thread.sleep(500);
+				check("while it is read", "asked", heard.get());
+				opened[0].go();
+				check("afterwards", "free", onWindows(5000, () -> "free"));
+				check("what it was given", 40, heard.get());
+			}
+			finally {
+				ImagePlus.removeImageListener(ear);
+			}
+			opened[0].close();
+		}
+
+		private static void tick(ImagePlus imp, int by) {
+			Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new MouseWheelEvent(imp.getWindow(), MouseEvent.MOUSE_WHEEL,
+				System.currentTimeMillis(), 0, 50, 50, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 1, by));
+		}
+
+		/** Ticks 5 ms apart, faster than the planes come; how many of them kept the event thread for over 100 ms (a busy machine can, now and then). */
+		private static int ticks(ImagePlus imp, int count, int by) throws Exception {
+			int slow = 0;
+			for (int k = 0; k < count; k++) {
+				tick(imp, by);
+				long t = System.nanoTime();
+				settle();
+				if (System.nanoTime() - t > 100_000_000L) slow++;
+				Thread.sleep(5);
+			}
+			return slow;
+		}
+
+		private static Object reaches(ImagePlus imp, int slice) {
+			return within(later(() -> {
+				while (imp.getCurrentSlice() != slice) Thread.sleep(5);
+				return id(imp.getProcessor());
+			}), 5000);
+		}
+
+		private static AtomicInteger slowPlanes(long ms) {
+			AtomicInteger read = new AtomicInteger();
+			Opening.beforePlane = () -> {
+				read.incrementAndGet();
+				try {
+					Thread.sleep(ms);
+				}
+				catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			};
+			return read;
+		}
+
+		private static void wheel() throws Exception {
+			HeldOpening o = held();
+			AtomicInteger read = slowPlanes(150);
+			int slow = ticks(o.imp, 20, 1);
+			check("the event thread is free under the wheel (not for " + slow + " ticks of 20)", true, slow <= 5);
+			check("the last tick wins", 20, reaches(o.imp, 21));
+			check("planes passed are left out (" + read + " read)", true, read.get() < 20);
+			ticks(o.imp, 30, -1);
+			check("back past the first plane", 0, reaches(o.imp, 1));
+			slowPlanes(1500);
+			ticks(o.imp, 30, 1);
+			check("closing under the wheel", "closed", within(later(() -> {
+				o.close();
+				return "closed";
+			}), 5000));
+			Opening.beforePlane = null;
+			o.go();
+
+			HeldOpening after = held();
+			after.go();
+			for (int k = 0; k < 3; k++) tick(after.imp, 1);
+			settle();
+			check("once all is read", 4, after.imp.getCurrentSlice());
+			check("its plane", 3, id(after.imp.getProcessor()));
+			after.close();
+		}
+
+		private static boolean wheelGoes() {
+			for (Thread t : Thread.getAllStackTraces().keySet()) if (t.getName().equals("PFV wheel")) return true;
+			return false;
+		}
+
+		private static void wheelOverHyperstack() throws Exception {
+			// Every tick counts, whether its plane is there by the next or not
+			for (int ms : new int[] { 0, 20, 100 }) {
+				HeldOpening o = held();
+				check("shown as one", true, o.imp.isDisplayedHyperStack());
+				slowPlanes(ms);
+				for (int k = 0; k < 25; k++) {
+					tick(o.imp, 1);
+					Thread.sleep(10);
+				}
+				check("25 ticks over planes of " + ms + " ms", 25, reaches(o.imp, 26));
+				check("where it is", "1 26 1", o.imp.getChannel() + " " + o.imp.getSlice() + " " + o.imp.getFrame());
+				Opening.beforePlane = null;
+				o.go();
+				o.close();
+			}
+
+			// The wheel's thread sets the position to its older slice between the window's note of the new one and the step to it
+			HeldOpening o = held();
+			ImagePlus imp = o.imp;
+			StackWindow[] between = { null };
+			EventQueue.invokeAndWait(() -> between[0] = new StackWindow(imp) {
+				@Override
+				public void mouseWheelMoved(MouseWheelEvent e) {
+					imp.updatePosition(1, 9, 1);
+					imp.updatePosition(1, 7, 1);
+					imp.setSlice(9);
+				}
+			});
+			EventQueue.invokeAndWait(() -> ((Opening.Shown) imp).wheel(between[0], new MouseWheelEvent(between[0], MouseEvent.MOUSE_WHEEL, 0, 0, 1, 1, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 1, 1)));
+			check("the slice", 8, reaches(imp, 9));
+			for (int k = 0; wheelGoes() && k < 500; k++) sleep(10);
+			check("the position", 9, imp.getSlice());
+
+			// The read ends in the middle of a tick: the step is still the wheel's thread's
+			StackWindow[] ends = { null };
+			EventQueue.invokeAndWait(() -> ends[0] = new StackWindow(imp) {
+				@Override
+				public void mouseWheelMoved(MouseWheelEvent e) {
+					o.go();
+					check("the read is over", false, Opening.isRead(imp));
+					// (it has the image's lock before the window's, as commands do)
+					check("the image's lock", true, Thread.holdsLock(imp));
+					imp.setSlice(12);
+				}
+			});
+			EventQueue.invokeAndWait(() -> ((Opening.Shown) imp).wheel(ends[0], new MouseWheelEvent(ends[0], MouseEvent.MOUSE_WHEEL, 0, 0, 1, 1, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 1, 1)));
+			check("the slice", 11, reaches(imp, 12));
+			o.close();
+		}
+
+		/** A tick's plane comes when the image is read and a command begins: the tick first, or not at all if the command could not wait. */
+		private static void tickUnderACommand() throws Exception {
+			for (boolean onEventThread : new boolean[] { false, true }) {
+				HeldOpening o = held();
+				ImagePlus imp = o.imp;
+				CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
+				Opening.beforePlane = () -> {
+					asked.countDown();
+					await(free);
+				};
+				tick(imp, 1);
+				await(asked);
+				o.go();
+				Callable<Object> locks = () -> {
+					if (onEventThread) imp.lock();
+					String at = imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + " at " + imp.getCurrentSlice();
+					if (!onEventThread) imp.lock();
+					return at;
+				};
+				Future<?> command = later(() -> onEventThread ? onWindows(5000, locks) : locks.call());
+				if (!onEventThread) check("the command waits for the tick", WAITS, within(command, 200));
+				String at = onEventThread ? "1 1 1 at 1" : "1 2 1 at 2";
+				if (onEventThread) check("the command", at, within(command, 5000));
+				free.countDown();
+				check("the command", at, within(command, 5000));
+				for (int k = 0; wheelGoes() && k < 500; k++) sleep(10);
+				check("under the command", at, imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + " at " + imp.getCurrentSlice());
+				check("its plane", onEventThread ? 0 : 1, id(imp.getProcessor()));
+				tick(imp, 1);
+				settle();
+				check("a tick over the locked image", at, imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + " at " + imp.getCurrentSlice());
+				if (onEventThread) onWindows(5000, () -> {
+					imp.unlock();
+					return null;
+				});
+				else imp.unlock();
+				Opening.beforePlane = null;
+				for (int k = 0; wheelGoes() && k < 500; k++) sleep(10);
+				tick(imp, 1);
+				settle();
+				for (int k = 0; wheelGoes() && k < 500; k++) sleep(10);
+				check("the next tick", 3, imp.getCurrentSlice());
+				o.close();
+			}
+			// The command comes between ImageJ's look whether the image is locked and the step
+			HeldOpening o = held();
+			ImagePlus imp = o.imp;
+			Future<?>[] locked = { null };
+			StackWindow[] between = { null };
+			EventQueue.invokeAndWait(() -> between[0] = new StackWindow(imp) {
+				@Override
+				public void mouseWheelMoved(MouseWheelEvent e) {
+					locked[0] = later(() -> imp.lock());
+					// (the event thread has the image's lock: the command waits, and then for the tick)
+					check("the command waits", WAITS, within(locked[0], 200));
+					setPosition(1, 9, 1); // (notes the position, and then makes the step)
+				}
+			});
+			EventQueue.invokeAndWait(() -> ((Opening.Shown) imp).wheel(between[0], new MouseWheelEvent(between[0], MouseEvent.MOUSE_WHEEL, 0, 0, 1, 1, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 1, 1)));
+			for (int k = 0; wheelGoes() && k < 500; k++) sleep(10);
+			check("a hyperstack", true, imp.isDisplayedHyperStack());
+			check("the command", true, within(locked[0], 5000));
+			String at = imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + " at " + imp.getCurrentSlice();
+			check("a tick and a command: " + at, true, at.equals("1 1 1 at 1") || at.equals("1 9 1 at 9"));
+			imp.unlock();
+			o.go();
+			o.close();
+			// A script's step waits for the command, and the window is closed
+			HeldOpening p = held();
+			CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
+			Opening.beforePlane = () -> {
+				asked.countDown();
+				await(free);
+			};
+			Future<?> step = later(() -> {
+				p.imp.setPosition(1, 9, 1);
+				return "over";
+			});
+			await(asked);
+			onWindows(5000, () -> p.imp.lock());
+			free.countDown();
+			check("the step waits for the command", WAITS, within(step, 200));
+			closed(p.imp);
+			check("the step of a closed image", "over", within(step, 5000));
+			check("the command that goes on with it", "1 1 1 at 1, plane 0", standsAt(p.imp));
+			Opening.beforePlane = null;
+			p.imp.unlock();
+			p.go();
+		}
+
+		/** Position, slice and plane. */
+		private static String standsAt(ImagePlus imp) {
+			return imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + " at " + imp.getCurrentSlice() + ", plane " + id(imp.getProcessor());
+		}
+
+		/** A step to channel 1, slice 9, by a script or the slider. */
+		private static Future<?> step(ImagePlus imp, boolean slider) throws Exception {
+			if (slider) slide(imp, 9);
+			return slider ? null : later(() -> {
+				imp.setPosition(1, 9, 1);
+				return "over";
+			});
+		}
+
+		/** The slider for the slices is moved. */
+		private static void slide(ImagePlus imp, int to) throws Exception {
+			StackWindow w = (StackWindow) imp.getWindow();
+			EventQueue.invokeAndWait(() -> {
+				slider(w).setValue(to);
+				w.adjustmentValueChanged(new AdjustmentEvent(slider(w), 0, AdjustmentEvent.TRACK, to));
+			});
+		}
+
+		private static Adjustable slider(StackWindow w) {
+			return (Adjustable) in(StackWindow.class, w, "zSelector");
+		}
+
+		private static Object in(Class<?> c, Object o, String field) {
+			try {
+				Field f = c.getDeclaredField(field);
+				f.setAccessible(true);
+				return f.get(o);
+			}
+			catch (ReflectiveOperationException e) {
+				throw new RuntimeException(e);
+			}
+		}
+
+		/** What the slider says before its thread waits for it is lost, in ImageJ alone too. */
+		private static Thread sliderListens(ImagePlus imp) {
+			Thread t = (Thread) in(StackWindow.class, imp.getWindow(), "thread");
+			for (int k = 0; t.getState() != Thread.State.WAITING && k < 2000; k++) sleep(5);
+			check("the slider's thread", Thread.State.WAITING, t.getState());
+			return t;
+		}
+
+		/** Whether the image has let go of what read it, as it does at the read's end. */
+		private static void letsGo(String what, ImagePlus imp) {
+			for (int k = 0; in(Opening.Steps.class, in(imp.getClass(), imp, "steps"), "opening") != null && k < 500; k++) sleep(10);
+			check(what + ", what read it", null, in(Opening.Steps.class, in(imp.getClass(), imp, "steps"), "opening"));
+		}
+
+		private static void getsTo(ImagePlus imp, int n) throws Exception {
+			for (int k = 0; imp.getCurrentSlice() != n && k < 500; k++) sleep(10);
+			settle();
+		}
+
+		/** The slider is moved on while a step to where it was takes its time, and rests there: so does the image. */
+		private static void sliderMovesOn() throws Exception {
+			HeldOpening o = held();
+			ImagePlus imp = o.imp;
+			int channels = imp.getNChannels();
+			String what = "the slider, " + channels + " channels";
+			Thread sliders = sliderListens(imp);
+			List<String> interrupted = Collections.synchronizedList(new ArrayList<String>());
+			ImageListener listener = new ImageListener() {
+				@Override
+				public void imageOpened(ImagePlus i) { }
+
+				@Override
+				public void imageClosed(ImagePlus i) { }
+
+				@Override
+				public void imageUpdated(ImagePlus i) {
+					if (Thread.currentThread() == sliders && sliders.isInterrupted()) interrupted.add("a listener");
+				}
+			};
+			ImagePlus.addImageListener(listener);
+			Semaphore asked = new Semaphore(0), free = new Semaphore(0);
+			Opening.beforePlane = () -> {
+				if (!Thread.currentThread().getName().equals("PFV wheel")) return;
+				if (Thread.currentThread().isInterrupted()) interrupted.add("a read");
+				asked.release();
+				free.acquireUninterruptibly();
+			};
+			// Moved on twice in the first step, and once more in the next
+			slide(imp, 3);
+			check(what + ", the first step", true, asked.tryAcquire(20, TimeUnit.SECONDS));
+			slide(imp, 5);
+			slide(imp, 7);
+			free.release();
+			check(what + ", the next step", true, asked.tryAcquire(20, TimeUnit.SECONDS));
+			slide(imp, 8);
+			free.release(1000);
+			int n = 7 * channels + 1;
+			getsTo(imp, n);
+			check(what, "1 8 1 at " + n + ", plane " + (n - 1), standsAt(imp));
+			check(what + ", it stands at", 8, slider((StackWindow) imp.getWindow()).getValue());
+			sliderListens(imp);
+			check(what + ", the interrupt is gone", false, sliders.isInterrupted());
+			// One movement, with nothing after it
+			slide(imp, 4);
+			getsTo(imp, 3 * channels + 1);
+			check(what + ", moved again", 3 * channels + 1, imp.getCurrentSlice());
+			sliderListens(imp);
+			check(what + ", interrupted in", "[]", interrupted.toString());
+			ImagePlus.removeImageListener(listener);
+
+			CountDownLatch reads = new CountDownLatch(1), goes = new CountDownLatch(1);
+			Opening.beforePlane = () -> {
+				reads.countDown();
+				await(goes);
+			};
+			String stood = standsAt(imp);
+			if (channels == 1) {
+				// The window is closed under a command while a step of the slider waits
+				slide(imp, 30);
+				check(what + ", the last step", true, reads.await(20, TimeUnit.SECONDS));
+				onWindows(5000, () -> imp.lock());
+				goes.countDown();
+				Thread.sleep(200);
+				closed(imp);
+				sliders.join(5000);
+				check("the slider's thread of a closed window lives", false, sliders.isAlive());
+				check(what + ", closed", stood, standsAt(imp));
+				imp.unlock();
+				o.go();
+			}
+			else {
+				// A command takes the window away while a script's step waits
+				Future<?> step = step(imp, false);
+				check(what + ", the last step", true, reads.await(20, TimeUnit.SECONDS));
+				onWindows(5000, () -> imp.lock());
+				goes.countDown();
+				check("a step that waits", WAITS, within(step, 200));
+				onWindows(5000, () -> {
+					imp.changes = false;
+					imp.hide();
+					return null;
+				});
+				imp.unlock();
+				check("the step of an image without a window", "over", within(step, 5000));
+				settle();
+				check("without a window", "1 9 1 at 25, plane 24", standsAt(imp));
+				o.go();
+				letsGo("without a window", imp);
+				o.close();
+			}
+		}
+
+		/** Position and slice of a hyperstack stay together, however its read ends and wherever a step is by then. */
+		private static void stepsAsTheReadEnds() throws Exception {
+			byte[] file = Files.readAllBytes(new File(path).toPath());
+			String start = "1 1 1 at 1, plane 0";
+			// (not each with each: every one opens a window)
+			for (String what : new String[] { "a script's step refused, read", "a script's step waiting, read", "the slider's step waiting, read", "the slider's step under way, read",
+				"a script's step waiting, virtual", "the slider's step refused, virtual", "a script's step waiting, failed", "the slider's step refused, failed" }) {
+				boolean failed = what.endsWith("failed"), locked = !what.contains("under way"), waits = what.contains("waiting");
+				Throwable fails = failed ? new RuntimeException("cannot be read") : what.endsWith("virtual") ? new HeapFit.DoesNotFit("held") : null;
+				HeldOpening o = new HeldOpening(path, fails, true);
+				ImagePlus imp = o.imp;
+				sliderListens(imp);
+				CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
+				Opening.beforePlane = () -> {
+					asked.countDown();
+					await(free);
+				};
+				Future<?> step = step(imp, what.startsWith("the slider"));
+				check(what + ", it begins", true, asked.await(20, TimeUnit.SECONDS));
+				if (locked) onWindows(5000, () -> imp.lock());
+				if (!waits) o.go();
+				free.countDown();
+				if (locked) {
+					Thread.sleep(200);
+					check(what + ", under the lock", start, standsAt(imp));
+				}
+				if (waits) o.go();
+				settle();
+				if (locked) {
+					check(what + ", after the read", start, standsAt(imp));
+					imp.unlock();
+				}
+				if (step != null) check(what + ", the script", "over", within(step, 5000));
+				Opening.beforePlane = null;
+				if (failed) {
+					Thread.sleep(100);
+					check(what + ", not made", start, standsAt(imp));
+					continue;
+				}
+				getsTo(imp, 25);
+				check(what, "1 9 1 at 25, plane 24", standsAt(imp));
+				letsGo(what, imp);
+				later(() -> {
+					imp.setC(2);
+					return null;
+				}).get(10, TimeUnit.SECONDS);
+				check(what + ", then channel 2", "2 9 1 at 26, plane 25", standsAt(imp));
+				o.close();
+			}
+			// The step's plane cannot be read: the image fails while a command has it, or turns virtual and its file is gone
+			for (boolean virtual : new boolean[] { false, true }) {
+				String what = "a step whose plane cannot be read, " + (virtual ? "virtual" : "failed");
+				HeldOpening o = new HeldOpening(path, virtual ? new HeapFit.DoesNotFit("held") : new RuntimeException("cannot be read"), true);
+				CountDownLatch asked = new CountDownLatch(1), free = new CountDownLatch(1);
+				Opening.beforePlane = () -> {
+					asked.countDown();
+					await(free);
+				};
+				if (!virtual) o.imp.lock();
+				Future<?> step = step(o.imp, false);
+				check(what + ", it begins", true, asked.await(20, TimeUnit.SECONDS));
+				if (virtual) check("the file is away", true, new File(path).delete());
+				o.go();
+				free.countDown();
+				Object ends = within(step, 5000);
+				check(what + ", it ends", true, virtual ? ends instanceof RuntimeException : "over".equals(ends));
+				check(what, start, standsAt(o.imp));
+				Opening.beforePlane = null;
+				if (virtual) {
+					Files.write(new File(path).toPath(), file);
+					o.close();
+				}
+				else o.imp.unlock();
+			}
+		}
+
+		/** Once the image is read: a command locks or unlocks the image, which takes the image's lock and then the window's, in the middle of a tick, which takes both too. */
+		private static void wheelBesideACommand() throws Exception {
+			HeldOpening o = held();
+			o.go();
+			settle();
+			ImagePlus imp = o.imp;
+			StackWindow w = (StackWindow) imp.getWindow();
+			Object command = within(later(() -> {
+				synchronized (imp) {
+					tick(imp, 1);
+					sleep(500);
+					w.setSlidersEnabled(true);
+				}
+				return "done";
+			}), 10000);
+			check("the command", "done", command);
+			if (command == WAITS) return;
+			check("the event thread", "free", onWindows(5000, () -> "free"));
+			check("the tick", 1, reaches(imp, 2));
+			// Zooming needs no lock of the image, and waits for none
+			CountDownLatch has = new CountDownLatch(1), free = new CountDownLatch(1);
+			later(() -> {
+				synchronized (imp) {
+					has.countDown();
+					await(free);
+				}
+				return null;
+			});
+			await(has);
+			double zoom = imp.getCanvas().getMagnification();
+			IJ.setKeyDown(KeyEvent.VK_SHIFT);
+			tick(imp, -1);
+			check("the event thread beside a zoom", "free", onWindows(5000, () -> "free"));
+			IJ.setKeyUp(KeyEvent.VK_SHIFT);
+			free.countDown();
+			check("it zooms", true, imp.getCanvas().getMagnification() > zoom);
+			o.close();
+		}
+
+		private static String titleOf(ImagePlus imp) throws Exception {
+			settle();
+			return imp.getWindow().getTitle();
+		}
+
+		/** What the window's title says of the read, and that nothing else does. */
+		private static void title() throws Exception {
+			ImagePlus today = today(path);
+			EventQueue.invokeAndWait(today::show);
+			String plain = titleOf(today);
+			closed(today);
+			HeldOpening o = held();
+			ImagePlus imp = o.imp;
+			String first = titleOf(imp);
+			// (it goes by the time since the read began: over 10 % on a slow machine)
+			check("the title at first: " + first, true, first.matches(Pattern.quote(plain) + " \\(loading \\d{1,2} %\\)"));
+			Thread.sleep(2500);
+			String then = titleOf(imp);
+			check("the title then: " + then, true, then.matches(Pattern.quote(plain) + " \\(loading \\d+ %\\)") && !then.equals(first));
+			check("the image's title", "ij1.tif", imp.getTitle());
+			String list = Arrays.toString(WindowManager.getImageTitles());
+			check("ImageJ's list of images: " + list, true, list.contains("ij1.tif") && !list.contains("loading"));
+			check("found by its title", imp, WindowManager.getImage("ij1.tif"));
+			// Zoomed, and renamed by a script
+			EventQueue.invokeAndWait(() -> {
+				imp.getCanvas().setMagnification(0.5);
+				check("zoomed: " + imp.getWindow().getTitle(), true, imp.getWindow().getTitle().matches("ij1\\.tif \\(50%\\) \\(loading \\d+ %\\)"));
+			});
+			within(later(() -> {
+				imp.setTitle("renamed");
+				return null;
+			}), 5000);
+			Thread.sleep(400);
+			check("renamed: " + titleOf(imp), true, titleOf(imp).matches("renamed \\(50%\\) \\(loading \\d+ %\\)"));
+			check("its title", "renamed", imp.getTitle());
+			o.go();
+			check("once it is read", "renamed (50%)", titleOf(imp));
+			o.close();
+
+			HeldOpening v = new HeldOpening(path, new HeapFit.DoesNotFit("held"), true);
+			v.go();
+			check("once it is virtual", "ij1.tif (V)" + plain.substring("ij1.tif".length()), titleOf(v.imp));
+			v.close();
+		}
+
+		/** Where the event thread itself waits for the whole image, Fiji stands still, but the wait and how far the read is are seen. */
+		private static void waitOnTheEventThread() throws Exception {
+			ImageJ ij = IJ.getInstance();
+			AtomicInteger drawn = new AtomicInteger();
+			Component probe = new JLabel("drawn with the status line") {
+				@Override
+				public void paint(Graphics g) {
+					super.paint(g);
+					drawn.incrementAndGet();
+				}
+			};
+			EventQueue.invokeAndWait(() -> {
+				ij.getStatusBar().add("West", probe);
+				ij.pack();
+				ij.setVisible(true);
+			});
+			HeldOpening o = held();
+			Future<?> wait = later(() -> onWindows(30000, () -> o.imp.getStack().getSize()));
+			Thread.sleep(2000);
+			String first = o.imp.getWindow().getTitle(), says = ImageJ.getStatusBarText();
+			int before = drawn.get();
+			check("the status line: " + says, true, says.matches("Waiting for ij1\\.tif: \\d+ %"));
+			Thread.sleep(2000);
+			String then = o.imp.getWindow().getTitle();
+			check("the title goes on, from" + first + " to " + then, true, then.contains("(loading") && !then.equals(first));
+			check("the status line is drawn, after " + before + " times " + drawn, true, drawn.get() > before);
+			check("it waits", WAITS, within(wait, 1));
+			o.go();
+			check("the wait's end", 40, within(wait, 5000));
+			settle();
+			check("the status line then: " + ImageJ.getStatusBarText(), false, ImageJ.getStatusBarText().startsWith("Waiting"));
+			o.close();
+			EventQueue.invokeAndWait(() -> {
+				ij.setVisible(false);
+				ij.getStatusBar().remove(probe);
+			});
+		}
+
+		/** Presses the button of the dialog that comes; whether one came. */
+		private static boolean press(String label) throws Exception {
+			for (long end = System.currentTimeMillis() + 5000; System.currentTimeMillis() < end; Thread.sleep(20))
+				for (Window w : Window.getWindows())
+					if (w instanceof Dialog && w.isShowing() && press(w, label)) return true;
+			return false;
+		}
+
+		private static boolean press(Container c, String label) {
+			for (Component b : c.getComponents()) {
+				if (b instanceof Container && press((Container) b, label)) return true;
+				if (!(b instanceof Button) || !((Button) b).getLabel().trim().equals(label)) continue;
+				// (macOS: Java itself crashes, in its drawing thread, if a dialog of ImageJ's is closed as soon as it shows; also without the plugin)
+				if (IJ.isMacOSX()) sleep(800);
+				ActionEvent e = new ActionEvent(b, ActionEvent.ACTION_PERFORMED, label);
+				inItsLoop(() -> {
+					for (ActionListener l : ((Button) b).getActionListeners()) l.actionPerformed(e);
+				});
+				return true;
+			}
+			return false;
+		}
+
+		/**
+		 * Closes a dialog, by closes, once its own loop runs. One closed before
+		 * that, though it shows already, leaves its thread in Dialog.show for good,
+		 * and its loop on the event thread, where it would pass for the next one's.
+		 */
+		private static void inItsLoop(Runnable closes) {
+			inItsLoop(closes, System.currentTimeMillis() + 5000);
+		}
+
+		private static void inItsLoop(Runnable closes, long end) {
+			EventQueue.invokeLater(() -> {
+				boolean runs = false;
+				for (StackTraceElement at : new Throwable().getStackTrace()) runs |= at.getClassName().startsWith("java.awt.WaitDispatchSupport");
+				if (!runs && System.currentTimeMillis() < end) {
+					sleep(1);
+					inItsLoop(closes, end);
+					return;
+				}
+				closes.run();
+			});
+		}
+
+		/** The window of a changed image is closed, and "Save changes?" answered with yes: ImageJ saves on a thread of its own, which waits, and Fiji goes on. */
+		private static void savedOnClosing() throws Exception {
+			HeldOpening o = held();
+			ImagePlus imp = o.imp;
+			ImageWindow w = imp.getWindow();
+			within(later(() -> {
+				imp.getProcessor().set(1, 0, 77);
+				imp.changes = true;
+				return null;
+			}), 5000);
+			w.dispatchEvent(new WindowEvent(w, WindowEvent.WINDOW_CLOSING));
+			check("Save changes?", true, press("Save"));
+			Thread.sleep(1500);
+			check("the event thread", "free", onWindows(1000, () -> "free"));
+			String says = ImageJ.getStatusBarText();
+			check("the status line: " + says, true, says.matches("Waiting for ij1\\.tif: \\d+ %"));
+			check("its window", false, w.isClosed());
+			o.go();
+			check("Replace the file?", true, press("Replace"));
+			for (int k = 0; !w.isClosed() && k < 500; k++) sleep(20);
+			check("its window", true, w.isClosed());
+			check("the change is saved", 77, today(path).getProcessor().get(1, 0));
+			check("the rest", 39, id(today(path).getStack().getProcessor(40)));
+		}
+
+		private static String at(ImagePlus imp) {
+			return imp.getCurrentSlice() + " at " + imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame() + ", plane " + id(imp.getProcessor());
+		}
+
+		private static void hyperstack() throws Exception {
+			ImagePlus today = today(path);
+			HeldOpening o = held();
+			ImagePlus imp = o.imp;
+			check("shown as one", true, imp.isDisplayedHyperStack());
+			Object there = within(later(() -> {
+				imp.setPosition(1, 5, 2);
+				int first = id(imp.getProcessor());
+				imp.setPosition(2, 5, 2);
+				return first + " " + id(imp.getProcessor());
+			}), 5000);
+			check("sliders", today.getStackIndex(1, 5, 2) - 1 + " " + (today.getStackIndex(2, 5, 2) - 1), there);
+			check("key > changes the channel", today.getStackIndex(3, 5, 2), command(imp, "Next Slice [>]"));
+			check("key <", today.getStackIndex(2, 5, 2), command(imp, "Previous Slice [<]"));
+			// A script's setSlice leaves channel, slice and frame, as on a complete image
+			EventQueue.invokeAndWait(today::show);
+			for (ImagePlus i : new ImagePlus[] { today, imp }) {
+				within(later(() -> {
+					i.setPosition(2, 5, 2);
+					i.setSlice(20);
+					return null;
+				}), 5000);
+			}
+			check("setSlice", at(today), at(imp));
+			check("the display mode", "drawn", onWindows(5000, () -> {
+				imp.setDisplayMode(IJ.GRAYSCALE);
+				imp.setDisplayMode(IJ.COMPOSITE);
+				return "drawn";
+			}));
+			within(later(() -> {
+				imp.setPosition(1, 1, 1);
+				return null;
+			}), 5000);
+			// A drawing beside a step to planes that come slowly leaves them to the step
+			slowPlanes(500);
+			Future<?> step = later(() -> {
+				imp.setPosition(1, 9, 2);
+				return id(imp.getProcessor());
+			});
+			Thread.sleep(100);
+			check("the event thread draws beside a step", "drawn", onWindows(300, () -> {
+				imp.updateAndDraw();
+				return "drawn";
+			}));
+			check("the step", today.getStackIndex(1, 9, 2) - 1, within(step, 10000));
+			Opening.beforePlane = null;
+			// The wheel: through the channels, whose planes come slowly
+			imp.setDisplayMode(IJ.COLOR);
+			slowPlanes(300);
+			within(later(() -> {
+				imp.setPosition(1, 8, 1);
+				return null;
+			}), 5000);
+			int slow = ticks(imp, 6, 1);
+			check("the event thread is free under the wheel (not for " + slow + " ticks of 6)", true, slow <= 1);
+			check("the wheel", today.getStackIndex(3, 8, 1) - 1, reaches(imp, today.getStackIndex(3, 8, 1)));
+			check("where it is", "3 8 1", imp.getChannel() + " " + imp.getSlice() + " " + imp.getFrame());
+			Opening.beforePlane = null;
+			o.go();
+			check("all planes", sum(today), sum(imp));
+			o.close();
+			closed(today);
+		}
+	}
+}

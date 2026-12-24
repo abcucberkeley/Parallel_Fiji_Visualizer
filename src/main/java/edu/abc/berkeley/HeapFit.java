@@ -27,9 +27,11 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.IntFunction;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import ij.ImagePlus;
 import ij.ImageStack;
+import ij.ParallelVirtualStack;
 import ij.WindowManager;
 
 /**
@@ -93,9 +95,11 @@ public final class HeapFit {
 	// plane allocation that fails, counted from 0 in the order they start,
 	// once (negative: none); a list that is given every plane allocated; the
 	// values a JVM flag is not let be set to; and how many of the plugin's
-	// allocations were looked at one by one (guarded by HeapFit.class)
+	// allocations were looked at one by one (guarded by HeapFit.class);
+	// roomForTests is the heap's room that allocations find (negative: the real one)
 	static volatile long heapForTests = -1;
 	static volatile int failAtForTests = -1;
+	static volatile long roomForTests = -1;
 	static volatile List<WeakReference<Object>> allocatedForTests = null;
 	static volatile Predicate<String> refusedForTests = null;
 	static long lookedAtForTests = 0;
@@ -106,6 +110,8 @@ public final class HeapFit {
 	private static final List<Claim> claims = new ArrayList<Claim>();
 	/** The claim of the image the calling thread opens, which its allocation of planes takes over. */
 	private static final ThreadLocal<Claim> CLAIM = new ThreadLocal<Claim>();
+	/** Whether the user waits for the planes the calling thread reads (see {@link #promptly}), or null. */
+	private static final ThreadLocal<Boolean> PROMPT = new ThreadLocal<Boolean>();
 	/** The plugin's allocations of planes not collected yet (guarded by HeapFit.class). */
 	private static final Set<Allocation> allocations = new HashSet<Allocation>();
 	/**
@@ -221,9 +227,17 @@ public final class HeapFit {
 
 	/** The heap an image's planes take: none for a virtual stack's, which are read as they are shown. */
 	static long heldBy(ImagePlus imp) {
-		int n = imp.getStackSize();
-		if (n > 1 && imp.getStack().isVirtual()) return 0;
-		return needed(n, (long) imp.getWidth() * imp.getHeight() * imp.getBytesPerPixel());
+		// (one still being read has claimed its heap; its stack would be waited for)
+		if (Opening.isRead(imp)) return 0;
+		try {
+			int n = imp.getStackSize();
+			if (n > 1 && imp.getStack().isVirtual()) return 0;
+			return needed(n, (long) imp.getWidth() * imp.getHeight() * imp.getBytesPerPixel());
+		}
+		catch (RuntimeException e) {
+			// (closed meanwhile, or another plugin's that fails: the image being opened has no part in it)
+			return 0;
+		}
 	}
 
 	/** The heap the images ImageJ has open take (in windows, or a macro's in batch mode). */
@@ -287,6 +301,7 @@ public final class HeapFit {
 		}
 		for (ImagePlus imp : images) {
 			try {
+				if (Opening.isRead(imp)) continue;
 				if (imp.getStackSize() > 1) {
 					ImageStack stack = imp.getStack();
 					if (stack.isVirtual()) continue;
@@ -314,7 +329,7 @@ public final class HeapFit {
 	 * comment), without a collection.
 	 */
 	static boolean fits(long planes, long planeBytes) {
-		return decide(planes, planeBytes, false, false) != null;
+		return decide(planes, planeBytes, 0, false, false) != null;
 	}
 
 	/**
@@ -330,6 +345,11 @@ public final class HeapFit {
 		for (ImagePlus imp : images()) {
 			if (free < 0) return true;
 			try {
+				if (Opening.isRead(imp)) {
+					// (its planes are there or claimed; its stack would be waited for)
+					free -= needed(imp.getStackSize(), (long) imp.getWidth() * imp.getHeight() * imp.getBytesPerPixel());
+					continue;
+				}
 				ImageStack stack = imp.getStack();
 				if (stack.isVirtual()) continue;
 				long arrays = 0;
@@ -352,17 +372,22 @@ public final class HeapFit {
 	 * it over), or null when they do not fit (see the class comment).
 	 */
 	static Claim claim(long planes, long planeBytes) {
-		return decide(planes, planeBytes, true, true);
+		return claim(planes, planeBytes, 0);
+	}
+
+	/** The same, with so many bytes of the heap beside the planes. */
+	static Claim claim(long planes, long planeBytes, long beside) {
+		return decide(planes, planeBytes, beside, true, true);
 	}
 
 	/** {@link #claim}, but null too where only a collection could tell: for who asks again with one. */
 	static Claim claimAtOnce(long planes, long planeBytes) {
-		return decide(planes, planeBytes, true, false);
+		return decide(planes, planeBytes, 0, true, false);
 	}
 
 	/** A claim (an empty one unless claim) when the planes fit; with collect, a collection may tell. */
-	private static Claim decide(long planes, long planeBytes, boolean claim, boolean collect) {
-		long need = needed(planes, planeBytes), room = need + headroom(planes, planeBytes);
+	private static Claim decide(long planes, long planeBytes, long beside, boolean claim, boolean collect) {
+		long need = needed(planes, planeBytes) + beside, room = need + headroom(planes, planeBytes);
 		// First with every plane the plugin allocated counted, then those of
 		// ImageJ's images counted once, then after a collection. The arrays made
 		// ahead for ImageJ's copies are in nobody's way: they go before the second
@@ -401,7 +426,9 @@ public final class HeapFit {
 
 	/** The heap neither ImageJ's open images nor those being opened take; garbage and what a script keeps count as free. */
 	static long room() {
-		long held = held();
+		long held = 0;
+		// (one shown while it is read takes all of its planes, whatever is left of its claim)
+		for (ImagePlus imp : images()) held += Opening.isRead(imp) ? Opening.unclaimed(imp) : heldBy(imp);
 		return heap() - held - claimed();
 	}
 
@@ -461,7 +488,7 @@ public final class HeapFit {
 	}
 
 	/** The planes of a virtual stack's block (free memory may lower it). */
-	static final int VIEW_PLANES = 16;
+	static final int VIEW_PLANES = ParallelVirtualStack.BLOCK_PLANES;
 	/**
 	 * The most planes a virtual stack made on this thread reads at once: the
 	 * opener of many images that do not all fit leaves each its share.
@@ -481,6 +508,13 @@ public final class HeapFit {
 
 		private Claim(long bytes) {
 			this.bytes = bytes;
+		}
+
+		/** What it claims now. */
+		long bytes() {
+			synchronized (HeapFit.class) {
+				return bytes;
+			}
 		}
 
 		/** Claims this much from now on. */
@@ -514,8 +548,8 @@ public final class HeapFit {
 		return sum;
 	}
 
-	/** Counts planes the plugin allocated no longer: a few that are dropped at once, which are no image's. */
-	static synchronized void forget(Object[] planes) {
+	/** Counts planes the plugin allocated no longer: a few that are dropped at once, which are no image's, or whose heap is counted as an image's already. */
+	public static synchronized void forget(Object[] planes) {
 		for (Allocation a : allocations) {
 			if (a.get() != planes[0]) continue;
 			remove(a);
@@ -552,6 +586,11 @@ public final class HeapFit {
 	/** Bytes as "8.4 GB", or "35 MB" under a GB. */
 	private static String size(long bytes) {
 		return bytes >= 1e9 ? String.format(Locale.ROOT, "%.1f GB", bytes / 1e9) : String.format(Locale.ROOT, "%.0f MB", bytes / 1e6);
+	}
+
+	/** An eighth of the heap: the most that planes kept beside an image's may take. */
+	static long eighth() {
+		return heap() / 8;
 	}
 
 	/** The most heap there is. */
@@ -848,8 +887,15 @@ public final class HeapFit {
 	 * or the reserve gone (the JVM freed it for a thread whose allocation would
 	 * have failed), stops the others as well. When it stops, every plane made
 	 * is dropped, for the next collection to give back to the rest of Fiji.
+	 * <p>
+	 * Planes that the thread's StopFlag leaves out are not made: their places
+	 * are null (never the first's, by which the allocation is known).
+	 * <p>
+	 * In {@link #promptly} no collection is asked for: near the heap's end
+	 * several planes do not fit, and a single one is made all the same.
 	 *
-	 * @throws DoesNotFit when the heap ran short: no plane is held any more
+	 * @throws DoesNotFit when the heap ran short, or the thread's StopFlag was
+	 * raised: no plane is held any more
 	 */
 	static <T> T[] planes(long z, long planeBytes, IntFunction<T[]> array, IntFunction<T> plane) {
 		final SoftReference<byte[]> canary;
@@ -876,16 +922,29 @@ public final class HeapFit {
 		// the JVM's heap lock, which the allocations take too)
 		final AtomicInteger lookAt = new AtomicInteger();
 		final AtomicBoolean ranShort = new AtomicBoolean();
+		final StopFlag stop = StopFlag.current();
+		if (stop != null) stop.planes(p, false);
+		final boolean prompt = isPrompt();
 		final int[] collections = { 0 };
 		final Object wall = new Object();
 		Runnable work = () -> {
 			while (!ranShort.get()) {
+				if (stop != null && stop.isRaised()) {
+					// (not ranShort(), which frees the reserve: other images' allocations would stop with it)
+					ranShort.set(true);
+					break;
+				}
 				int at = next.get();
 				if (at >= n || at < 0) break;
 				if (at >= lookAt.get()) {
 					long want = Math.min(run, n - at) * how.perPlane;
 					long room = room(unseenBefore[0] + unseenEach * at);
-					if (room < how.margin + want) {
+					if (prompt && n > 1 && room < how.margin + want) {
+						// (not ranShort(), as above)
+						ranShort.set(true);
+						break;
+					}
+					if (!prompt && room < how.margin + want) {
 						// Near the end of the heap: one core collects (twice at most)
 						// and the others wait for what it finds
 						boolean goOn = false;
@@ -893,19 +952,21 @@ public final class HeapFit {
 							if (!ranShort.get()) {
 								at = Math.min(n, next.get());
 								room = room(unseenBefore[0] + unseenEach * at);
-								goOn = room >= how.margin + want;
+								goOn = room >= how.margin + want - leftOut(stop, at, Math.min(n, at + run)) * how.perPlane;
 								if (!goOn && collections[0] < 2) {
 									collections[0]++;
 									collect();
 									unseenBefore[0] = unseen();
 									at = Math.min(n, next.get());
 									room = room(unseenBefore[0] + unseenEach * at);
-									goOn = room >= how.margin + (n - at) * how.perPlane;
+									goOn = room >= how.margin + (n - at - leftOut(stop, at, n)) * how.perPlane;
 								}
 							}
 						}
 						if (!goOn) {
-							ranShort(p, ranShort, canary);
+							// (stopped meanwhile: as above)
+							if (stop != null && stop.isRaised()) ranShort.set(true);
+							else ranShort(p, ranShort, canary);
 							break;
 						}
 					}
@@ -922,6 +983,7 @@ public final class HeapFit {
 							ranShort(p, ranShort, canary);
 							break;
 						}
+						if (stop != null && stop.leavesOut(i)) continue;
 						if (failAt >= 0 && started.getAndIncrement() == failAt) {
 							failAtForTests = -1;
 							throw new OutOfMemoryError("failed for tests");
@@ -931,7 +993,9 @@ public final class HeapFit {
 						p[i] = t;
 					}
 					catch (OutOfMemoryError e) {
-						ranShort(p, ranShort, canary);
+						// (in promptly not ranShort(), as above)
+						if (prompt) ranShort.set(true);
+						else ranShort(p, ranShort, canary);
 					}
 				}
 			}
@@ -941,7 +1005,11 @@ public final class HeapFit {
 			// With the heap full, Java can drop a core's work without running its
 			// catch ("failed reallocation of scalar replaced objects"): its planes are missing
 			for (int i = 0; i < n && !ranShort.get(); i++)
-				if (p[i] == null) ranShort(p, ranShort, canary);
+				if (p[i] == null && !(stop != null && stop.leavesOut(i))) {
+					// (stopped meanwhile, so that nothing is left out any more: as above)
+					if (stop != null && stop.isRaised()) ranShort.set(true);
+					else ranShort(p, ranShort, canary);
+				}
 		}
 		catch (OutOfMemoryError e) {
 			ranShort(p, ranShort, canary);
@@ -961,7 +1029,40 @@ public final class HeapFit {
 				if (c != null) c.bytes -= Math.min(c.bytes, need);
 			}
 		}
+		if (stop != null) stop.planes(p, true);
 		return p;
+	}
+
+	/**
+	 * What read gives, for a user who waits for a plane while an image is being
+	 * read. Its allocations ask for no collection: on Java 21 that waits until no
+	 * native of the other read holds an array, for up to two seconds. Where the
+	 * heap is short several planes do not fit, and a single one is allocated all
+	 * the same: the image's claim has room for it, so only garbage is in its way,
+	 * and of that the JVM frees enough by itself, in a tenth of a second: nearly
+	 * always; if not, the caller collects and tries again.
+	 */
+	static <T> T promptly(Supplier<T> read) {
+		PROMPT.set(true);
+		try {
+			return read.get();
+		}
+		finally {
+			PROMPT.remove();
+		}
+	}
+
+	/** Whether the calling thread is in {@link #promptly}. */
+	public static boolean isPrompt() {
+		return PROMPT.get() != null;
+	}
+
+	/** How many of the planes from (0-based) up to to the read leaves out. */
+	private static int leftOut(StopFlag stop, int from, int to) {
+		int left = 0;
+		for (int i = from; stop != null && i < to; i++)
+			if (stop.leavesOut(i)) left++;
+		return left;
 	}
 
 	/** Work given to a thread of the common pool, which need never begin it. */
@@ -1144,6 +1245,7 @@ public final class HeapFit {
 
 	/** The heap's room: its maximum less its use and less unseen, what Java 8 leaves out of the use. */
 	private static long room(long unseen) {
+		if (roomForTests >= 0) return roomForTests;
 		Runtime rt = Runtime.getRuntime();
 		return rt.maxMemory() - rt.totalMemory() + rt.freeMemory() - unseen;
 	}
@@ -1165,6 +1267,11 @@ public final class HeapFit {
 	private static synchronized SoftReference<byte[]> reserve() {
 		if (reserve.get() == null) reserve = new SoftReference<byte[]>(new byte[(int) reserveBytes() - 64]);
 		return reserve;
+	}
+
+	/** For tests: the reserve every allocation looks at, or null if one has freed it. */
+	static synchronized Object reserveForTests() {
+		return reserve.get();
 	}
 
 	// --- The JVM ---

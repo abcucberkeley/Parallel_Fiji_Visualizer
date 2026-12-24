@@ -483,14 +483,19 @@ jobjectArray slicesToJavaWith(JNIEnv* env, uint64_t sliceElems, uint64_t nSlices
 // elements, by fill(dst, k0, count), which must write planes idx[k0..k0+count)
 // to dst[0..count). Pinned a batch at a time like slicesToJavaWith, the batch
 // from k0 holding batch(k0) planes (at least one, at most maxBatchPlanes; the
-// overload below pins about 256 MB at a time). Returns false, with a Java
-// exception pending, if a plane is missing or the wrong size.
-template <typename T, typename Fill, typename Batch>
-bool fillJavaPlanes(JNIEnv* env, jobjectArray dest, uint64_t sliceElems, const uint64_t* idx, uint64_t n, Fill fill, Batch batch) {
+// overload below pins about 256 MB at a time). Before each batch, stop (see
+// stop_flag.h) says whether the read is to end, which it does with a Java
+// exception pending and false returned; so do a plane of the wrong size and one
+// that is missing (null). But if stop has planes left out, that is what null
+// means, and fill gets a null pointer for the plane. A batch asks for each
+// plane once: one that is taken away meanwhile is filled to the batch's end.
+template <typename T, typename Fill, typename Batch, typename Stop>
+bool fillJavaPlanes(JNIEnv* env, jobjectArray dest, uint64_t sliceElems, const uint64_t* idx, uint64_t n, const Stop& stop, Fill fill, Batch batch) {
 	using Traits = JniArrayTraits<T>;
 	std::vector<typename Traits::ArrayType> arrays;
 	std::vector<T*> dst;
 	for (uint64_t k0 = 0, k1; k0 < n; k0 = k1) {
+		if (stop.ends(env)) return false;
 		uint64_t perBatch = batch(k0);
 		if (perBatch < 1) perBatch = 1;
 		if (perBatch > maxBatchPlanes) perBatch = maxBatchPlanes;
@@ -499,6 +504,10 @@ bool fillJavaPlanes(JNIEnv* env, jobjectArray dest, uint64_t sliceElems, const u
 		if (env->EnsureLocalCapacity((jint)(k1 - k0) + 4) < 0) return false;
 		for (uint64_t k = k0; k < k1; k++) {
 			typename Traits::ArrayType slice = (typename Traits::ArrayType)env->GetObjectArrayElement(dest, (jsize)idx[k]);
+			if (slice == nullptr && stop.leavesOut()) {
+				arrays.push_back(nullptr);
+				continue;
+			}
 			if (slice == nullptr || (uint64_t)env->GetArrayLength(slice) != sliceElems) {
 				if (slice != nullptr) env->DeleteLocalRef(slice);
 				for (auto a : arrays) env->DeleteLocalRef(a);
@@ -508,25 +517,31 @@ bool fillJavaPlanes(JNIEnv* env, jobjectArray dest, uint64_t sliceElems, const u
 			arrays.push_back(slice);
 		}
 		for (size_t j = 0; j < arrays.size(); j++) {
+			if (arrays[j] == nullptr) {
+				dst.push_back(nullptr);
+				continue;
+			}
 			void* p = env->GetPrimitiveArrayCritical(arrays[j], nullptr);
 			if (p == nullptr) {
-				for (size_t i = 0; i < dst.size(); i++) env->ReleasePrimitiveArrayCritical(arrays[i], dst[i], 0);
+				for (size_t i = 0; i < dst.size(); i++)
+					if (dst[i] != nullptr) env->ReleasePrimitiveArrayCritical(arrays[i], dst[i], 0);
 				for (auto a : arrays) env->DeleteLocalRef(a);
 				return false;
 			}
 			dst.push_back((T*)p);
 		}
 		fill(dst.data(), k0, (uint64_t)dst.size());
-		for (size_t j = 0; j < dst.size(); j++) env->ReleasePrimitiveArrayCritical(arrays[j], dst[j], 0);
+		for (size_t j = 0; j < dst.size(); j++)
+			if (dst[j] != nullptr) env->ReleasePrimitiveArrayCritical(arrays[j], dst[j], 0);
 		for (auto a : arrays) env->DeleteLocalRef(a);
 	}
 	return true;
 }
 
-template <typename T, typename Fill>
-bool fillJavaPlanes(JNIEnv* env, jobjectArray dest, uint64_t sliceElems, const uint64_t* idx, uint64_t n, Fill fill) {
+template <typename T, typename Fill, typename Stop>
+bool fillJavaPlanes(JNIEnv* env, jobjectArray dest, uint64_t sliceElems, const uint64_t* idx, uint64_t n, const Stop& stop, Fill fill) {
 	const uint64_t perBatch = planesPerBatch(sliceElems * sizeof(T));
-	return fillJavaPlanes<T>(env, dest, sliceElems, idx, n, fill, [perBatch](uint64_t) { return perBatch; });
+	return fillJavaPlanes<T>(env, dest, sliceElems, idx, n, stop, fill, [perBatch](uint64_t) { return perBatch; });
 }
 
 // Build a T[nSlices][sliceElems] Java array from a native buffer holding the
@@ -586,14 +601,92 @@ struct HalfToFloat {
 template <typename Conv, typename S, typename D> struct PlainCopy { static const bool value = false; };
 template <typename T> struct PlainCopy<Cast<T, T>, T, T> { static const bool value = true; };
 
+// The side of the blocks that turnBlock turns, for elements of so many bytes: 0
+// for those it is not for
+constexpr int turnedSide(size_t bytes) { return bytes <= 2 ? 8 : bytes == 4 ? 4 : 0; }
+
+// Turns K x K elements (K = turnedSide(sizeof(U))): the columns at s, ss apart,
+// into rows at d, ds apart. Element i of the block, counted down the columns,
+// goes to place i / K + i % K * K: its index's bits rotated by half their
+// number, which is log2(K) times a perfect shuffle of the whole block (its
+// first half and its second half, an element of each in turn). One vector
+// instruction does that for two registers. (PFV_NO_TURN_VECTORS: for tests)
+#if defined(__GNUC__) && !defined(__clang__) && !defined(PFV_NO_TURN_VECTORS)
+template <typename U> inline void turnBlock(const U* s, uint64_t ss, U* d, uint64_t ds) {
+	typedef U V __attribute__((vector_size(16)));
+	const int K = turnedSide(sizeof(U)), inOne = 16 / (int)sizeof(U), n = K * K / inOne;
+	const size_t side = K * sizeof(U); // 16 bytes, or 8 for bytes
+	V a[8], b[8], low, high;
+	for (int i = 0; i < inOne; i++) {
+		low[i] = (U)(i / 2 + i % 2 * inOne);
+		high[i] = (U)(inOne / 2 + i / 2 + i % 2 * inOne);
+	}
+	for (int i = 0; i < K; i++) memcpy((char*)a + i * side, s + i * ss, side);
+	for (int shuffled = 1; shuffled < K; shuffled *= 2) {
+		for (int i = 0; i < n / 2; i++) {
+			b[2 * i] = __builtin_shuffle(a[i], a[i + n / 2], low);
+			b[2 * i + 1] = __builtin_shuffle(a[i], a[i + n / 2], high);
+		}
+		for (int i = 0; i < n; i++) a[i] = b[i];
+	}
+	for (int i = 0; i < K; i++) memcpy(d + i * ds, (const char*)a + i * side, side);
+}
+#else
+template <typename U> inline void turnBlock(const U* s, uint64_t ss, U* d, uint64_t ds) {
+	const int K = turnedSide(sizeof(U));
+	for (int y = 0; y < K; y++)
+		for (int x = 0; x < K; x++) memcpy(d + y * ds + x, s + y + x * ss, sizeof(U));
+}
+#endif
+
+template <size_t bytes> struct UnsignedOf { typedef uint64_t type; };
+template <> struct UnsignedOf<1> { typedef uint8_t type; };
+template <> struct UnsignedOf<2> { typedef uint16_t type; };
+template <> struct UnsignedOf<4> { typedef uint32_t type; };
+
+// r[x + y * row] = conv(s[y + x * sx]) for the w x h elements of a tile: a block
+// at a time (see turnBlock), what is left over at its edges one by one.
+// Elements that are converted are turned first.
+template <typename S, typename D, typename Conv>
+inline void turnTile(const S* s, uint64_t sx, D* d, uint64_t row, uint64_t w, uint64_t h, Conv conv) {
+	typedef typename UnsignedOf<sizeof(S)>::type U;
+	const uint64_t K = turnedSide(sizeof(S)), wide = K > 0 ? w / K * K : 0, high = K > 0 ? h / K * K : 0;
+	for (uint64_t y = 0; y < high; y += K)
+		for (uint64_t x = 0; x < wide; x += K) {
+			const U* from = (const U*)(s + y + x * sx);
+			D* to = d + y * row + x;
+			if (PlainCopy<Conv, S, D>::value) {
+				turnBlock<U>(from, sx, (U*)to, row);
+				continue;
+			}
+			S turned[64];
+			turnBlock<U>(from, sx, (U*)turned, K);
+			for (uint64_t j = 0; j < K; j++)
+				for (uint64_t i = 0; i < K; i++) to[j * row + i] = conv(turned[j * K + i]);
+		}
+	for (uint64_t y = 0; y < h; y++)
+		for (uint64_t x = y < high ? wide : 0; x < w; x++) d[y * row + x] = conv(s[y + x * sx]);
+}
+
 // Fill dst[0..count) with planes [first, first + count) of src laid out as L,
 // converting every element with conv: straight into Java's (pinned) arrays,
 // with no intermediate copy of the image. Contiguous planes go in blocks;
 // rectangles whose rows are contiguous in src row by row; the others in 64x64
 // tiles, which keep the reads of transposed planes (MATLAB's (y, x) layout,
-// sx = h) in cache. Fills of up to 1 MB stay on one thread (see copyPlanes).
+// sx = h) in cache, and those planes in blocks of 8x8 or 4x4 elements within
+// the tiles (turnTile). Fills of up to 1 MB stay on one thread (see copyPlanes).
+// Planes left out (null) are dropped first, so that the threads share the rest.
 template <typename S, typename D, typename Conv>
-void fillPlanes(D* const* dst, uint64_t first, uint64_t count, const S* src, const PlaneLayout& L, Conv conv) {
+void fillPlanes(D* const* all, uint64_t first, uint64_t planes, const S* src, const PlaneLayout& L, Conv conv) {
+	std::vector<D*> dst;
+	std::vector<uint64_t> base;
+	for (uint64_t p = 0; p < planes; p++)
+		if (all[p] != nullptr) {
+			dst.push_back(all[p]);
+			base.push_back(L.base[first + p]);
+		}
+	const uint64_t count = dst.size();
+	if (count == 0) return;
 	const uint64_t n = L.w * L.h, row = L.row(), at = L.offset();
 	const bool parallel = count * n * sizeof(D) > (1u << 20);
 	const bool plain = PlainCopy<Conv, S, D>::value;
@@ -602,7 +695,7 @@ void fillPlanes(D* const* dst, uint64_t first, uint64_t count, const S* src, con
 		std::vector<const void*> from(count);
 		std::vector<void*> to(count);
 		for (uint64_t p = 0; p < count; p++) {
-			from[p] = src + L.base[first + p];
+			from[p] = src + base[p];
 			to[p] = dst[p] + at;
 		}
 		copyPlanes(to.data(), from.data(), (int64_t)count, n * sizeof(D));
@@ -614,7 +707,7 @@ void fillPlanes(D* const* dst, uint64_t first, uint64_t count, const S* src, con
 		#pragma omp parallel for schedule(static) if(parallel)
 		for (int64_t k = 0; k < total; k++) {
 			const uint64_t p = (uint64_t)k / per, i0 = ((uint64_t)k % per) * block, i1 = i0 + block < n ? i0 + block : n;
-			const S* s = src + L.base[first + p];
+			const S* s = src + base[p];
 			D* d = dst[p] + at;
 			for (uint64_t i = i0; i < i1; i++) d[i] = conv(s[i]);
 		}
@@ -626,7 +719,7 @@ void fillPlanes(D* const* dst, uint64_t first, uint64_t count, const S* src, con
 		#pragma omp parallel for schedule(static) if(parallel)
 		for (int64_t k = 0; k < total; k++) {
 			const uint64_t p = (uint64_t)k / rowTiles, y0 = ((uint64_t)k % rowTiles) * B, y1 = y0 + B < L.h ? y0 + B : L.h;
-			const S* s = src + L.base[first + p];
+			const S* s = src + base[p];
 			D* d = dst[p] + at;
 			for (uint64_t y = y0; y < y1; y++) {
 				D* r = d + y * row;
@@ -640,10 +733,14 @@ void fillPlanes(D* const* dst, uint64_t first, uint64_t count, const S* src, con
 	#pragma omp parallel for schedule(static) if(parallel)
 	for (int64_t k = 0; k < total; k++) {
 		const uint64_t p = (uint64_t)k / rowTiles, y0 = ((uint64_t)k % rowTiles) * B, y1 = y0 + B < L.h ? y0 + B : L.h;
-		const S* s = src + L.base[first + p];
+		const S* s = src + base[p];
 		D* d = dst[p] + at;
 		for (uint64_t x0 = 0; x0 < L.w; x0 += B) {
 			const uint64_t x1 = x0 + B < L.w ? x0 + B : L.w;
+			if (L.sy == 1 && turnedSide(sizeof(S)) > 0) {
+				turnTile(s + y0 + x0 * L.sx, L.sx, d + y0 * row + x0, row, x1 - x0, y1 - y0, conv);
+				continue;
+			}
 			for (uint64_t y = y0; y < y1; y++) {
 				D* r = d + y * row;
 				const S* sr = s + y * L.sy;

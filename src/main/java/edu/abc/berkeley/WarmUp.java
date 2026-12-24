@@ -47,9 +47,9 @@ final class WarmUp {
 		try {
 			// (a file's description would be shown in the Log)
 			if (IJ.debugMode || ran.getAndSet(true)) return;
-			for (Class<?> c : new Class<?>[] { ParallelFolderOpener.class, ImagePlus.class }) Class.forName(c.getName());
+			for (Class<?> c : new Class<?>[] { ParallelFolderOpener.class, ImagePlus.class, Opening.class }) Class.forName(c.getName());
 			// Loaded only: some look up ImageJ's settings when they are first used
-			for (String c : new String[] { "ij.CompositeImage", "ij.ParallelVirtualStack", "ij.VirtualStack", "edu.abc.berkeley.FolderPlanes", "ij.gui.Overlay", "ij.gui.Roi", "ij.measure.Calibration",
+			for (String c : new String[] { "ij.CompositeImage", "ij.ParallelVirtualStack", "ij.VirtualStack", "edu.abc.berkeley.FolderPlanes", "edu.abc.berkeley.EarlyFolder", "ij.gui.Overlay", "ij.gui.Roi", "ij.measure.Calibration",
 				"ij.plugin.FileInfoVirtualStack", "ij.plugin.HyperStackConverter", "ij.plugin.frame.Recorder", "ij.util.DicomTools" })
 				Class.forName(c, false, WarmUp.class.getClassLoader());
 			names();

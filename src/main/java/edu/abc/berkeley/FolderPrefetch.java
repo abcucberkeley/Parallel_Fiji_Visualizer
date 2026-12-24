@@ -84,6 +84,8 @@ public final class FolderPrefetch implements AutoCloseable {
 	private final boolean[] ours;
 	/** A TIFF of them that the opener has described, or null. */
 	private final TiffImage described;
+	/** What {@link FolderPlanes} knows of the files, once it does, or null: they need not be described again. */
+	volatile FolderPlanes known;
 	/** The files of a text list, or dropped ones, not of a folder. */
 	private final boolean list;
 	/** Files dropped together: they may be taken in any order (see {@link #next}). */
@@ -1070,7 +1072,12 @@ public final class FolderPrefetch implements AutoCloseable {
 			WarmUp.read(paths[i]);
 			return null;
 		}
-		if (!dropped) return PRT.isTiff(paths[i]) ? new PRT(paths[i], false, described).getImp() : new PRZ(paths[i], false).getImp();
+		if (!dropped) {
+			if (!PRT.isTiff(paths[i])) return new PRZ(paths[i], false).getImp();
+			FolderPlanes folder = known;
+			TiffImage tiff = folder != null ? folder.tiff(i, paths[i]) : null;
+			return (tiff != null ? PRT.open(paths[i], tiff) : new PRT(paths[i], false, described)).getImp();
+		}
 		HeapFit.BLOCK_PLANES.set(viewPlanes);
 		try {
 			if (isFull(i)) throw new HeapFit.DoesNotFit("The heap is full: no plane of the image fits");
@@ -1078,7 +1085,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			// A compressed file's size does not tell how big its image is: a reader
 			// opens one much bigger than those before it with every core, as if it
 			// had been dropped alone
-			return new PRT(paths[i], false, null, tiff -> {
+			return PRT.open(paths[i], tiff -> {
 				if (Thread.currentThread() instanceof Reader && tiff.planeBytes() > Math.max(biggest(size, dropped), imageHeap)) ParallelReadNative.limitThreads(everyCore);
 			}).getImp();
 		}
