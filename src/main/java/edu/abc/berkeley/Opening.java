@@ -882,7 +882,7 @@ final class Opening implements ProgressEstimator.Follower {
 
 		@Override
 		public void updatePosition(int c, int z, int t) {
-			if (!Steps.notesAhead(steps, c, z, t)) super.updatePosition(c, z, t);
+			if (!Steps.notesAhead(steps, c, z, t) && !Steps.notesShown(steps)) super.updatePosition(c, z, t);
 		}
 
 		@Override
@@ -1057,7 +1057,7 @@ final class Opening implements ProgressEstimator.Follower {
 
 		@Override
 		public void updatePosition(int c, int z, int t) {
-			if (!Steps.notesAhead(steps, c, z, t)) super.updatePosition(c, z, t);
+			if (!Steps.notesAhead(steps, c, z, t) && !Steps.notesShown(steps)) super.updatePosition(c, z, t);
 		}
 
 		@Override
@@ -1431,6 +1431,21 @@ final class Opening implements ProgressEstimator.Follower {
 			// that and its "slice = 0", which loses the movement. A plain stack's z counts all slices)
 			if (slider) s.noted = s.imp.isDisplayedHyperStack() ? n : z;
 			return elsewhere;
+		}
+
+		/**
+		 * Notes channel, slice and frame of a plain stack that a script has moved:
+		 * those of the slice shown. (ImageJ's setPosition notes its own after its
+		 * step, without the image's lock: another step can have come in between.)
+		 */
+		static boolean notesShown(Steps s) {
+			if (s == null || !s.hasPosition() || s.imp.isDisplayedHyperStack() || window() != null) return false;
+			synchronized (s.imp) {
+				Shown shown = (Shown) s.imp;
+				if (!s.isIn(shown.shown())) return false;
+				shown.at(s.imp.convertIndexToPosition(shown.shown()));
+				return true;
+			}
 		}
 
 		/**

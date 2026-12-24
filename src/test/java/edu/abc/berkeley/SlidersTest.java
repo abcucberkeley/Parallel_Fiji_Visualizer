@@ -184,6 +184,30 @@ public class SlidersTest {
 		}
 	}
 
+	/** ImageJ's setPosition notes channel, slice and frame after its step, without the lock. If another step has come in between, those of a plain stack are that one's. */
+	@Test
+	public void aStepOvertakesASetPosition() throws Exception {
+		assumeTrue("(see FailedStepTest)", GraphicsEnvironment.isHeadless() && IJ.getInstance() == null);
+		try {
+			StackWindow[] window = { null };
+			HeldOpening o = new HeldOpening(files(tmp.getRoot())[1], null, i -> window[0] = Round.shown(i));
+			for (boolean read : new boolean[] { false, true }) {
+				if (read) o.go();
+				assertEquals("slice 17, position 17", HeldOpening.within(HeldOpening.later(() -> {
+					o.imp.setSlice(25);
+					o.imp.setPosition(1, 17, 1);
+					o.imp.updatePosition(1, 25, 1); // (the end of a setPosition(1, 25, 1) that begins with the first line)
+					return "slice " + o.imp.getCurrentSlice() + ", position " + o.imp.getSlice();
+				}), 20000));
+			}
+			o.close();
+			FailedStepTest.end(window[0]);
+		}
+		finally {
+			HeldOpening.asOutsideTests();
+		}
+	}
+
 	/** For long runs: a folder, "ours" or "ImageJ" (alone, over a slow virtual stack), seconds, the first seed, the longest wait for a plane in ms, and "commands" for those in place of the wheel and scripts. */
 	public static void main(String[] args) throws Exception {
 		FailedStepTest.keys();
