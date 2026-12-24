@@ -1,0 +1,132 @@
+package edu.abc.berkeley;
+
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+import ij.IJ;
+import ij.ImagePlus;
+import ij.plugin.ParallelFolderOpener;
+
+/**
+ * Opens what was dropped on the plugin's window. TIFFs and Zarrs dropped
+ * together, unless they are big, are read several at a time by a few readers
+ * ({@link FolderPrefetch#startDropped}), as those of a text list are: with a
+ * thread for each, none of 200 could be seen before all were read. Each image
+ * is shown once it is read, in the order dropped unless a file before it takes
+ * longer. Every item is opened by itself: one that fails says so in a dialog
+ * of its own, and the others open.
+ */
+final class Dropped {
+
+	private Dropped() {
+	}
+
+	/** Opens the files and folders on threads of their own, and returns at once. */
+	static void open(List<File> files) {
+		if (files.size() == 1) open(files.get(0));
+		// (the storage is asked for each of them, which may take long on a network drive)
+		else Background.run("PFV open", () -> openAll(files));
+	}
+
+	/** Opens a single item, on a thread of its own, unless it is none for the plugin: then a line in the Log says so. */
+	private static void open(File file) {
+		String unsuitable = unsuitable(file);
+		if (unsuitable != null) IJ.log(unsuitable);
+		else if (isImage(file)) openAlone(file.getPath());
+		else openFolder(file.getPath());
+	}
+
+	private static void openAll(List<File> files) {
+		int n = files.size();
+		String[] unsuitable = new String[n];
+		boolean[] image = new boolean[n];
+		RuntimeException[] failed = new RuntimeException[n];
+		FolderPrefetch.lookUp(n, i -> {
+			try {
+				unsuitable[i] = unsuitable(files.get(i));
+				image[i] = unsuitable[i] == null && isImage(files.get(i));
+			}
+			catch (RuntimeException e) {
+				failed[i] = e;
+			}
+		});
+		List<String> images = new ArrayList<String>();
+		for (int i = 0; i < n; i++) {
+			if (failed[i] != null) fail(failed[i]);
+			else if (unsuitable[i] != null) IJ.log(unsuitable[i]);
+			else if (image[i]) images.add(files.get(i).getPath());
+			else openFolder(files.get(i).getPath());
+		}
+		openTogether(images.toArray(new String[0]));
+	}
+
+	private static void openTogether(String[] paths) {
+		FolderPrefetch ahead = FolderPrefetch.startDropped(paths);
+		int together = 0;
+		for (int i = 0; i < paths.length; i++) {
+			if (ahead != null && ahead.handles(i)) together++;
+			else openAlone(paths[i]);
+		}
+		if (ahead == null) return;
+		ProgressEstimator.beginBatch(together);
+		try {
+			for (int k = 1; k <= together; k++) {
+				ProgressEstimator.batchItem(k);
+				try {
+					ahead.take(ahead.next()).show();
+				}
+				catch (RuntimeException | Error e) {
+					fail(e);
+				}
+			}
+		}
+		finally {
+			ahead.close();
+			ProgressEstimator.endBatch();
+		}
+	}
+
+	/** Shows a failure as Background does: on a thread of its own, as the dialog waits for the user and the files after this one do not. */
+	private static void fail(Throwable e) {
+		Background.run("PFV open", () -> {
+			if (e instanceof Error) throw (Error) e;
+			throw (RuntimeException) e;
+		});
+	}
+
+	/** Opens a TIFF or Zarr on a thread of its own. */
+	private static void openAlone(String path) {
+		Background.run("PFV open", () -> {
+			if (new File(path).isDirectory()) new PRZ(path);
+			else new PRT(path);
+		});
+	}
+
+	/** Opens a folder of images as one, after its dialog. */
+	private static void openFolder(String path) {
+		Background.run("PFV open", () -> {
+			ImagePlus nStack = ParallelFolderOpener.open(null, path);
+			if (nStack != null) nStack.show();
+		});
+	}
+
+	/** The Log's line for an item that is not opened, or null. */
+	private static String unsuitable(File file) {
+		String path = file.getPath();
+		if (!Files.isReadable(Paths.get(path)))
+			return "Permission Denied for " + (file.isDirectory() ? "folder" : "file") + ":\"" + path + "\". Please check your permissions.";
+		if (file.isDirectory()) return null;
+		// (in any case: Windows gives paths longer than 256 characters short names like X~1.TIF)
+		if (!PRT.isTiff(path)) return path + " is not a TIFF file (.tif or .tiff) or a Zarr folder.";
+		return file.isFile() ? null : path + " is not a file.";
+	}
+
+	/** Whether a suitable item is a TIFF or a Zarr: a folder is one by its metadata, whatever its name, and one named .zarr without any gets PRZ's message saying so. */
+	private static boolean isImage(File file) {
+		return !file.isDirectory() || ZarrMetadata.isZarr(file) || file.getPath().toLowerCase(Locale.ROOT).endsWith(".zarr");
+	}
+}

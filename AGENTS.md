@@ -69,13 +69,13 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 - **The window:** drop a TIFF file (`.tif`, `.tiff`, any case), a Zarr folder (it holds `.zarray`, `zarr.json`
   or `.zgroup`, or is named `.zarr`) or a folder of images (one stack by `ParallelFolderOpener`, after its dialog).
   Buttons: Save as Tiff and Save as Zarr save the current image in the background; Import from Text List
-  opens the files and Zarr folders a text file lists, one a line. "Zarr axis order" sets the order
+  opens what a text file lists, one path a line. "Zarr axis order" sets the order
   of unnamed Zarr axes.
 - **Macros** can only open the window (`run(...)` above) and set the axis order:
   `call("ij.Prefs.set", "pfv.zarrAxisOrder", "tzyxc");` (under `--headless`,
   for that run only); not open or save a given path.
-- **Scripts** (Groovy, Jython and the like in Fiji, also under `--headless`) can call the readers in the
-  package `edu.abc.berkeley`: `new PRT(path, false).getImp()` opens a TIFF (as `pfv_check.groovy` above) and
+- **Scripts** (Groovy, Jython and the like, also under `--headless`) can call the readers in `edu.abc.berkeley`:
+  `new PRT(path, false).getImp()` opens a TIFF (as `pfv_check.groovy` above) and
   `new PRZ(path, false).getImp()` a Zarr folder; `true` also shows the image;
   `ij.plugin.ParallelFolderOpener.open(path, null)` a folder. Saving is only through the window.
 - `PRZ(path, startX, startY, startZ, endX, endY, endZ, show)` reads a window: X is the rows (y) and Y the
@@ -94,7 +94,7 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 | `pfv.zarrAxisOrder` | ImageJ preference: axis orders for unnamed Zarr arrays, e.g. `yxz, tzyxc`; default `Auto` (guess) |
 | `-Dpfv.tiffReadAhead=false` | no reading ahead of large TIFFs (default: on) |
 | `-Dpfv.forceVirtual=true` | every image but a folder's opens as a virtual stack |
-| `-Dpfv.folderReaders=<n>` | files of a folder or list read at once (default: by size and count; 1: none ahead) |
+| `-Dpfv.folderReaders=<n>` | files of a folder, list or drop read at once (default: by size and count; 1: none ahead) |
 | `-Dpfv.natives.dir=<folder>` | load the native libraries from that folder instead of the jar |
 | `-Dpfv.requireNatives=true` | tests that need the natives fail instead of skipping when they cannot load; `-Pnative` sets it |
 | `-Dnative.build.dir=<folder>` | Maven property: where the CMake build tree goes (default `target/native-build`) |
@@ -112,18 +112,20 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
   is cores ÷ readers, at least 1, whatever `OMP_NUM_THREADS` says.
 - A text list's files are read so too (no limit by 8), after the first two, and shown in the list's order; one at a
   time while they are big, once the heap is nearly full, and while ImageJ has a global calibration.
+- So are 3 or more TIFFs and Zarrs dropped together (`Dropped`), from the first on; each is shown once read, in the
+  order dropped unless one takes long. Those over 256 MB or 1/32 of the heap or much bigger than the others, and all
+  under a global calibration, get a thread each.
 - An image that does not fit in Fiji's memory, or runs out of it while being read, opens as a virtual stack,
-  read a block of planes at a time.
-- A virtual stack reads blocks along the axis its planes are asked for in (z, time, or the channels shown together)
-  and keeps the last ones: at most three blocks of 16 planes (fewer for large planes), or, for channels shown
-  together, two blocks of up to 8 channels and slice 1's, within an eighth of Fiji's memory, if that is more.
+  read in blocks of planes.
+- A virtual stack reads blocks along the axis its planes are asked for in (z, time, or channels shown together) and
+  keeps the last ones: at most three of 16 planes (fewer for large planes), or, for channels shown together, two of
+  up to 8 channels and slice 1's, within an eighth of the heap, if that is more.
   Where a TIFF's directories lie is looked up once, until its file changes.
-- To make room for an image the plugin may run a Java collection. With G1 it keeps the heap at its size (the JVM flag
-  `MaxHeapFreeRatio` is 100 meanwhile, then what it was), so closed images' memory serves the next.
+- To make room for an image the plugin may run a Java collection. With G1 it keeps the heap at its size (the flag
+  `MaxHeapFreeRatio` is 100 meanwhile), so closed images' memory serves the next.
 - A save holds a run of planes, not a copy of the image: about 1 GB (TIFF) to 5 GB (Zarr) beside Fiji's
-  memory; a Zarr save holds at least 256 planes, about 17 GB for planes of 8192 × 4096 16-bit pixels.
-  Saving a virtual stack as TIFF reads the next run while one is written: 2 GB, only if that is free beside all
-  the heap may still grow by (or else runs of half the size).
+  memory; a Zarr save holds at least 256 planes, about 17 GB for planes of 8192 × 4096 16-bit pixels. Saving a
+  virtual stack as TIFF reads the next run while one is written: 2 GB, or half of it if that is not free.
 - Once the window is open, a thread unpacks the natives to a temporary folder (else the first use does), reads
   a tiny TIFF there (`WarmUp`) and readies `FastDrawing`: images (not RGB) opened later, of 131,072 pixels a
   plane or more, are drawn by every core, as ImageJ would.
@@ -135,7 +137,7 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
 
 - RGB images, and images from ImageJ's TIFFs, are saved as ImageJ's own writer saves them (byte for byte;
   `ImageJTiffWriter`, or ImageJ's `FileSaver` under 512 MB), and RGB cannot be saved as Zarr. Complex Zarr arrays do not open.
-- Saves write under a temporary name next to the chosen one and rename it when complete, except: ImageJ's
+- Saves write under a temporary name next to the chosen one and rename it when complete, but ImageJ's
   format (above) goes straight to the chosen file, and Save as Zarr into a folder that is not empty
   writes in place, so a failed save leaves it partly overwritten. Both refuse a virtual stack's own source.
 - A missing or unloadable native library raises `UnsatisfiedLinkError` with what was looked for and where.
@@ -163,7 +165,7 @@ Generated by the build, never edited: `target/generated-jni-headers` (JNI header
 
 Needs JDK 16 or newer (CI uses 21), Maven, CMake 3.18 or newer, a C++ compiler with OpenMP, and network on
 the first native build (it downloads the pinned cpp-tiff and cpp-zarr releases and their dependencies).
-Compilers as CI uses them: GCC on Linux; MinGW-w64 GCC 12.2 on Windows (with `CMAKE_GENERATOR` set to
+Compilers as CI uses them: GCC on Linux; MinGW-w64 GCC 12.2 on Windows (`CMAKE_GENERATOR`:
 `MinGW Makefiles`); Homebrew `gcc@13` on macOS (`CC=gcc-13 CXX=g++-13`; Apple clang has no OpenMP).
 
 ```sh
@@ -172,11 +174,10 @@ mvn -B -ntp clean package        # Java only: a jar without natives; tests that 
 mvn process-classes -Pnative     # natives only, for IDE runs (after mvn clean, run it again)
 ```
 
-- Costs on 24 cores: the first `-Pnative` build 224 s (empty Maven repository), a repeat 166 to 181 s (nearly all
-  tests), the Java-only build 47 s; largest process 1.5 to 1.6 GB; `target` about 200 MB, the Maven repository 70 MB.
+- Costs on 24 cores: the first `-Pnative` build 224 s, a repeat 166 to 181 s (nearly all tests), the Java-only
+  build 47 s; largest process 1.6 GB; `target` about 200 MB, the Maven repository 70 MB.
 - `mvn clean` also deletes the native build tree (`target/native-build`): the next `-Pnative` build fetches
-  and builds the dependencies again. Without `clean`, a Java-only `package` reuses natives staged before.
-- The native build takes every core it can.
+  and builds the dependencies again, with every core. Without `clean`, a Java-only `package` reuses staged natives.
 
 ### Test
 
@@ -187,18 +188,17 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 ```
 
 - A pass is `BUILD SUCCESS` with no failures or errors (some tests skip on other systems). Before a commit the
-  suite passes with `-Pnative`. There is no linter or formatter: follow the surrounding code.
-- The suite needs no display; unset `DISPLAY` when running remotely (an unreachable X server fails tests).
-- Without `-Pnative` the Java-only tests run and those that need the natives skip (170 run, 71 of them skipped,
-  on Linux); `-Dpfv.requireNatives=true` makes the latter fail instead.
+  suite passes with `-Pnative`. No linter or formatter: follow the surrounding code.
+- The suite needs no display; unset `DISPLAY` remotely (an unreachable X server fails tests).
+- Without `-Pnative` the tests that need the natives skip (171 run, 72 of them skipped, on Linux); `-Dpfv.requireNatives=true` makes them fail instead.
 - CI checks the staged natives after zipping them: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
-  then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (the others, with their arguments: `tests.yml`).
+  then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (the others: `tests.yml`).
 
 ### Tests that CI does not run
 
 | Tests | Need | Run |
 |---|---|---|
-| the plugin in Fiji: window, drag and drop, buttons, menu | a desktop, Fiji, a person | install the built jar; open and save a TIFF and a Zarr |
+| the plugin in Fiji: window, drag and drop, buttons, menu | a desktop, Fiji, a person | install the built jar; open (several at once too) and save a TIFF and a Zarr |
 | ImageJ TIFFs over 4 GB (two files of 4.6 GB at a time) | 10 GB in the temporary folder | `mvn -B -ntp package -Pnative -Dpfv.testBigFiles=true` |
 | Fiji's Java 8 at run time | Fiji with Java 8 (CI tests on Java 21) | `pfv_check.groovy` in it; `PackagingTest` checks only class file versions |
 | a release's jar (all three systems' natives) | the GitHub release asset or the update site's jar | `python3 .github/scripts/check_macho.py --max-minos 13.0 <jar>`, `python3 .github/scripts/check_natives_zstd.py <jar>` |
@@ -208,7 +208,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - `.github/workflows/tests.yml`: every push except those that change only `.md` files, and by hand. Builds the
   natives and runs the suite on ubuntu-24.04, windows-2025 and macos-15, checks the natives (build paths,
   zstd, OpenMP symbol versions, Mach-O load commands), then runs the tests on macos-26 with macOS 15's
-  natives. Runs take 9 to 13 minutes with the dependency builds cached. It publishes nothing.
+  natives. Runs take 9 to 13 minutes (dependencies cached). It publishes nothing.
 - `.github/workflows/agents-md.yml`: every push, Markdown-only ones included, and by hand: this file's check.
 
 ### Conventions
