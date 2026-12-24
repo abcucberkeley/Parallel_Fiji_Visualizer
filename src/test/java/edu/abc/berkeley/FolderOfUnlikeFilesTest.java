@@ -114,9 +114,25 @@ public class FolderOfUnlikeFilesTest {
 		// (of a type the system happens to list first, which is not that of the first by name, ImageJ makes the stack)
 		if (imp.getStack().getClass() == VirtualStack.class) return imp;
 		assertEquals(ParallelVirtualStack.class, imp.getStack().getClass());
-		assertTrue(n + " files described before the stack is there", n <= described);
+		// (looked at only then, as it describes files itself)
+		if (n > described) assertTrue(n + " files described before the stack is there", n <= described + damagedFirst(dir));
 		((ParallelVirtualStack) imp.getStack()).setReadAhead(false);
 		return imp;
+	}
+
+	/** How many damaged files the system lists before the first other: the opener looks at each of them too, until one tells the size. The order is the file system's own. */
+	private static int damagedFirst(File dir) {
+		int n = 0;
+		for (String name : FolderListing.of(dir.getPath()).withoutSubfolders()) {
+			try {
+				TiffImage.describe(new File(dir, name).getPath());
+				return n;
+			}
+			catch (RuntimeException e) {
+				n++;
+			}
+		}
+		return n;
 	}
 
 	private static ImageStack open(File dir, int described) {
@@ -459,6 +475,14 @@ public class FolderOfUnlikeFilesTest {
 		Files.write(file(dir, 5).toPath(), new byte[2 * W * H]);
 		ImageStack stack = open(dir, FIRST);
 		assertRefused(stack, 5, "");
+		// (the one that is listed first, where that is not the first by name, by which the stack is made)
+		dir = folder("damaged first");
+		int first = Integer.parseInt(FolderListing.of(dir.getPath()).withoutSubfolders()[0].substring(1, 3));
+		if (first > 0) {
+			Files.write(file(dir, first).toPath(), new byte[2 * W * H]);
+			assertEquals(1, damagedFirst(dir));
+			assertRefused(open(dir, FIRST), first, "");
+		}
 		File gone = folder("gone");
 		stack = open(gone, FIRST);
 		assertTrue(file(gone, 7).delete());
