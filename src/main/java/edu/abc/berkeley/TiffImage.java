@@ -313,16 +313,7 @@ public final class TiffImage {
 	Object[] read(SmallTiff file, String what) throws IOException {
 		ProgressEstimator progress = ProgressEstimator.begin("readTiff", planeBytes(), 1, what);
 		try {
-			long n = (long) width * height;
-			Object[] planes = bits == 8 ? HeapFit.bytePlanes(1, n) : HeapFit.shortPlanes(1, n);
-			boolean isRead = false;
-			try {
-				file.read(planes[0]);
-				isRead = true;
-			}
-			finally {
-				if (!isRead) HeapFit.forget(planes);
-			}
+			Object[] planes = file.readPlane();
 			progress.finish();
 			return planes;
 		}

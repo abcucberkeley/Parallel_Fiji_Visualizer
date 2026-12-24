@@ -86,6 +86,7 @@ public class ParallelVirtualStack extends VirtualStack {
 
 	private volatile Thread ranged;     // the thread that ranged() works for, or null, and its display range
 	private double[] range;
+	private volatile double[] updated;  // of a folder in the place of a stack in memory: the image's display range (see update)
 
 	private final FailedStep failedStep = new FailedStep();   // tells the user of a plane that the window could not show
 
@@ -1145,13 +1146,27 @@ public class ParallelVirtualStack extends VirtualStack {
 			tellFailedStep(e);
 			throw e;
 		}
-		ImageProcessor ip = processor(pixels, after);
+		ColorModel own = folder != null ? folder.colors(n-1) : null;
+		ImageProcessor ip = processor(pixels, own != null ? own : getColorModel(), after);
 		// (as ImageJ's virtual stack does; the image keeps it up to date, see ImageStack.update)
 		if (cTable != null)
 			ip.setCalibrationTable(cTable);
-		double[] range = ranged == Thread.currentThread() ? this.range : null;
+		double[] range = ranged == Thread.currentThread() ? this.range : folder == null ? null : folder.forMemory ? updated : folder.range(n-1);
 		if (range != null && !(ip instanceof ColorProcessor)) ip.setMinAndMax(range[0], range[1]);
 		return ip;
+	}
+
+	/**
+	 * The image hands its processor over whenever it is asked for its stack.
+	 * ImageJ's stack in memory gives every plane its display range, so that
+	 * conversions and movies look as the window does; its virtual stack keeps
+	 * nothing of it, as each file has its own. (ImageStack's fields of it
+	 * cannot be seen from here, as Fiji loads this class with the plugin's.)
+	 */
+	@Override
+	public void update(ImageProcessor ip) {
+		super.update(ip);
+		if (ip!=null && folder!=null && folder.forMemory) updated = new double[] { ip.getMin(), ip.getMax() };
 	}
 
 	/** Whether its planes are those of a folder's files. */
@@ -1185,18 +1200,18 @@ public class ParallelVirtualStack extends VirtualStack {
 		return ip;
 	}
 
-	private ImageProcessor processor(Object pixels, int after) {
+	private ImageProcessor processor(Object pixels, ColorModel cm, int after) {
 		int w = getWidth(), h = getHeight();
-		ImageProcessor fast = FastPlanes.processor(w, h, pixels, getColorModel(), after);
+		ImageProcessor fast = FastPlanes.processor(w, h, pixels, cm, after);
 		if (fast != null)
 			return fast;
 		if (pixels instanceof byte[])
-			return new ByteProcessor(w, h, (byte[]) pixels, getColorModel());
+			return new ByteProcessor(w, h, (byte[]) pixels, cm);
 		if (pixels instanceof short[])
-			return new ShortProcessor(w, h, (short[]) pixels, getColorModel());
+			return new ShortProcessor(w, h, (short[]) pixels, cm);
 		if (pixels instanceof int[])
 			return new ColorProcessor(w, h, (int[]) pixels);
-		return new FloatProcessor(w, h, (float[]) pixels, getColorModel());
+		return new FloatProcessor(w, h, (float[]) pixels, cm);
 	 }
 	 private void label(ImageProcessor ip, String msg, Color color) {
 		int size = getHeight()/20;

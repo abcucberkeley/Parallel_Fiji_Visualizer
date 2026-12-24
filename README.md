@@ -214,7 +214,13 @@ you come to them.
 - A folder has the display range and the pixel size of its first file. (In
   memory the range covers all its files, so that a conversion to 8-bit gives
   other values.) Its slices are labelled with the files' names, without the text
-  that ImageJ's Info and slice labels hold in memory.
+  that ImageJ's Info and slice labels hold in memory. With **Use virtual stack**
+  ticked and a first file of one slice, movies, image sequences and conversions
+  take each slice with the display range that its own file states, if it states
+  one, and with its own color table, if that is not the first file's. (If all
+  files have the same, a table you choose in the window counts.) A slice's label
+  then holds its file's Info once the slice has been read. All but the choice is
+  as in ImageJ's own virtual stack.
 - A script gets a virtual stack from `ParallelFolderOpener.open(path, null)` too
   when the folder does not fit. To open only a part of the files, into memory,
   name them: `ParallelFolderOpener.open(path, "filter=_t00", null)`.

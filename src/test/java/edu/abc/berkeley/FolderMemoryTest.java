@@ -344,6 +344,7 @@ public class FolderMemoryTest {
 		assertTrue(out, out.contains(virtualLine("short") + "Fiji's memory ran short"));
 		assertEquals("one line says it: " + out, out.indexOf("opened as a virtual stack"), out.lastIndexOf("opened as a virtual stack"));
 		assertTrue(out, out.contains("RESULT virtual true, " + FILES + " planes, all right true, errors in the Log false"));
+		assertTrue(out, out.contains("the image's range for each plane: true, once it is set: true"));
 		assertFalse(out, out.contains("Out of memory"));
 		assertFalse(out, out.contains("missing"));
 	}
@@ -363,6 +364,14 @@ public class FolderMemoryTest {
 		assertTrue(out, out.contains("errors in the Log false"));
 	}
 
+	private static boolean ranged(ImagePlus imp) {
+		ImageStack stack = imp.getStack();
+		boolean same = true;
+		for (int i = 1; i <= stack.getSize(); i += 7)
+			same &= stack.getProcessor(i).getMin() == imp.getDisplayRangeMin() && stack.getProcessor(i).getMax() == imp.getDisplayRangeMax();
+		return same;
+	}
+
 	/** Opens the folder args[0] and checks every plane it gives. */
 	public static void main(String[] args) throws Exception {
 		ImagePlus imp = open(new File(args[0]));
@@ -374,6 +383,9 @@ public class FolderMemoryTest {
 		}
 		System.out.println("RESULT virtual " + stack.isVirtual() + ", " + stack.getSize() + " planes, all right " + right + ", errors in the Log " + IJ.redirectingErrorMessages());
 		System.out.println("a pixel of " + imp.getCalibration().pixelWidth + " " + imp.getCalibration().getUnit());
+		boolean before = ranged(imp);
+		imp.setDisplayRange(990, 1070);
+		System.out.println("the image's range for each plane: " + before + ", once it is set: " + ranged(imp));
 		System.exit(0);
 	}
 }

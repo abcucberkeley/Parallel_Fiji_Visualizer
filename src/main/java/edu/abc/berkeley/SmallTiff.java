@@ -232,6 +232,25 @@ final class SmallTiff implements AutoCloseable {
 	}
 
 	/**
+	 * The plain file's one plane, a byte[] or short[] in a new array.
+	 *
+	 * @throws IOException as {@link #read}
+	 */
+	Object[] readPlane() throws IOException {
+		long n = info[ParallelReadNative.TIFF_WIDTH] * info[ParallelReadNative.TIFF_HEIGHT];
+		Object[] planes = info[ParallelReadNative.TIFF_BITS] == 8 ? HeapFit.bytePlanes(1, n) : HeapFit.shortPlanes(1, n);
+		boolean isRead = false;
+		try {
+			read(planes[0]);
+			isRead = true;
+		}
+		finally {
+			if (!isRead) HeapFit.forget(planes);
+		}
+		return planes;
+	}
+
+	/**
 	 * Reads the plain file's pixels into plane, a byte[] or short[] of its size.
 	 *
 	 * @throws IOException if the file has become shorter, or the calling

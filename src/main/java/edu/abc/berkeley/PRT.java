@@ -538,9 +538,9 @@ public class PRT {
 		cal.setYUnit(props.getProperty("yunit"));
 		cal.setZUnit(props.getProperty("zunit"));
 
-		double displayMin = getDouble(props,"min");
-		double displayMax = getDouble(props,"max");
-		if (!(displayMin==0.0&&displayMax==0.0)) {
+		double[] range = displayRange(props);
+		if (range!=null) {
+			double displayMin = range[0], displayMax = range[1];
 			int type = imp.getType();
 			ImageProcessor ip = imp.getProcessor();
 			if (type==ImagePlus.GRAY8 || type==ImagePlus.COLOR_256)
@@ -570,6 +570,41 @@ public class PRT {
 			}
 		}
 	}
+
+	/** The display range that ImageJ's description of a file states, or null if it states none. */
+	private double[] displayRange(Properties props) {
+		double min = getDouble(props,"min"), max = getDouble(props,"max");
+		return min==0.0&&max==0.0 ? null : new double[] { min, max };
+	}
+
+	/** ImageJ's description of the TIFF at path, of so many directories, read through file (null: an open of its own); null if it has none. */
+	static FileInfo describe(String path, long directories, SmallTiff file) {
+		FileInfo[] info;
+		try {
+			info = ImageJDescription.read(path, directories, file != null ? file.file : null);
+		}
+		catch(RuntimeException | LinkageError e) {
+			return null;
+		}
+		catch(OutOfMemoryError e) {
+			info = outOfMemory(e);
+		}
+		return info != null && info.length > 0 ? info[0] : null;
+	}
+
+	/** The display range that ImageJ gives the plane of a TIFF of this description when it opens the file; null if none is stated. */
+	static double[] displayRange(FileInfo info) {
+		FileInfo of = new FileInfo(); // (ImageJ notes in it what it finds)
+		of.description = info.description;
+		try {
+			Properties props = new FileOpener(null).decodeDescriptionString(of);
+			return props != null ? new PRT().displayRange(props) : null;
+		}
+		catch(RuntimeException e) {
+			return null; // (a damaged one: Java's Properties refuse some texts)
+		}
+	}
+
 	void checkForCalibrationConflict(ImagePlus imp, Calibration cal) {
 		// One question at a time when a folder's files are opened at once
 		synchronized(PRT.class) {

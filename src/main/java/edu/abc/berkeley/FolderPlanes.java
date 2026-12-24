@@ -1,5 +1,7 @@
 package edu.abc.berkeley;
 
+import java.awt.image.ColorModel;
+import java.awt.image.IndexColorModel;
 import java.io.File;
 import java.io.IOException;
 import java.util.Arrays;
@@ -11,10 +13,14 @@ import java.util.function.Supplier;
 import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
+import ij.LookUpTable;
 import ij.VirtualStack;
 import ij.io.FileInfo;
+import ij.io.FileOpener;
 import ij.io.Opener;
 import ij.io.TiffDecoder;
+import ij.plugin.ParallelFolderOpener;
+import ij.process.ImageProcessor;
 
 /**
  * The TIFFs and Zarrs of a folder as the planes of one image, file after file, which a
@@ -83,8 +89,16 @@ public final class FolderPlanes {
 		private volatile boolean another;
 		/** Why it could not be described, or null. ImageJ may open it nevertheless. */
 		private volatile RuntimeException failed;
-		/** ImageJ's label for another, once it has been read. */
+		/** The label ImageJ's virtual stack gives the file's plane, once it has been read; null for the file's name. */
 		private volatile String label;
+		/** Whether its planes show what it states of itself (see {@link FolderPlanes#asImageJ}). */
+		private volatile boolean isAsked;
+		/** Whether that (range, colors and label) is known: once a plane has been read. */
+		private volatile boolean isKnown;
+		/** The display range that the file states, or null. */
+		private volatile double[] range;
+		/** The file's color table, once a plane has been read, and the first file's: the same one if their colors are. */
+		private volatile ColorModel table, first;
 
 		Tiff(TiffImage tiff) {
 			this(tiff.path, tiff, -1);
@@ -151,9 +165,11 @@ public final class FolderPlanes {
 				VirtualStack stack = new VirtualStack(like.width, like.height, null, f.getParent());
 				stack.setBitDepth(like.displayBits());
 				stack.addSlice(f.getName());
-				Object pixels = stack.getProcessor(1).getPixels();
+				ImageProcessor ip = stack.getProcessor(1);
 				label = stack.getSliceLabel(1);
-				return new Object[] { pixels };
+				range = new double[] { ip.getMin(), ip.getMax() };
+				setTable(ip.getColorModel());
+				return new Object[] { ip.getPixels() };
 			}
 			finally {
 				IJ.redirectErrorMessages(false);
@@ -197,8 +213,61 @@ public final class FolderPlanes {
 			return like.bytesPerPlane();
 		}
 
+		/** Notes what the file states of itself; info is ImageJ's description of it, or null. */
+		private void state(FileInfo info, long planes) {
+			setTable(info != null ? new FileOpener(null).createColorModel(info) : null);
+			range = info != null ? PRT.displayRange(info) : null;
+			String text = info == null ? null : info.info != null ? info.info : sliceLabel(info);
+			if (planes > 1 || !ParallelFolderOpener.useInfo(text)) text = null;
+			else if (info.info != null) text = text.startsWith("Label: ") ? text.substring(7) : new File(path).getName() + "\n" + text;
+			label = text;
+			isKnown = true;
+		}
+
+		private void setTable(ColorModel cm) {
+			boolean same = cm instanceof IndexColorModel && first instanceof IndexColorModel;
+			for (int i = 0; same && i < 256; i++) same = cm.getRGB(i) == first.getRGB(i);
+			table = same ? first : cm;
+		}
+
+		/** The label that ImageJ gives the one plane of such a file, or null. */
+		private static String sliceLabel(FileInfo info) {
+			String[] p = info.properties, labels = info.sliceLabels;
+			for (int i = 0; p != null && i < p.length - 1; i += 2) if ("Slice_Label".equals(p[i])) return p[i + 1];
+			return labels != null && labels.length == 1 ? labels[0] : null;
+		}
+
+		/**
+		 * The plane of a small, plain file that is like the first, and what it
+		 * states of itself, from one open of it; else null. What other files
+		 * state is read here too, once.
+		 */
+		private Object[] readStated() {
+			boolean described = own != null;
+			if (another || described && isKnown) return null;
+			try (SmallTiff file = SmallTiff.open(path)) {
+				if (!described && file != null && file.isPlain() && isLike(file.info())) {
+					Object[] plane = file.readPlane();
+					state(PRT.describe(path, 1, file), 1);
+					return plane;
+				}
+				if (isLike()) state(PRT.describe(path, own.directories(), file), own.planes());
+			}
+			catch (IOException e) {
+				// (read as any other, which says what is wrong with it)
+			}
+			return null;
+		}
+
+		/** Whether a plain file of this description is like the first. */
+		private boolean isLike(long[] info) {
+			return info[ParallelReadNative.TIFF_WIDTH] == like.width && info[ParallelReadNative.TIFF_HEIGHT] == like.height && info[ParallelReadNative.TIFF_BITS] == like.displayBits();
+		}
+
 		@Override
 		public Object[] read(int first, int last, boolean asked) {
+			Object[] plane = isAsked ? readStated() : null;
+			if (plane != null) return plane;
 			if (!isLike()) return asked ? asImageJ() : null;
 			try {
 				return own.readBlock(first, last, null);
@@ -213,7 +282,9 @@ public final class FolderPlanes {
 
 		@Override
 		public ImagePlus virtual() {
-			return PRT.virtual(own);
+			ImagePlus imp = PRT.virtual(own);
+			state(imp.getOriginalFileInfo(), own.planes());
+			return imp;
 		}
 
 		@Override
@@ -340,6 +411,14 @@ public final class FolderPlanes {
 	public final int channels, depth, frames;
 	/** Whether the files' names tell channels and time points, and the files hold as many planes as these take. */
 	public final boolean isHyperstack;
+	/**
+	 * Whether each plane has what its own file states of it: the display range, the
+	 * colors, and in the label ImageJ's Info, as in ImageJ's virtual stack. Of a first
+	 * file of several planes that stack reads the pixels only.
+	 */
+	private final boolean asImageJ;
+	/** Whether they stand for a stack in memory, for which there is no room: that has one display range, the image's. */
+	public final boolean forMemory;
 	/** The planes of each file, or 0 if some hold more than others. */
 	private final int each;
 	/** Planes that lie in the same chunks, from each file's first plane on: a file's last ones may be fewer. */
@@ -354,7 +433,7 @@ public final class FolderPlanes {
 	private final String[] lines;
 	private ImagePlus first;
 
-	private FolderPlanes(String directory, Source[] files, String[] names, String[] labels, int[] from, String[] lines, SeriesLayout layout, ImagePlus first) {
+	private FolderPlanes(String directory, Source[] files, String[] names, String[] labels, int[] from, String[] lines, SeriesLayout layout, ImagePlus first, boolean forMemory) {
 		this.title = new File(directory).getName();
 		this.directory = directory.endsWith(File.separator) || directory.endsWith("/") ? directory : directory + File.separator;
 		this.files = files;
@@ -376,6 +455,16 @@ public final class FolderPlanes {
 		}
 		this.each = uniform ? each : 0;
 		planesPerChunk = uniform ? (int) chunk : 1;
+		this.forMemory = forMemory;
+		asImageJ = !forMemory && from[1] == 1;
+		if (asImageJ) {
+			ColorModel table = files[0] instanceof Tiff ? ((Tiff) files[0]).table : null;
+			for (Source f : files)
+				if (f instanceof Tiff) {
+					((Tiff) f).isAsked = true;
+					((Tiff) f).first = table != null ? table : LookUpTable.createGrayscaleColorModel(false);
+				}
+		}
 		// (as the opener tells it of a folder in memory)
 		isHyperstack = layout != null && uniform && planes == (long) layout.channels * layout.filesPerCell * each * layout.frames;
 		channels = isHyperstack ? layout.channels : 1;
@@ -456,7 +545,7 @@ public final class FolderPlanes {
 			}
 			lines[i] = fits[i] ? all[i].isShort() : wrongSize(names[i], all[0].width(), all[0].height(), all[i].width(), all[i].height());
 		}
-		return new FolderPlanes(directory, files, named, called, Arrays.copyOf(from, n + 1), lines, layout, first);
+		return new FolderPlanes(directory, files, named, called, Arrays.copyOf(from, n + 1), lines, layout, first, inMemory);
 	}
 
 	/** The first name that is not a TIFF's, which tells of thousands of files what the others are; names.length if there is none. */
@@ -617,12 +706,32 @@ public final class FolderPlanes {
 		return names[fileOf(inOrder(i))];
 	}
 
-	/** The label of ImageJ's plane i (0-based): the file's, and in a file of several planes the plane's number. */
+	/**
+	 * The label of ImageJ's plane i (0-based): the file's, and in a file of
+	 * several planes the plane's number; as ImageJ's virtual stack has it, with
+	 * the file's Info once it has been read.
+	 */
 	public String label(int i) {
 		int plane = inOrder(i), f = fileOf(plane);
-		String own = files[f] instanceof Tiff ? ((Tiff) files[f]).label : null;
+		String own = asImageJ && files[f] instanceof Tiff ? ((Tiff) files[f]).label : null;
 		if (own != null) return own;
 		return from[f + 1] - from[f] == 1 ? labels[f] : labels[f] + ":" + (plane - from[f] + 1);
+	}
+
+	/** The display range that the file of ImageJ's plane i (0-based) states for it; null if it states none, or no plane of it has been read. */
+	public double[] range(int i) {
+		Source f = files[fileOf(inOrder(i))];
+		return asImageJ && f instanceof Tiff ? ((Tiff) f).range : null;
+	}
+
+	/**
+	 * The color table of the file of ImageJ's plane i (0-based), if it has
+	 * other colors than the first file's; else null: the plane has the stack's,
+	 * which are the first file's until the user picks others.
+	 */
+	public ColorModel colors(int i) {
+		Source f = files[fileOf(inOrder(i))];
+		return asImageJ && f instanceof Tiff && ((Tiff) f).table != ((Tiff) f).first ? ((Tiff) f).table : null;
 	}
 
 	/** The names of all the files. */
