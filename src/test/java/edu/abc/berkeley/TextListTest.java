@@ -13,6 +13,7 @@ import java.io.RandomAccessFile;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -33,10 +34,12 @@ import org.junit.rules.TemporaryFolder;
 
 import ij.IJ;
 import ij.ImagePlus;
+import ij.Prefs;
 import ij.WindowManager;
 import ij.io.FileSaver;
 import ij.macro.Interpreter;
 import ij.measure.Calibration;
+import ij.measure.Measurements;
 import ij.plugin.ParallelFolderOpener;
 import ij.process.ShortProcessor;
 
@@ -339,6 +342,47 @@ public class TextListTest {
 		String[] bigs = new String[4];
 		Arrays.fill(bigs, big.getPath());
 		assertNull("big files", FolderPrefetch.startList(bigs, 24, heap));
+	}
+
+	/**
+	 * With ImageJ's "Use inverting lookup table" the optical density is that of
+	 * files opened one by one: show() inverts the table, and an image that had
+	 * its calibration before that measures with the table as it was.
+	 */
+	@Test
+	public void opticalDensityWithTheInvertingTable() throws Exception {
+		List<String> lines = new ArrayList<String>();
+		for (int f = 0; f < 4; f++) {
+			// (one plane and several, without ImageJ's description)
+			byte[][] s = new byte[1 + f % 2 * 2][W * H];
+			for (byte[] plane : s) Arrays.fill(plane, (byte) 200);
+			File file = new File(tmp.getRoot(), "gel" + f + ".tif");
+			new ParallelWriteNative().parallelWriteTiff(file.getPath(), s, W, H, s.length, 8);
+			lines.add(file.getPath());
+		}
+		boolean before = Prefs.useInvertingLut;
+		Prefs.useInvertingLut = true;
+		try {
+			List<Double> one = densities(shown(() -> oneAfterAnother(lines)));
+			assertEquals("the inverted table's", -Math.log10(200 / 255.0), one.get(0), 0.01);
+			assertEquals(one, densities(imported(lines)));
+		}
+		finally {
+			Prefs.useInvertingLut = before;
+		}
+	}
+
+	/** The mean uncalibrated optical density of each image, once its table is inverted as show() does with a window. */
+	private static List<Double> densities(Shown s) throws Exception {
+		Method invert = ImagePlus.class.getDeclaredMethod("invertLookupTable");
+		invert.setAccessible(true);
+		List<Double> means = new ArrayList<Double>();
+		for (ImagePlus imp : s.images) {
+			invert.invoke(imp);
+			imp.getCalibration().setFunction(Calibration.UNCALIBRATED_OD, null, "Uncalibrated OD");
+			means.add(imp.getStatistics(Measurements.MEAN).mean);
+		}
+		return means;
 	}
 
 	/** While images do not fit in memory none is read ahead: each would be read again without the others. */

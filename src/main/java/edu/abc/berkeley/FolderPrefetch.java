@@ -21,6 +21,7 @@ import java.util.function.Supplier;
 import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
+import ij.Prefs;
 
 /**
  * Opens a folder's TIFFs and Zarrs several at a time, ahead of the folder
@@ -237,14 +238,17 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * in the list's order), or returns null when one at a time is as fast (up
 	 * to two files, or big ones) or needed: while ImageJ has a global
 	 * calibration, an image of another one asks the user about it, and the
-	 * answer counts for the images after it.
+	 * answer counts for the images after it. Nor with ImageJ's inverting lookup
+	 * table: show() inverts the table, and the calibration, which remembers
+	 * whether it is inverted (for the optical density), may exist by then, as
+	 * the image has been asked for its stack.
 	 */
 	static FolderPrefetch startList(String[] paths) {
 		return startList(paths, Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory());
 	}
 
 	static FolderPrefetch startList(String[] paths, int cores, long maxHeap) {
-		if (paths.length < 3 || ImagePlus.getStaticGlobalCalibration() != null) return null;
+		if (paths.length < 3 || Prefs.useInvertingLut || ImagePlus.getStaticGlobalCalibration() != null) return null;
 		final boolean[] ours = new boolean[paths.length];
 		final long[] stored = new long[paths.length];
 		lookUp(paths.length, i -> {

@@ -110,8 +110,8 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
   32 to 64 of up to 1 MB (twice the cores, at most one for 8 files; not on a Mac's disk), 8 to 32 of up to 16 MB (one
   per core), fewer when those read ahead would pass 4 GiB or an eighth of the heap. Each reader thread's OpenMP count
   is cores ÷ readers, at least 1, whatever `OMP_NUM_THREADS` says.
-- A text list's files are read so too (no limit by 8), after the first two, and shown in the list's order; one at a
-  time while they are big, once the heap is nearly full, and while ImageJ has a global calibration.
+- A text list's files are read so too (no limit by 8), after the first two, shown in its order; one at a
+  time while they are big, once the heap is nearly full, and under ImageJ's global calibration or inverting LUT.
 - An image that does not fit in Fiji's memory opens as a virtual stack, read a block of planes at a time; one
   that runs out of memory while being read opens as a virtual stack instead of failing.
 - A virtual stack reads blocks along the axis its planes are asked for in (z, time, or the channels shown together)
