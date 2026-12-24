@@ -36,6 +36,7 @@ import org.junit.rules.TemporaryFolder;
 
 import ij.IJ;
 import ij.ImagePlus;
+import ij.io.FileInfo;
 import ij.io.FileSaver;
 import ij.measure.Calibration;
 import ij.process.ImageProcessor;
@@ -60,6 +61,10 @@ public class SmallTiffTest {
 	public void after() {
 		SmallTiff.offForTests = false;
 		PRT.readsForTests = null;
+		PRT.closedForTests = null;
+		SmallTiff.opensForTests = null;
+		HeapFit.gcForTests = null;
+		HeapFit.heapForTests = -1;
 	}
 
 	// --- A TIFF of any entries ---
@@ -642,6 +647,110 @@ public class SmallTiffTest {
 		}
 	}
 
+	/** Whoever is shown an image may delete its file, and cpp-tiff may find it open by nobody: this open of it is closed before. */
+	@Test
+	public void closedBeforeItIsShown() throws Exception {
+		File plain = write("closed.tif", tiff(16).bytes()), other = write("other.tif", others().get("16 bits compressed"));
+		List<Boolean> open = new ArrayList<Boolean>();
+		PRT.closedForTests = file -> {
+			try {
+				open.add(file.file.getFD().valid());
+			}
+			catch (IOException e) {
+				throw new AssertionError(e);
+			}
+		};
+		for (File f : new File[] { plain, other }) new PRT(f.getPath(), false);
+		assertEquals(Arrays.asList(false, false), open);
+		// one that turns out not to be read here
+		open.clear();
+		boolean[] thrown = { false };
+		PRT.readsForTests = p -> {
+			if (thrown[0]) return;
+			thrown[0] = true;
+			throw new OutOfMemoryError("for the test");
+		};
+		assertNotNull(new PRT(plain.getPath(), false).getImp());
+		assertTrue(thrown[0]);
+		assertEquals(Arrays.asList(false), open);
+		// one that cannot be looked at
+		SmallTiff[] looked = { null };
+		SmallTiff.opensForTests = file -> {
+			looked[0] = file;
+			throw new IllegalStateException("for the test");
+		};
+		assertNull(SmallTiff.open(plain.getPath()));
+		assertFalse(looked[0].file.getFD().valid());
+	}
+
+	/** With the heap full, one collection tells that a file does not fit, not one for each way to read it. */
+	@Test
+	public void oneCollectionForAFile() throws Exception {
+		File f = write("full.tif", tiff(16).bytes());
+		long bytes = TiffImage.open(f.getPath()).bytesPerPlane();
+		// planes nobody has shown, which a collection might free
+		short[][] unknown = HeapFit.shortPlanes(4, 1 << 20);
+		java.util.Set<Thread> collections = Collections.synchronizedSet(new java.util.HashSet<Thread>());
+		HeapFit.gcForTests = () -> collections.add(Thread.currentThread());
+		for (boolean off : new boolean[] { true, false }) {
+			SmallTiff.offForTests = off;
+			for (int k = 0; k < 3; k++) {
+				collections.clear();
+				HeapFit.heapForTests = HeapFit.held() + HeapFit.needed(1, bytes) + HeapFit.headroom(1, bytes) + HeapFit.tracked() / 2;
+				assertTrue(new PRT(f.getPath(), false).getImp().getStack().isVirtual());
+				assertEquals("off " + off, 1, collections.size());
+			}
+		}
+		assertEquals(4, unknown.length);
+	}
+
+	/**
+	 * The pixels are read by several threads while ImageJ's decoder reads the
+	 * description, all through one open: on Windows a read at a place moves the
+	 * file's one position, which the decoder's reads go by.
+	 */
+	@Test
+	public void severalThreadsAtOneFile() throws Exception {
+		File f = write("shared.tif", plain().get("BIG_ENDIAN 16 bits described"));
+		short[] expected = (short[]) new PRT(f.getPath(), false).getImp().getProcessor().getPixels();
+		String description = String.valueOf(ImageJDescription.read(f.getPath(), 1)[0]);
+		assertTrue(expected.length > 0);
+		try (SmallTiff file = SmallTiff.open(f.getPath())) {
+			assertTrue(file.isPlain());
+			long until = System.nanoTime() + 1_000_000_000L;
+			List<Throwable> wrong = Collections.synchronizedList(new ArrayList<Throwable>());
+			Thread[] threads = new Thread[4];
+			int[] rounds = new int[threads.length];
+			for (int t = 0; t < threads.length; t++) {
+				final int me = t;
+				threads[t] = new Thread(() -> {
+					try {
+						while (wrong.isEmpty() && System.nanoTime() - until < 0) {
+							if (me == 0) {
+								file.file.forget();
+								FileInfo[] info = ImageJDescription.read(f.getPath(), 1, file.file);
+								assertEquals(description, info == null ? null : String.valueOf(info[0]));
+							}
+							else {
+								short[] p = new short[expected.length];
+								file.read(p);
+								if (!Arrays.equals(expected, p)) throw new AssertionError("pixels");
+							}
+							rounds[me]++;
+						}
+					}
+					catch (Throwable e) {
+						wrong.add(e);
+					}
+				});
+				threads[t].start();
+			}
+			for (Thread t : threads) t.join();
+			if (!wrong.isEmpty()) throw new AssertionError("a read beside others", wrong.get(0));
+			for (int r : rounds) assertTrue(r > 0);
+		}
+	}
+
 	/** Paths that Java and the natives might take for different files. */
 	@Test
 	public void namesOfPaths() throws Exception {
@@ -662,6 +771,7 @@ public class SmallTiffTest {
 		}
 		Assume.assumeFalse("no such folder in this encoding", paths.isEmpty());
 		for (String path : paths) assertAsBefore(path, path);
+		assertNull("a folder's name", SmallTiff.open(paths.get(0) + "/"));
 		// (in the working folder, as only a path from there starts so)
 		File home = new File("~pfv_test_" + System.nanoTime() + ".tif");
 		Files.write(home.toPath(), b);

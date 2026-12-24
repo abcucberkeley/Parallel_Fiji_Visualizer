@@ -7,6 +7,7 @@ import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /**
  * A TIFF opened once for all that is read of it: on Windows, and most on a
@@ -26,8 +27,13 @@ final class SmallTiff implements AutoCloseable {
 	static final long MOST_ALONE = 2L << 20, MOST = 16L << 20;
 	/** The most entries of a plain file, and the longest description and list of strips. */
 	private static final int MOST_ENTRIES = 100, MOST_VALUES = 1 << 16;
-	/** What is read at once: as much as stays in a core's cache until it is in the plane; on Windows, where each read of a network drive waits, more. */
-	private static final int PIECE = File.separatorChar == '\\' ? 1 << 20 : 1 << 17;
+	/**
+	 * What is read at once. A small piece stays in a core's cache until it is in
+	 * the plane, but each read of a network drive waits: with 128 KB, which is
+	 * what Linux reads ahead, the first open of files of 8 to 15 MB took up to
+	 * 1.1 times as long as by cpp-tiff; with 512 KB it did not. On Windows more.
+	 */
+	private static final int PIECE = File.separatorChar == '\\' ? 1 << 20 : 1 << 19;
 	/** Each thread's memory between the file and the plane. */
 	private static final ThreadLocal<ByteBuffer> BUFFER = new ThreadLocal<ByteBuffer>();
 
@@ -35,6 +41,8 @@ final class SmallTiff implements AutoCloseable {
 	static final AtomicInteger images = new AtomicInteger();
 	/** For tests: every file is opened as one that is not plain. */
 	static volatile boolean offForTests = false;
+	/** For tests: told of each file opened, before it is looked at. */
+	static volatile Consumer<SmallTiff> opensForTests = null;
 
 	/** The file, for ImageJ's decoder. */
 	final ImageJDescription.Blocks file;
@@ -56,6 +64,8 @@ final class SmallTiff implements AutoCloseable {
 			file = new ImageJDescription.Blocks(new File(path));
 			file.keepOpen();
 			SmallTiff t = new SmallTiff(file);
+			Consumer<SmallTiff> test = opensForTests;
+			if (test != null) test.accept(t);
 			long length = file.length();
 			if (length <= MOST_ALONE || length <= MOST && ParallelReadNative.threadLimit() == 1) t.look(length);
 			// (the description of any other file is read as the file is after its pixels were)
@@ -77,7 +87,7 @@ final class SmallTiff implements AutoCloseable {
 	 * bytes in the system's encoding, with a ? for what that does not have.
 	 */
 	private static boolean isSamePath(String path) {
-		if (path.startsWith("~")) return false;
+		if (path.startsWith("~") || path.endsWith("/")) return false; // (Java drops the last /)
 		int k = 0;
 		while (k < path.length() && path.charAt(k) < 128) k++;
 		if (k == path.length()) return true;

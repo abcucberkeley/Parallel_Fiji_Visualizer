@@ -129,6 +129,7 @@ final class WarmUp {
 		Object[] planes;
 		FileInfo fi;
 		try (SmallTiff file = SmallTiff.open(path)) {
+			if (file == null) return; // (a name Java may take for another file)
 			planes = TiffImage.of(path, file).read(file, "");
 			HeapFit.forget(planes);
 			fi = ImageJDescription.read(path, tiff.directories(), file.file)[0];

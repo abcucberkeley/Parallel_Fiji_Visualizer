@@ -71,6 +71,7 @@ public class PRT {
 			if(plain) {
 				if(openPlain(f, fileName, showImage, file)) return;
 				file.close();
+				closed(file);
 			}
 			TiffImage tiff = known ? described : TiffImage.open(fileName);
 			if(about != null) about.accept(tiff);
@@ -87,7 +88,8 @@ public class PRT {
 		// (what ImageJ's debug mode logs is not to be there twice)
 		if(IJ.debugMode || Boolean.getBoolean("pfv.forceVirtual")) return false;
 		TiffImage tiff = TiffImage.of(fileName, file);
-		HeapFit.Claim heap = HeapFit.claim(1, tiff.bytesPerPlane());
+		// (where only a collection can tell, open has it run: not twice for a file)
+		HeapFit.Claim heap = HeapFit.claimAtOnce(1, tiff.bytesPerPlane());
 		if(heap == null) return false;
 		try {
 			// (the first description beside the pixels, as in open)
@@ -104,6 +106,7 @@ public class PRT {
 			}
 			// (whoever is told of the image may delete its file)
 			file.close();
+			closed(file);
 			this.imp = imp;
 			if(showImage) imp.show();
 			return true;
@@ -177,7 +180,10 @@ public class PRT {
 			}
 			if(dropped && pixels == null) FolderPrefetch.log(HeapFit.virtualMessage(f.getName(), planes, tiff.bytesPerPlane(), true));
 			this.imp = imp;
-			if(file != null) file.close();
+			if(file != null) {
+				file.close();
+				closed(file);
+			}
 			if(showImage) imp.show();
 		}
 		finally {
@@ -305,6 +311,14 @@ public class PRT {
 	static volatile boolean losesForTests = false;
 	/** For tests: called with the file each time its description is about to be read. */
 	static volatile Consumer<String> readsForTests = null;
+
+	/** For tests: told of each file that must be closed now, before cpp-tiff opens it or its image is shown. */
+	static volatile Consumer<SmallTiff> closedForTests = null;
+
+	private static void closed(SmallTiff file) {
+		Consumer<SmallTiff> test = closedForTests;
+		if(test != null) test.accept(file);
+	}
 
 	/** ImageJ's description of the file, or null of one it cannot read. OutOfMemoryError if the heap was too full to tell. */
 	private static FileInfo[] read(String fileName, TiffImage tiff, SmallTiff file) {
