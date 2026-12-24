@@ -61,12 +61,13 @@ public class FolderZarrTest {
 	}
 
 	@After
-	public void asOutsideTests() {
+	public void asOutsideTests() throws Exception {
 		System.setOut(out);
 		Prefs.set(ORDER, order);
 		HeapFit.heapForTests = -1;
 		HeapFit.failAtForTests = -1;
-		assertEquals("heap still claimed", 0, HeapFit.claimed());
+		// (files being read when a folder or list is given up are read to their end)
+		assertTrue("heap still claimed", FailedStepTest.until(() -> HeapFit.claimed() == 0));
 	}
 
 	/** Makes one Zarr of a folder. */

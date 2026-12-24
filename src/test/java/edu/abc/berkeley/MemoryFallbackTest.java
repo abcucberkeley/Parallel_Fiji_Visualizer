@@ -85,7 +85,7 @@ public class MemoryFallbackTest {
 	}
 
 	@After
-	public void asOutsideTests() {
+	public void asOutsideTests() throws Exception {
 		HeapFit.heapForTests = -1;
 		HeapFit.failAtForTests = -1;
 		HeapFit.allocatedForTests = null;
@@ -96,7 +96,8 @@ public class MemoryFallbackTest {
 		System.clearProperty(FORCE_VIRTUAL);
 		Thread.setDefaultUncaughtExceptionHandler(handler);
 		assertEquals("threads died", new ArrayList<String>(), new ArrayList<String>(deaths));
-		assertEquals("heap still claimed", 0, HeapFit.claimed());
+		// (files being read when a folder or list is given up are read to their end)
+		assertTrue("heap still claimed", FailedStepTest.until(() -> HeapFit.claimed() == 0));
 		// The common pool still runs every task
 		assertEquals(499500L, IntStream.range(0, 1000).parallel().asLongStream().sum());
 	}

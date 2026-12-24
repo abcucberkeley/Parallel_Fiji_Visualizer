@@ -70,7 +70,7 @@ public class TextListTest {
 	}
 
 	@After
-	public void asOutsideTests() throws InterruptedException {
+	public void asOutsideTests() throws Exception {
 		Interpreter.batchMode = batch;
 		WindowManager.setTempCurrentImage(null);
 		HeapFit.heapForTests = -1;
@@ -82,7 +82,8 @@ public class TextListTest {
 		// reading; one of them may not have claimed its image's heap yet)
 		for (int k = 0; k < 500 && readers() > 0; k++) Thread.sleep(10);
 		assertEquals("readers left", 0, readers());
-		assertEquals("heap still claimed", 0, HeapFit.claimed());
+		// (files being read when a folder or list is given up are read to their end)
+		assertTrue("heap still claimed", FailedStepTest.until(() -> HeapFit.claimed() == 0));
 	}
 
 	/** How many reader threads there are. */
