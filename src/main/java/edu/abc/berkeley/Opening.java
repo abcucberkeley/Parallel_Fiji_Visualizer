@@ -525,8 +525,8 @@ final class Opening implements ProgressEstimator.Follower {
 		}
 		catch (RuntimeException | OutOfMemoryError e) {
 			if (alone) {
-				// (of a folder's, the stack tells: see failed)
-				if (!source.isFolder()) source.tellFailedStep(e);
+				// (of a folder's file, the stack tells: see failed)
+				if (e instanceof OutOfMemoryError || !source.isFolder()) source.tellFailedStep(e);
 				throw e;
 			}
 			return awaitWhole(leaves) ? plane(n, leaves) : null;

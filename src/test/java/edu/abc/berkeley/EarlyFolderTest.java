@@ -781,6 +781,64 @@ public class EarlyFolderTest {
 		}
 	}
 
+	/** Without memory for a plane once the image has turned virtual the slider's step says so, also before it has its virtual stack. */
+	@Test
+	public void aStepWithoutMemoryAsItTurnsTells() throws Exception {
+		CountDownLatch free = new CountDownLatch(1);
+		boolean[] turned = { false };
+		File dir = folder("no memory", 10, EarlyFolderTest::name, i -> image(16, i, 3));
+		Thread.UncaughtExceptionHandler was = Thread.getDefaultUncaughtExceptionHandler();
+		Thread.setDefaultUncaughtExceptionHandler((t, e) -> {});
+		try {
+			early(dir, null, () -> {
+				showInAWindow();
+				move(4);
+				assertTrue(FailedStepTest.until(() -> at() == 4));
+				EventQueue.invokeLater(() -> {
+					try {
+						free.await(20, TimeUnit.SECONDS);
+					}
+					catch (InterruptedException e) {
+						throw new RuntimeException(e);
+					}
+				});
+				HeapFit.allocatedForTests = new ArrayList<WeakReference<Object>>() {
+					private static final long serialVersionUID = 1L;
+
+					@Override
+					public boolean add(WeakReference<Object> plane) {
+						if (Opening.isRead(shown)) throw new HeapFit.DoesNotFit("test");
+						if (turned[0]) throw new OutOfMemoryError("Java heap space");
+						return true;
+					}
+				};
+				new Thread(() -> {
+					try {
+						FailedStepTest.until(() -> !Opening.isRead(shown));
+						turned[0] = true;
+						// (from here: the event thread is held)
+						FailedStepTest.moved(window, (ScrollbarWithLabel) FailedStepTest.field(StackWindow.class, "zSelector").get(window), 25);
+						Thread.sleep(700);
+					}
+					catch (Exception e) {
+						throw new RuntimeException(e);
+					}
+					finally {
+						free.countDown();
+					}
+				}, "mover").start();
+			});
+			HeldOpening.settle();
+			String log = log();
+			assertTrue(log, log.contains("Not enough memory to read the plane"));
+		}
+		finally {
+			free.countDown();
+			HeapFit.allocatedForTests = null;
+			Thread.setDefaultUncaughtExceptionHandler(was);
+		}
+	}
+
 	private void assertEmpty(String what, ImagePlus imp) throws Exception {
 		assertTrue(what + ": at " + at() + ": " + said, FailedStepTest.until(() -> at() == 19 && !isCommanded(" Slice [")));
 		HeldOpening.settle();
