@@ -239,6 +239,8 @@ public class FailedStepTest {
 
 	/** The user drags the slider of an axis there; back once the window's thread is through with it. */
 	private void drag(char axis, int to) throws Exception {
+		// (a command that was run before has ImageJ set the slider to its slice, later on the event thread: not after this has moved it)
+		EventQueue.invokeAndWait(() -> {});
 		pull(axis, to);
 		settle();
 	}
@@ -639,6 +641,7 @@ public class FailedStepTest {
 			assertEquals("the command after it", 19, imp.getCurrentSlice());
 			// Another thread's command is not canceled with it
 			drag('z', 20);
+			assertEquals(20, imp.getCurrentSlice());
 			waits = true;
 			String[] end = { null };
 			Thread other = new Thread(() -> {
