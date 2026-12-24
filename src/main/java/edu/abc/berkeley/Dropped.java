@@ -1,15 +1,23 @@
 package edu.abc.berkeley;
 
+import java.awt.EventQueue;
+import java.awt.KeyboardFocusManager;
+import java.awt.Window;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import ij.IJ;
 import ij.ImagePlus;
 import ij.Prefs;
+import ij.gui.ImageWindow;
 import ij.plugin.ParallelFolderOpener;
 
 /**
@@ -65,6 +73,19 @@ final class Dropped {
 		openTogether(images.toArray(new String[0]));
 	}
 
+	/** For tests: called with each image of a drop just before it is shown. */
+	static volatile Consumer<ImagePlus> showsForTests;
+
+	/** Gives ImageJ's menu bar to the window in front, if that has none and ImageJ would give it to one that came to the front now; the image is the last one shown, which could not take it so far. Not final for tests. */
+	static volatile Consumer<ImagePlus> menuBar = last -> {
+		last.setIJMenuBar(true);
+		if (IJ.isMacOSX()) EventQueue.invokeLater(() -> {
+			Window front = KeyboardFocusManager.getCurrentKeyboardFocusManager().getActiveWindow();
+			// (one just closed can still be Java's active window, and would take the bar with it)
+			if (front instanceof ImageWindow && front.isShowing() && Prefs.setIJMenuBar && !IJ.isMacro()) ImageWindow.setImageJMenuBar((ImageWindow) front);
+		});
+	};
+
 	private static void openTogether(String[] paths) {
 		FolderPrefetch ahead = FolderPrefetch.startDropped(paths);
 		int together = 0;
@@ -75,8 +96,20 @@ final class Dropped {
 		if (ahead == null) return;
 		ProgressEstimator.beginBatch(together);
 		ImagePlus last = null;
-		long menu = System.nanoTime();
+		// On a Mac show() waits 25 ms for a window to get ImageJ's menu bar, and
+		// moving that makes its menus anew: 0.9 s among 200 windows, and after a
+		// move of over 2 s ImageJ makes no more until it is started again. As
+		// with ImageJ's commands that show several images, only the last one's
+		// gets it at once, and the one in front after a second without another
+		// image; the others' do when they are next used
+		ScheduledThreadPoolExecutor timer = null;
 		try {
+			timer = new ScheduledThreadPoolExecutor(1, r -> {
+				Thread t = new Thread(r, "PFV menu bar");
+				t.setDaemon(true);
+				return t;
+			});
+			timer.setRemoveOnCancelPolicy(true);
 			for (int k = 1; k <= together; k++) {
 				if (Prefs.useInvertingLut) {
 					// (switched on meanwhile: see FolderPrefetch.startList)
@@ -86,28 +119,39 @@ final class Dropped {
 				}
 				ProgressEstimator.batchItem(k);
 				String name = null;
+				Future<?> noOther = null;
 				try {
+					ImagePlus before = last;
+					// (this setting of ImageJ's is off on other systems)
+					if (before != null && Prefs.setIJMenuBar) {
+						try {
+							noOther = timer.schedule(() -> menuBar.accept(before), 1, TimeUnit.SECONDS);
+						}
+						catch (OutOfMemoryError e) {
+							// (no thread to be had: the window in front goes without, and the next file is opened)
+						}
+					}
 					int next = ahead.next();
 					name = ahead.name(next);
 					ImagePlus imp = ahead.take(next);
-					// On a Mac show() waits 25 ms for a window to get ImageJ's menu
-					// bar. As with ImageJ's commands that show several images, only
-					// the last one's does, one's that is followed by none yet, and one
-					// every second; the others' do when they are next used
-					boolean withMenu = k == together || !ahead.isReady() || System.nanoTime() - menu > 1_000_000_000L;
-					if (withMenu) menu = System.nanoTime();
-					else imp.setIJMenuBar(false);
+					if (noOther != null) noOther.cancel(false);
+					if (k < together) imp.setIJMenuBar(false);
+					Consumer<ImagePlus> test = showsForTests;
+					if (test != null) test.accept(imp);
 					imp.show();
 					if (last != null) last.setIJMenuBar(true);
 					last = imp;
 				}
 				catch (RuntimeException | Error e) {
+					// (or each file that is no image would move it)
+					if (noOther != null) noOther.cancel(false);
 					fail(e, name);
 				}
 			}
 		}
 		finally {
-			if (last != null) last.setIJMenuBar(true);
+			if (timer != null) timer.shutdownNow();
+			if (last != null) menuBar.accept(last);
 			ahead.close();
 			ProgressEstimator.endBatch();
 		}

@@ -653,15 +653,6 @@ public final class FolderPrefetch implements AutoCloseable {
 		return looked;
 	}
 
-	/** Whether one of the dropped files left has been read. */
-	boolean isReady() {
-		for (int j = first; j < submitted; j++) {
-			Reading f = pending.get(j);
-			if (f != null && f.isDone()) return true;
-		}
-		return false;
-	}
-
 	/** The name of the file at index i. */
 	String name(int i) {
 		return new File(paths[i]).getName();

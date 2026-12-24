@@ -21,6 +21,7 @@ import java.awt.Dialog;
 import java.awt.EventQueue;
 import java.awt.Graphics;
 import java.awt.GraphicsEnvironment;
+import java.awt.KeyboardFocusManager;
 import java.awt.Toolkit;
 import java.awt.Window;
 import java.awt.event.ActionEvent;
@@ -64,6 +65,7 @@ import ij.ImageJ;
 import ij.ImageListener;
 import ij.ImagePlus;
 import ij.ImageStack;
+import ij.Menus;
 import ij.Prefs;
 import ij.WindowManager;
 import ij.gui.GenericDialog;
@@ -155,6 +157,7 @@ public class OpeningWindowTest {
 			run("a folder dropped", dir.getPath(), InWindows::folderDropped);
 			run("composites dropped", dir.getPath(), InWindows::compositesDropped);
 			run("composites dropped beside the adjuster", dir.getPath(), InWindows::compositesDroppedBesideTheAdjuster);
+			run("the menu bar", null, InWindows::menuBar);
 			// (the last: the two threads never let go of each other if it fails)
 			run("the wheel beside a command", deep, InWindows::wheelBesideACommand);
 			FOUND.add("done");
@@ -364,6 +367,52 @@ public class OpeningWindowTest {
 			EventQueue.invokeAndWait(() -> adjuster[0].close());
 			for (File f : files) closed(WindowManager.getImage(f.getName()));
 			closed(open);
+		}
+
+		/** While a dropped file is awaited, and at the end, a Mac's window in front is given ImageJ's menu bar, but not beside a macro, nor where the user switched that off, as ImageJ has it, nor one that was closed. (Elsewhere ImageJ is told that this is a Mac; when it is given: DroppedTest.) */
+		private static void menuBar() throws Exception {
+			Field isMac = IJ.class.getDeclaredField("isMac"), macro = IJ.class.getDeclaredField("macroRunning");
+			isMac.setAccessible(true);
+			macro.setAccessible(true);
+			boolean mac = isMac.getBoolean(null), usual = Prefs.setIJMenuBar;
+			isMac.set(null, true);
+			ImagePlus imp = HeldOpening.made(1, 300, 200);
+			try {
+				Prefs.setIJMenuBar = false;
+				EventQueue.invokeAndWait(imp::show);
+				settle();
+				ImageWindow window = imp.getWindow();
+				for (String how : new String[] { "off", "beside a macro", "on", "closed" }) {
+					boolean closed = how.equals("closed");
+					Prefs.setIJMenuBar = false;
+					// (as the system does, whatever program is in front)
+					Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new WindowEvent(window, WindowEvent.WINDOW_ACTIVATED));
+					EventQueue.invokeAndWait(() -> {
+						check("the window in front, " + how, window, KeyboardFocusManager.getCurrentKeyboardFocusManager().getActiveWindow());
+						IJ.getInstance().setMenuBar(Menus.getMenuBar());
+						imp.setIJMenuBar(false);
+						if (closed) imp.close();
+						Prefs.setIJMenuBar = !how.equals("off");
+						try {
+							macro.set(null, how.equals("beside a macro"));
+						}
+						catch (IllegalAccessException e) {
+							throw new RuntimeException(e);
+						}
+						Dropped.menuBar.accept(imp);
+					});
+					settle();
+					check("the menu bar on it, " + how, how.equals("on"), window.getMenuBar() == Menus.getMenuBar());
+					check("it gets it when it is used, " + how, true, imp.setIJMenuBar);
+					check("ImageJ's setting, " + how, !how.equals("off"), Prefs.setIJMenuBar);
+				}
+			}
+			finally {
+				macro.set(null, false);
+				isMac.set(null, mac);
+				Prefs.setIJMenuBar = usual;
+				if (imp.getWindow() != null) closed(imp);
+			}
 		}
 
 		/** A folder's image, there with its first file, takes the range of all files as they are read, unless the user sets one, and is then drawn as one opened without this. */

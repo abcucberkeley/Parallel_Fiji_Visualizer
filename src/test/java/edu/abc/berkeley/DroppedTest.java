@@ -37,6 +37,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import org.junit.After;
@@ -435,6 +436,136 @@ public class DroppedTest {
 		for (ImagePlus imp : images) assertTrue("gets ImageJ's menu bar on a Mac when it is used", imp.setIJMenuBar);
 		for (int n : new int[] { 2, 3 }) assertEquals(n + " files", new HashSet<String>(names(files.subList(0, n))), new HashSet<String>(titles(dropped(files.subList(0, n)))));
 		assertEquals(Collections.emptyList(), dropped(Collections.emptyList()));
+	}
+
+	/** On a Mac no window but the last takes ImageJ's menu bar as it is shown, and while a file takes long the one in front gets it. */
+	@Test
+	public void theMenuBar() throws Exception {
+		MenuBar bar = new MenuBar(true);
+		List<ImagePlus> images = bar.dropped(tiffs("m", 8), 3, () -> bar.given.contains("m002.tif"));
+		assertEquals(8, images.size());
+		assertEquals(Collections.singletonList("m007.tif"), bar.asked);
+		assertTrue("the menu bar came while the fourth was awaited", bar.came);
+		// (on a slow machine also after others)
+		assertTrue(bar.given.toString(), bar.given.contains("m002.tif"));
+		assertEquals("m007.tif", bar.given.get(bar.given.size() - 1));
+	}
+
+	/** Files that do not open take the menu bar nowhere, and the image shown last has it at the end if they are the last ones. */
+	@Test
+	public void theMenuBarBesideFilesThatDoNotOpen() throws Exception {
+		List<File> files = tiffs("m", 4);
+		for (int k = 0; k < 30; k++) files.add(2, text("text" + k + ".tif"));
+		files.add(text("last.tif"));
+		MenuBar bar = new MenuBar(true);
+		// (awaited after those 30: a move for each would come with the first)
+		List<ImagePlus> images = bar.dropped(files, 33, () -> {
+			if (!bar.given.contains("m002.tif")) return false;
+			Thread.sleep(500);
+			return true;
+		});
+		assertEquals(names(tiffs("m", 4)), titles(images));
+		assertEquals(Collections.emptyList(), bar.asked);
+		assertTrue("the menu bar came while the last image was awaited", bar.came);
+		assertTrue(bar.given.toString(), bar.given.contains("m002.tif") && bar.given.size() < 20);
+		assertEquals("m003.tif", bar.given.get(bar.given.size() - 1));
+	}
+
+	/** While images keep coming no window is given the menu bar but the last one, at the end, and nothing is left of what waits for a pause. */
+	@Test
+	public void theMenuBarWhileImagesKeepComing() throws Exception {
+		MenuBar bar = new MenuBar(true);
+		bar.pause = 100; // (all together take longer than the second after which the window in front gets it)
+		assertEquals(24, bar.dropped(tiffs("m", 24), -1, null).size());
+		assertEquals("m023.tif", bar.given.get(bar.given.size() - 1));
+		// (none, but on a machine that stood still for so long)
+		int pauses = 0;
+		for (int k = 1; k < 24; k++) if (bar.times.get(k) - bar.times.get(k - 1) > 900_000_000L) pauses++;
+		assertTrue(bar.given + " after " + pauses + " pauses", bar.given.size() - 1 <= pauses);
+		assertTrue("its thread goes on", FailedStepTest.until(() -> Thread.getAllStackTraces().keySet().stream().noneMatch(t -> t.getName().equals("PFV menu bar"))));
+	}
+
+	/** A file by itself is shown as ImageJ shows it, and so is the only image of a drop, whichever of its files that is. */
+	@Test
+	public void theMenuBarOfOneImage() throws Exception {
+		File one = tiffs("m", 1).get(0);
+		List<File> texts = Arrays.asList(text("a.tif"), text("b.tif"), text("c.tif"), text("d.tif"));
+		MenuBar bar = new MenuBar(true);
+		assertEquals(1, bar.dropped(Collections.singletonList(one), -1, null).size());
+		assertEquals("(not among those opened together)", Collections.emptyList(), bar.given);
+		for (int k = 0; k <= 4; k++) {
+			List<File> files = new ArrayList<File>(texts);
+			files.add(k, one);
+			bar = new MenuBar(true);
+			assertEquals(1, bar.dropped(files, -1, null).size());
+			assertEquals(k == 4 ? Collections.singletonList("m000.tif") : Collections.emptyList(), bar.asked);
+			assertEquals("m000.tif", bar.given.get(bar.given.size() - 1));
+		}
+		bar = new MenuBar(true);
+		assertEquals(0, bar.dropped(texts, -1, null).size());
+		assertEquals(Collections.emptyList(), bar.given);
+	}
+
+	/** Where the user switched off that ImageJ moves its menu bar, as it is on other systems, no window takes it. */
+	@Test
+	public void theMenuBarSwitchedOff() throws Exception {
+		MenuBar bar = new MenuBar(false);
+		long start = System.nanoTime();
+		assertEquals(8, bar.dropped(tiffs("m", 8), 3, () -> System.nanoTime() - start > 2_500_000_000L).size());
+		assertEquals(Collections.emptyList(), bar.asked);
+		// (at the end, when the setting may be on again)
+		assertEquals(Collections.singletonList("m007.tif"), bar.given);
+	}
+
+	/** Files dropped where ImageJ moves its menu bar to the window in front, as on a Mac, or where the user switched that off. */
+	private static final class MenuBar {
+		/** The images that asked for it as they were shown, and the last one shown each time that the window in front was given it. */
+		private final List<String> asked = Collections.synchronizedList(new ArrayList<String>()), given = Collections.synchronizedList(new ArrayList<String>());
+		private final boolean on;
+		private volatile boolean came;
+		/** How long each image takes before it is shown, and when that began. */
+		private int pause;
+		private final List<Long> times = Collections.synchronizedList(new ArrayList<Long>());
+
+		private MenuBar(boolean on) {
+			this.on = on;
+		}
+
+		/** The images shown; the file at that index is awaited until then. */
+		private List<ImagePlus> dropped(List<File> files, int awaited, FailedStepTest.Condition until) throws Exception {
+			boolean usual = Prefs.setIJMenuBar;
+			Consumer<ImagePlus> menuBar = Dropped.menuBar;
+			Prefs.setIJMenuBar = on;
+			Dropped.showsForTests = imp -> {
+				if (imp.setIJMenuBar()) asked.add(imp.getTitle());
+				times.add(System.nanoTime());
+				if (pause > 0) IJ.wait(pause);
+			};
+			Dropped.menuBar = imp -> {
+				menuBar.accept(imp);
+				given.add(imp.getTitle());
+			};
+			FolderPrefetch.readsForTests = i -> {
+				try {
+					if (i == awaited) came = FailedStepTest.until(until);
+				}
+				catch (Exception e) {
+					throw new RuntimeException(e);
+				}
+			};
+			try {
+				List<ImagePlus> images = DroppedTest.dropped(files);
+				assertEquals("ImageJ's setting", on, Prefs.setIJMenuBar);
+				for (ImagePlus imp : images) assertTrue("gets it when it is used", imp.setIJMenuBar);
+				return images;
+			}
+			finally {
+				Prefs.setIJMenuBar = usual;
+				Dropped.menuBar = menuBar;
+				Dropped.showsForTests = null;
+				FolderPrefetch.readsForTests = null;
+			}
+		}
 	}
 
 	/** The drop returns while nothing is read yet, and a file that takes long holds up none of the others, however many. */
@@ -937,42 +1068,6 @@ public class DroppedTest {
 				other.release();
 				HeapFit.allocatedForTests = null;
 			}
-		}
-	}
-
-	/** The opener is told whether a file has been read that it has not taken. */
-	@Test
-	public void tellsWhetherAFileIsReady() throws Exception {
-		String[] paths = tiffs("t", 4).stream().map(File::getPath).toArray(String[]::new);
-		CountDownLatch go = new CountDownLatch(1);
-		FolderPrefetch.readsForTests = i -> {
-			try {
-				assertTrue(go.await(60, TimeUnit.SECONDS));
-			}
-			catch (InterruptedException e) {
-				throw new RuntimeException(e);
-			}
-		};
-		try (FolderPrefetch p = FolderPrefetch.startDropped(paths, 4, 64L << 30)) {
-			assertFalse("before any is read", p.isReady());
-			AtomicBoolean early = new AtomicBoolean(true);
-			Thread later = new Thread(() -> {
-				for (long end = System.nanoTime() + 60_000_000_000L; p.submitted < 4 && System.nanoTime() < end;) Thread.yield();
-				early.set(p.isReady());
-				go.countDown();
-			});
-			later.start();
-			assertNotNull(p.take(p.next()));
-			later.join();
-			assertFalse("while they are read", early.get());
-			for (int k = 1; k < 4; k++) {
-				assertTrue("once read, " + k, FailedStepTest.until(p::isReady));
-				assertNotNull(p.take(p.next()));
-			}
-			assertFalse("once all are taken", p.isReady());
-		}
-		finally {
-			go.countDown();
 		}
 	}
 

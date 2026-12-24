@@ -163,7 +163,7 @@ public class DragDropFrame extends JFrame{
 	/** The setting of Opening, for the images opened from then on. */
 	static JCheckBox firstPlaneBox() {
 		JCheckBox box = new JCheckBox("Show the first plane while the rest is read", Opening.isWanted());
-		box.setToolTipText("The next TIFF file or Zarr folder of 1 GB or more dropped here shows its first plane at once, and is read to the end behind it.");
+		box.setToolTipText("The next TIFF file, Zarr folder or folder of TIFFs or Zarrs of 1 GB or more dropped here shows its first plane (a folder its first file) at once, and is read to the end behind it.");
 		box.addActionListener(e -> Prefs.set(Opening.KEY, box.isSelected()));
 		return box;
 	}
