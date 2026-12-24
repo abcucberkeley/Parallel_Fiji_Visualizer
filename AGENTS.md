@@ -59,7 +59,7 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 - Close the window, or quit Fiji, to stop it. Only the window needs a display: under `--headless`, the
   `run(...)` above fails with a `HeadlessException` (Fiji still exits 0); scripts that call the readers work.
 - Messages (an image opened as a virtual stack and why, files skipped or ending early) go to ImageJ's Log
-  window; errors of the window's opens and saves, and why a slider cannot show a virtual stack's plane, in dialogs.
+  window; errors of the window's opens and saves, and why a virtual stack's plane cannot be shown, in dialogs.
   Settings and learned speeds (`pfv.rate2.*`) are kept in ImageJ's preferences.
 - From a clone, `ParallelFijiVisualizer`'s `main()` starts ImageJ with the plugin (from an IDE: `README.md`).
 
@@ -103,7 +103,7 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
 ### Threads and memory
 
 - Native reads and writes use OpenMP: every core, unless `OMP_NUM_THREADS` was set when Fiji started. A TIFF
-  read: at most about one per MiB.
+  read: about one per MiB.
 - Opening a folder reads up to 8 files at once (at most half the cores). Of small files it reads more after about 16:
   32 to 64 of up to 1 MB (twice the cores, at most one for 8 files; not on a Mac's disk), 8 to 32 of up to 16 MB (one
   per core), fewer when those read ahead would pass 4 GiB or an eighth of the heap. Each reader thread's OpenMP count
@@ -117,9 +117,9 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
 - So does a folder of TIFFs or Zarrs of one type (`FolderPlanes`: 4, 8, then 16 planes a block), always with the
   virtual box. Others are cut short, with a Log line, and with the box are ImageJ's `VirtualStack`.
 - A virtual stack reads blocks along the axis its planes are asked for in (z, time, or channels shown together) and
-  keeps the last ones: at most three of 16 planes (fewer for large planes), or, for channels shown together, two of
-  up to 8 channels and slice 1's, within an eighth of the heap, if that is more.
-  Where a TIFF's directories lie is looked up once, until its file changes.
+  keeps the last ones: at most three of 16 planes (fewer for large planes; of a folder of Zarrs whole chunks, each
+  up to an eighth of the heap), or, for channels shown together, two of up to 8 channels and slice 1's, within an
+  eighth of the heap, if that is more.
 - To make room for an image the plugin may run a Java collection. With G1 it keeps the heap at its size meanwhile
   (`MaxHeapFreeRatio` 100), so closed images' memory serves the next.
 - A save holds a run of planes, not a copy of the image: about 1 GB (TIFF) to 5 GB (Zarr) beside Fiji's

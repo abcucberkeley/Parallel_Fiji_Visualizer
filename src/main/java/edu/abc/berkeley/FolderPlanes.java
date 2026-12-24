@@ -2,6 +2,7 @@ package edu.abc.berkeley;
 
 import java.io.File;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntConsumer;
 import java.util.function.Supplier;
 
@@ -239,19 +240,17 @@ public final class FolderPlanes {
 	 * bits bits, one that cannot be opened as one, or a DICOM series, which
 	 * ImageJ sorts by its tags. described is one of them that has been
 	 * described already, or null. For a folder that would open into memory
-	 * otherwise (inMemory), files of another size than the first are left out,
+	 * otherwise (inMemory), and one that holds Zarrs, of which ImageJ's virtual
+	 * stack shows nothing, files of another size than the first are left out,
 	 * with the line that the opener has for them (see say). Otherwise one whose
 	 * first file has an overlay is not shown so either: ImageJ's virtual stack
 	 * shows each file's.
 	 */
 	public static FolderPlanes of(String directory, String[] names, String[] labels, TiffImage described, SeriesLayout layout, int bits, boolean inMemory) {
 		if (names.length == 0) return null;
-		// (of thousands of other files the first tells)
-		for (String name : names)
-			if (!PRT.isTiff(name)) {
-				if (!ZarrMetadata.isZarr(new File(directory, name))) return null;
-				break;
-			}
+		int other = firstOther(names);
+		boolean zarrs = other < names.length;
+		if (zarrs && !ZarrMetadata.isZarr(new File(directory, names[other]))) return null;
 		final int count = names.length;
 		Source[] all = new Source[count];
 		boolean[] fits = new boolean[count];
@@ -267,7 +266,7 @@ public final class FolderPlanes {
 			long planes = 0;
 			for (int i = 0; i < count; i++) {
 				fits[i] = all[i].width() == all[0].width() && all[i].height() == all[0].height();
-				if (fits[i] ? all[i].bits() != bits : !inMemory) return null;
+				if (fits[i] ? all[i].bits() != bits : !inMemory && !zarrs) return null;
 				if (!fits[i]) continue;
 				planes += all[i].planes();
 				if (planes > Integer.MAX_VALUE - 8) return null;
@@ -294,6 +293,20 @@ public final class FolderPlanes {
 		return new FolderPlanes(directory, files, named, called, Arrays.copyOf(from, n + 1), lines, layout, first);
 	}
 
+	/** The first name that is not a TIFF's, which tells of thousands of files what the others are; names.length if there is none. */
+	private static int firstOther(String[] names) {
+		int i = 0;
+		while (i < names.length && PRT.isTiff(names[i])) i++;
+		return i;
+	}
+
+	/** Says in the Log that ImageJ's virtual stack, with which these files open, shows nothing of the Zarrs among them, if there are any. */
+	public static void sayZarrsAreBlank(String directory, String[] names) {
+		int other = firstOther(names);
+		if (other < names.length && ZarrMetadata.isZarr(new File(directory, names[other])))
+			FolderPrefetch.log(new File(directory).getName() + ": its Zarrs are shown blank. A virtual stack of Zarrs needs a folder of TIFFs and Zarrs of one type that can all be opened, shown at full size and as they are");
+	}
+
 	/** The Log's line for a file of the folder that is left out. */
 	public static String wrongSize(String name, int width, int height, int itsWidth, int itsHeight) {
 		return name + ": wrong size; " + width + "x" + height + " expected, " + itsWidth + "x" + itsHeight + " found";
@@ -318,7 +331,11 @@ public final class FolderPlanes {
 	/**
 	 * Whether that many files like the one described cannot be in memory
 	 * together, whatever is collected (see {@link HeapFit#exceeds}): a guess,
-	 * before all are described.
+	 * before all are described. The one described is the first the system
+	 * lists, in no order. If it holds fewer planes than the others the guess
+	 * can be too low: the folder is then read until memory runs short, and
+	 * becomes a virtual stack there (see afterShortage). To know better, every
+	 * file would have to be looked at, of the many folders that fit too.
 	 */
 	public static boolean exceedMemory(TiffImage described, int files) {
 		return described != null && HeapFit.exceeds((long) files * described.planes(), described.bytesPerPlane());
@@ -452,9 +469,14 @@ public final class FolderPlanes {
 	/**
 	 * Planes [z0, z1) of channels [c0, c1) and time points [t0, t1), in
 	 * ImageJ's order, as pixel arrays. The files they are in are read side by
-	 * side. With show, the progress bar shows.
+	 * side. With show, the progress bar shows. Where a file cannot be read, its
+	 * planes are null, and those of the others are there: ask for it alone.
+	 * After a Zarr that cannot be read nothing read beside it is kept, as a
+	 * chunk decoded at that moment can come out wrong without an error (see
+	 * endRead in reader_zarr.cpp): once all those reads have ended, the files
+	 * are read again, one after another.
 	 *
-	 * @throws RuntimeException naming the file, if one cannot be read
+	 * @throws RuntimeException naming the file, if one plane was asked for and cannot be read
 	 * @throws OutOfMemoryError when the heap cannot hold them
 	 */
 	public Object[] read(int c0, int c1, int z0, int z1, int t0, int t1, boolean show) {
@@ -478,7 +500,14 @@ public final class FolderPlanes {
 			if (count == 1) read(runs[0], planes);
 			else {
 				int atOnce = Math.min(count, READ_AT_ONCE);
-				inTurns(count, atOnce, Math.max(1, ParallelReadNative.threadLimit() / atOnce), i -> read(runs[i], planes));
+				final AtomicBoolean again = new AtomicBoolean();
+				inTurns(count, atOnce, Math.max(1, ParallelReadNative.threadLimit() / atOnce), i -> {
+					if (!read(runs[i], planes) && files[runs[i].file] instanceof Zarr) again.set(true);
+				});
+				if (again.get()) {
+					Arrays.fill(planes, null);
+					for (int i = 0; i < count; i++) read(runs[i], planes);
+				}
 			}
 			if (progress != null) progress.finish();
 		}
@@ -488,16 +517,25 @@ public final class FolderPlanes {
 		return planes;
 	}
 
-	private void read(Run run, Object[] planes) {
+	/** For tests: told the file of every read that begins, by its number. */
+	static volatile IntConsumer readsForTests = null;
+
+	/** Whether the run could be read. */
+	private boolean read(Run run, Object[] planes) {
 		String name = names[run.file];
+		IntConsumer test = readsForTests;
+		if (test != null) test.accept(run.file);
 		Object[] read;
 		try {
 			read = files[run.file].read(run.first, run.first + run.planes);
 		}
 		catch (RuntimeException e) {
 			String m = String.valueOf(e.getMessage());
+			// (one damaged file, or a missing one, is not to hide those read with it)
+			if (planes.length > 1) return false;
 			throw m.contains(name) ? e : new RuntimeException(name + ": " + m, e);
 		}
 		for (int i = 0; i < read.length; i++) planes[run.to[i]] = read[i];
+		return true;
 	}
 }

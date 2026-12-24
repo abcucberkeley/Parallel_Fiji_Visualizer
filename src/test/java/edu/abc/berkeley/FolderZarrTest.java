@@ -120,6 +120,11 @@ public class FolderZarrTest {
 
 	/** The folder as in memory, both with the box ticked and when the heap is too small; how many planes it has. */
 	private int assertAsInMemory(String what, File dir) {
+		return assertAsInMemory(what, dir, Integer.MAX_VALUE);
+	}
+
+	/** The same with a heap too small for that many planes: what the folder is guessed to hold, at least, from the file the system lists first. */
+	private int assertAsInMemory(String what, File dir, int guess) {
 		said.reset();
 		ImagePlus memory = open(dir, "");
 		String line = said.toString();
@@ -135,7 +140,7 @@ public class FolderZarrTest {
 			ImagePlus imp;
 			if (box) imp = open(dir, "virtual");
 			else {
-				HeapFit.heapForTests = HeapFit.needed(n, (long) a.getWidth() * a.getHeight() * memory.getBytesPerPixel()) - 1;
+				HeapFit.heapForTests = HeapFit.needed(Math.min(n, guess), (long) a.getWidth() * a.getHeight() * memory.getBytesPerPixel()) - 1;
 				imp = open(dir, "");
 				HeapFit.heapForTests = -1;
 				assertTrue(what, said.toString().contains(dir.getName() + ": opened as a virtual stack, which reads its planes as they are shown: "));
@@ -247,7 +252,8 @@ public class FolderZarrTest {
 			for (int z = 0; z <= i; z++) planes[z] = TiffFixture.plane(W, H, z, 50 + i);
 			new ParallelWriteNative().parallelWriteTiff(new File(dir, String.format("tile_x%03d.tif", 2 * i)).getPath(), planes, W, H, 1 + i, 16);
 		}
-		assertEquals(30, assertAsInMemory("mixed", dir));
+		// (of 8 files the one listed first may be the TIFF of one plane)
+		assertEquals(30, assertAsInMemory("mixed", dir, 8));
 	}
 
 	/** Zarrs of another size are left out of a folder too large for memory, as in memory; a folder with a broken one opens as before. */

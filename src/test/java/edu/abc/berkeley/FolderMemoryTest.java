@@ -188,7 +188,15 @@ public class FolderMemoryTest {
 		Interpreter.batchMode = true;
 		try {
 			for (ImagePlus imp : shown) Interpreter.addBatchModeImage(imp);
+			// (an image that cannot be asked is not certain to stay)
+			ImageStack broken = new ImageStack(40, 25) {
+				@Override public Object getPixels(int n) { throw new IllegalStateException("broken"); }
+			};
+			broken.addSlice(null, new short[1000]);
+			ImagePlus bad = new ImagePlus("broken", broken);
+			Interpreter.addBatchModeImage(bad);
 			assertFalse(HeapFit.exceeds(1, PLANE));
+			Interpreter.removeBatchModeImage(bad);
 			HeapFit.heapForTests = need + HeapFit.needed(1, 2000) + HeapFit.needed(9, 2000);
 			assertTrue(HeapFit.heapForTests >= need + other);
 			assertFalse(HeapFit.exceeds(40, PLANE));
@@ -230,6 +238,7 @@ public class FolderMemoryTest {
 		assertTrue(new FileSaver(marked).saveAsTiff(new File(dir, "run7_x00_y0.tif").getPath()));
 		ImagePlus memory = open(dir);
 		ImagePlus imp = open(dir, HeapFit.needed(7, PLANE) - 1);
+		assertEquals("nor are they in memory", memory.getOverlay(), imp.getOverlay());
 		assertAsInMemory("overlays", memory, imp);
 	}
 
@@ -332,6 +341,7 @@ public class FolderMemoryTest {
 		assertTrue(out, out.contains(line));
 		assertEquals("said once: " + out, out.indexOf(line), out.lastIndexOf(line));
 		assertTrue(out, out.contains(virtualLine("short") + "Fiji's memory ran short"));
+		assertEquals("one line says it: " + out, out.indexOf("opened as a virtual stack"), out.lastIndexOf("opened as a virtual stack"));
 		assertTrue(out, out.contains("RESULT virtual true, " + FILES + " planes, all right true, errors in the Log false"));
 		assertFalse(out, out.contains("Out of memory"));
 		assertFalse(out, out.contains("missing"));
@@ -349,6 +359,7 @@ public class FolderMemoryTest {
 		assertTrue(out, r.find());
 		assertEquals(out, FILES + 1, Integer.parseInt(m.group(1)) + Integer.parseInt(r.group(1)));
 		assertTrue(out, out.contains("Out of memory"));
+		assertTrue(out, out.contains("errors in the Log false"));
 	}
 
 	/** Opens the folder args[0] and checks every plane it gives. */

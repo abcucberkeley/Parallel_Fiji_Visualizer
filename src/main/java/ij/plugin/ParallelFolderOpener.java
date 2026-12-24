@@ -452,10 +452,12 @@ public class ParallelFolderOpener implements PlugIn {
 				if (planes!=null) planes.sayVirtual(false);
 			}
 			if (planes!=null) planes.say(0);
+			else if (openAsVirtualStack) FolderPlanes.sayZarrsAreBlank(directory, files);
 			// Matt: small TIFFs and Zarrs are read several at a time, ahead of
 			// this loop, which still takes them one by one in order
 			FolderPrefetch prefetch = openAsVirtualStack || planes!=null ? null : FolderPrefetch.start(directory, files, described);
 			ProgressEstimator.beginBatch(files.length);
+			FolderPrefetch.keepVirtual();
 			try {
 			// open images as stack
 			for (int i=0; planes==null && i<files.length; i++) {
@@ -648,6 +650,7 @@ public class ParallelFolderOpener implements PlugIn {
 			// PFV: the whole folder as a virtual stack, not a part of it in memory
 			if (asPlanes!=null && !openAsVirtualStack)
 				planes = FolderPlanes.afterShortage(stack, asPlanes);
+			FolderPrefetch.endVirtual(planes==null);
 			if (planes!=null) {
 				IJ.redirectErrorMessages(false);
 				planes.say(reached);
@@ -659,7 +662,10 @@ public class ParallelFolderOpener implements PlugIn {
 				if (before.length>0)
 					IJ.log(title + ": opened in part only, as Fiji's memory ran short: " + (before.length-whole) + " of its " + before.length + " files are missing or incomplete");
 				IJ.outOfMemory("FolderOpener");
+				IJ.redirectErrorMessages(false);
 			}
+		} finally {
+			FolderPrefetch.endVirtual(true);
 		}
 		if (planes!=null) {
 			stack = null;
@@ -692,7 +698,8 @@ public class ParallelFolderOpener implements PlugIn {
 			
 			ImagePlus imp2 = FolderPrefetch.newImage(title, stack);
 			
-			if (imp2.getType()==ImagePlus.GRAY16 || imp2.getType()==ImagePlus.GRAY32)
+			// (PFV: of a virtual stack of 8-bit files the first one's too, as in memory)
+			if (imp2.getType()==ImagePlus.GRAY16 || imp2.getType()==ImagePlus.GRAY32 || planes!=null && imp2.getBitDepth()==8 && (min!=0 || max!=255))
 				imp2.getProcessor().setMinAndMax(min, max);
 			if (fi==null)
 				fi = new FileInfo();

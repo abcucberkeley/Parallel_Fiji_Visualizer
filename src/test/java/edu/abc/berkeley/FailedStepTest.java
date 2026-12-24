@@ -1,5 +1,6 @@
 package edu.abc.berkeley;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -371,6 +372,43 @@ public class FailedStepTest {
 		assertFalse("the same chunk", ended.get(0).getMessage().equals(ended.get(1).getMessage()));
 	}
 
+	/** Of a folder the window goes on: an empty plane that names the file, a message once for a cause, and a line in the Log for each file. */
+	@Test
+	public void aFolderGoesOn() throws Exception {
+		File dir = tmp.newFolder("folder");
+		for (int i = 0; i < 40; i++) TiffFixture.write(new File(dir, String.format("f%02d.tif", i)), W, H, 1, 1, true);
+		ImagePlus imp = ij.plugin.ParallelFolderOpener.open(dir.getPath(), "virtual", null);
+		((ParallelVirtualStack) imp.getStack()).setReadAhead(false);
+		show(imp);
+		for (int i : new int[] { 20, 21, 30 }) assertTrue(new File(dir, "f" + i + ".tif").delete());
+		drag('z', 20);
+		Object good = imp.getProcessor().getPixels();
+		assertEquals(said.toString(), 0, messages());
+		String gone = " cannot be read any more: since it was opened it was moved, renamed or deleted, or its disk cannot be reached";
+		String tells = "\n \nThe window shows an empty plane in its place: do not measure in it.\nThe Log lists other files of which this is so. The rest of the folder can be shown.";
+		drag('z', 21);
+		assertTrue(said.toString(), said.toString().contains("f20.tif" + gone + tells));
+		assertEquals(21, imp.getCurrentSlice());
+		short[] empty = (short[]) imp.getProcessor().getPixels();
+		assertFalse("the plane before", java.util.Arrays.equals((short[]) good, empty));
+		assertEquals(0, empty[W * H - 1]);
+		assertFalse("it does not say which file", java.util.Arrays.equals(new short[W * H], empty));
+		wheel(1);
+		drag('z', 31);
+		drag('z', 21);
+		assertEquals("one message: " + said, 2, said.toString().split("The window shows an empty plane", -1).length);
+		for (String f : new String[] { "f20", "f21", "f30" }) assertTrue(said.toString(), said.toString().contains(f + ".tif" + gone));
+		assertEquals("a line for each: " + said, 1 + 1 + 3, said.toString().split("cannot be read any more", -1).length);
+		assertTrue("the slider goes on", slider.isAlive());
+		assertEquals(ended.toString(), 0, ended.size());
+		drag('z', 32);
+		wheel(1);
+		assertEquals(33, imp.getCurrentSlice());
+		assertArrayEquals((short[]) new PRT(new File(dir, "f32.tif").getPath(), false).getImp().getProcessor().getPixels(), (short[]) imp.getProcessor().getPixels());
+		// Everyone else gets the error
+		assertFails("a script", "f20.tif" + gone, () -> imp.getStack().getProcessor(21));
+	}
+
 	/** The channel that the step does not ask for first cannot be read: CompositeImage asks for it. */
 	@Test
 	public void theOtherChannelOfACompositeTells() throws Exception {
@@ -558,7 +596,7 @@ public class FailedStepTest {
 	}
 
 	/** Where strip n of the file, zstd frames one after another, starts. */
-	private static int strip(byte[] b, int n) {
+	static int strip(byte[] b, int n) {
 		for (int i = 0; i < b.length - 4; i++)
 			if ((b[i] & 255) == 0x28 && (b[i + 1] & 255) == 0xB5 && b[i + 2] == 0x2F && (b[i + 3] & 255) == 0xFD && n-- == 0) return i;
 		throw new AssertionError("no such frame");

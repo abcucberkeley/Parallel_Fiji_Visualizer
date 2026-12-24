@@ -423,13 +423,16 @@ public final class HeapFit {
 		return tracked(null);
 	}
 
+	/** What the lines of virtualMessage have in common. */
+	static final String VIRTUAL = ": opened as a virtual stack, which reads its planes as they are shown: ";
+
 	/**
 	 * The line that tells the user an image opens as a virtual stack, and why:
 	 * it does not fit (see the class comment), or the heap ran short while its
 	 * planes were allocated.
 	 */
 	static String virtualMessage(String title, long planes, long planeBytes, boolean ranShort) {
-		String virtual = title + ": opened as a virtual stack, which reads its planes as they are shown: ";
+		String virtual = title + VIRTUAL;
 		if (ranShort) return virtual + "Fiji's memory ran short while its " + size(planes * planeBytes) + " were read";
 		List<ImagePlus> images = images();
 		long held = held(images), free;
