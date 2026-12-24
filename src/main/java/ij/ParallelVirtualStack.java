@@ -72,7 +72,7 @@ public class ParallelVirtualStack extends VirtualStack {
 	private FolderPlanes folder;
 	private long x0, y0, z0;          // the window's corner in the image
 	private int depth = 1, channels = 1, frames = 1;
-	private int maxBlockPlanes = 16;   // caps the stall of a single fetch
+	private int maxBlockPlanes = HeapFit.blockPlanes();   // caps the stall of a single fetch
 	private final ArrayList<Block> used = new ArrayList<Block>();   // the blocks planes were served from, the last one used last
 	private Block aheadBlock;           // read ahead, no plane of it served yet
 	private int blockReads = 0;

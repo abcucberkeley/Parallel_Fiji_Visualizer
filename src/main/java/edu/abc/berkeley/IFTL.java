@@ -10,6 +10,7 @@ import java.util.Locale;
 
 import ij.IJ;
 import ij.ImagePlus;
+import ij.Prefs;
 
 /**
  * Opens the TIFF files and Zarr folders listed in a text file, one per line,
@@ -48,6 +49,12 @@ public class IFTL {
 			int taken = 0;
 			for (int i = 0; i < image.length; i++) {
 				String line = lines.get(i);
+				if (prefetch != null && Prefs.useInvertingLut) {
+					// (switched on meanwhile: see FolderPrefetch.startList)
+					prefetch.close();
+					ProgressEstimator.endBatch();
+					prefetch = null;
+				}
 				if (!image[i]) IJ.log(line + " is not a TIFF file (.tif or .tiff) or a Zarr folder; skipped.");
 				else {
 					try {

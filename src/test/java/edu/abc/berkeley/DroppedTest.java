@@ -6,12 +6,17 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 
+import java.awt.GraphicsEnvironment;
+import java.awt.datatransfer.DataFlavor;
+import java.awt.datatransfer.Transferable;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.PrintStream;
 import java.io.RandomAccessFile;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -20,6 +25,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -34,6 +40,7 @@ import org.junit.rules.TemporaryFolder;
 
 import ij.IJ;
 import ij.ImagePlus;
+import ij.Prefs;
 import ij.WindowManager;
 import ij.macro.Interpreter;
 import ij.measure.Calibration;
@@ -45,11 +52,11 @@ import ij.measure.Calibration;
  */
 public class DroppedTest {
 
-	private static final int W = 40, H = 30;
+	private static final int W = 40, H = 30, MB = 1_000_000;
 
 	@Rule
 	public TemporaryFolder tmp = new TemporaryFolder();
-	private boolean batch;
+	private boolean batch, inverting;
 	private PrintStream out, err;
 	private final ByteArrayOutputStream said = new ByteArrayOutputStream();
 
@@ -62,6 +69,7 @@ public class DroppedTest {
 	@Before
 	public void withoutWindows() {
 		batch = Interpreter.batchMode;
+		inverting = Prefs.useInvertingLut;
 		Interpreter.batchMode = true;
 		out = System.out;
 		err = System.err;
@@ -88,6 +96,7 @@ public class DroppedTest {
 		PRT.readsForTests = null;
 		System.clearProperty("pfv.forceVirtual");
 		new ImagePlus().setGlobalCalibration(null);
+		Prefs.useInvertingLut = inverting;
 		finish();
 		shown();
 		Interpreter.batchMode = batch;
@@ -98,7 +107,12 @@ public class DroppedTest {
 	/** Waits until no thread that opens something is left: none is ever to hang. */
 	private static void finish() throws Exception {
 		long end = System.nanoTime() + 120_000_000_000L;
-		for (List<String> left; !(left = threads()).isEmpty(); Thread.sleep(5)) assertTrue("still running: " + left, System.nanoTime() < end);
+		// (a thread just started may not be listed yet, while the one that started it no longer is: none twice in a row)
+		for (int none = 0; none < 2; Thread.sleep(5)) {
+			List<String> left = threads();
+			none = left.isEmpty() ? none + 1 : 0;
+			assertTrue("still running: " + left, System.nanoTime() < end);
+		}
 	}
 
 	private static List<String> threads() {
@@ -235,7 +249,9 @@ public class DroppedTest {
 	public void inTheOrderDropped() throws Exception {
 		List<File> files = tiffs("b", 40);
 		Collections.reverse(files);
-		assertEquals(names(files), titles(dropped(files)));
+		List<ImagePlus> images = dropped(files);
+		assertEquals(names(files), titles(images));
+		for (ImagePlus imp : images) assertTrue("gets ImageJ's menu bar on a Mac when it is used", imp.setIJMenuBar);
 		for (int n : new int[] { 2, 3 }) assertEquals(n + " files", new HashSet<String>(names(files.subList(0, n))), new HashSet<String>(titles(dropped(files.subList(0, n)))));
 		assertEquals(Collections.emptyList(), dropped(Collections.emptyList()));
 	}
@@ -304,7 +320,7 @@ public class DroppedTest {
 		assertEquals(new HashSet<String>(names(files)), new HashSet<String>(titles(dropped(files))));
 	}
 
-	/** Images that do not fit in memory open as virtual stacks, those that do as if dropped one after another. */
+	/** Images that do not fit in memory open as virtual stacks, those that do in memory. */
 	@Test
 	public void imagesThatDoNotFit() throws Exception {
 		int w = 512, h = 512;
@@ -317,31 +333,239 @@ public class DroppedTest {
 		long image = HeapFit.needed(2, 2L * w * h);
 		for (int patience : new int[] { 60_000, 0 }) {
 			FolderPrefetch.patience = patience;
-			for (int room : new int[] { 0, 3, 11 }) {
+			for (int room : new int[] { 0, 3, 11, 30 }) {
 				MemoryFallbackTest.collectAll();
 				HeapFit.heapForTests = HeapFit.held() + HeapFit.tracked() + HeapFit.headroom(8, 2L * w * h) + room * image + image / 2;
-				List<Boolean> after = new ArrayList<Boolean>(), together = new ArrayList<Boolean>();
-				List<ImagePlus> images = new ArrayList<ImagePlus>();
-				for (File f : files) images.add(new PRT(f.getPath()).getImp());
-				for (ImagePlus imp : images) after.add(imp.getStack().isVirtual());
-				images.clear();
-				shown();
-				lines();
-				MemoryFallbackTest.collectAll();
-				images = dropped(files);
+				List<ImagePlus> images = dropped(files);
 				assertEquals(new HashSet<String>(names(files)), new HashSet<String>(titles(images)));
 				assertEquals(24, images.size());
-				for (ImagePlus imp : images) together.add(imp.getStack().isVirtual());
-				if (patience > 0) {
-					assertEquals(room + " images' room", after, together);
-					assertEquals(names(files), titles(images));
+				long memory = 0;
+				int virtual = 0;
+				for (ImagePlus imp : images) {
+					memory += HeapFit.heldBy(imp);
+					if (imp.getStack().isVirtual()) virtual++;
 				}
-				int virtual = Collections.frequency(together, true);
+				// (which ones is a matter of time: the heap is to do for a virtual stack of each of those not opened yet)
+				assertTrue(room + " images' room: " + memory + " bytes in memory", memory <= HeapFit.heapForTests - HeapFit.headroom(2, 2L * w * h) && (room < 30 || memory > 0));
+				if (patience > 0) assertEquals(names(files), titles(images));
 				assertTrue(virtual > 0);
 				assertEquals("lines", virtual, lines().size());
 				images.clear();
 			}
 		}
+	}
+
+	/**
+	 * Where the images do not all fit, the first ones leave the others enough
+	 * for a virtual stack each. Opened one after another they fill the heap,
+	 * and those after them, which take a few planes each too, do not open.
+	 */
+	@Test
+	public void roomForTheOthersAsVirtualStacks() throws Exception {
+		int w = 1024, h = 1024, z = 8, n = 24;
+		List<File> files = new ArrayList<File>();
+		for (int k = 0; k < n; k++) {
+			files.add(new File(tmp.getRoot(), String.format("v%02d.tif", k)));
+			new ParallelWriteNative().parallelWriteTiff(files.get(k).getPath(), new byte[z][w * h], w, h, z, 8);
+		}
+		long plane = HeapFit.needed(1, (long) w * h);
+		MemoryFallbackTest.collectAll();
+		HeapFit.heapForTests = HeapFit.held() + HeapFit.tracked() + HeapFit.headroom(z, (long) w * h) + 12 * z * plane;
+		List<ImagePlus> images = dropped(files);
+		assertEquals(names(files), titles(images));
+		int virtual = 0;
+		for (ImagePlus imp : images) if (imp.getStack().isVirtual()) virtual++;
+		assertTrue(virtual + " virtual", virtual >= 13 && virtual < n);
+		long held = 0;
+		for (ImagePlus imp : images) held += HeapFit.heldBy(imp);
+		assertTrue("room for the others: " + held / plane + " planes in memory, " + virtual + " virtual", held + 2 * virtual * plane <= 12 * z * plane);
+	}
+
+	/** Files of z planes of 1 MB each; of zeros (a hundredth of it in the file) unless raw. */
+	private List<File> megabytes(String name, int n, int z, boolean raw) {
+		List<File> files = new ArrayList<File>();
+		for (int k = 0; k < n; k++) {
+			byte[][] s = new byte[z][MB];
+			if (raw) for (byte[] plane : s) new Random(k).nextBytes(plane);
+			files.add(new File(tmp.getRoot(), String.format("%s%03d.tif", name, k)));
+			new ParallelWriteNative().parallelWriteTiff(files.get(k).getPath(), s, 1000, 1000, z, 8);
+		}
+		return files;
+	}
+
+	private static void lengthen(File f, int megabytes) throws Exception {
+		try (RandomAccessFile r = new RandomAccessFile(f, "rw")) {
+			r.setLength((long) megabytes * MB);
+		}
+	}
+
+	/** What the plugin's planes take, once those of images no longer open are collected (the heap would grow by them in the middle of a test). */
+	private static long taken() throws Exception {
+		// (ImageJ keeps the last image a thread showed in a macro's way, also of threads that ended)
+		Field last = WindowManager.class.getDeclaredField("tempImageTable");
+		last.setAccessible(true);
+		((Map<?, ?>) last.get(null)).clear();
+		for (int k = 0; k < 100 && HeapFit.tracked() > 0; k++) {
+			HeapFit.collect();
+			Thread.sleep(10);
+		}
+		return HeapFit.held() + HeapFit.tracked();
+	}
+
+	/** This much heap for images of planes of 1 MB, beside what is taken. */
+	private static void room(int planes, int megabytes) throws Exception {
+		HeapFit.heapForTests = taken() + HeapFit.headroom(planes, MB) + megabytes * HeapFit.needed(1, MB);
+	}
+
+	private static int virtual(List<ImagePlus> images) {
+		int virtual = 0;
+		for (ImagePlus imp : images) if (imp.getStack().isVirtual()) virtual++;
+		return virtual;
+	}
+
+	/** Images that just fit all open in memory, beside a big file that opened by itself before the others' sizes are looked at. */
+	@Test
+	public void theBigFileIsCountedOnce() throws Exception {
+		File big = megabytes("big", 1, 20, false).get(0);
+		lengthen(big, 68);
+		List<File> files = megabytes("s", 24, 14, false);
+		files.add(0, big);
+		files.addAll(0, megabytes("r", 4, 1, true));
+		String[] paths = files.stream().map(File::getPath).toArray(String[]::new);
+		room(20, 24 * 14 + 20 + 4 + 4); // (4 to spare)
+		List<ImagePlus> images = new ArrayList<ImagePlus>();
+		CountDownLatch looked = holdFrom(8);
+		try (FolderPrefetch p = FolderPrefetch.startDropped(paths, 8, HeapFit.heapForTests)) {
+			assertFalse(p.handles(4));
+			assertFalse("looked at before the first", p.looked());
+			long before = HeapFit.held();
+			new PRT(paths[4], false).getImp().show();
+			assertTrue("not in memory", HeapFit.held() - before >= 20 * MB);
+			for (int k = 0; k < 28; k++) {
+				if (k == 7) {
+					assertTrue("not looked at", p.looked());
+					looked.countDown();
+				}
+				images.add(p.take(p.next()));
+				images.get(k).show();
+			}
+		}
+		assertEquals(28, images.size());
+		assertEquals("virtual", 0, virtual(images));
+	}
+
+	/** Has the files from this index on read only once the latch it returns is released, so that none of them is open before. */
+	private static CountDownLatch holdFrom(int first) {
+		CountDownLatch looked = new CountDownLatch(1);
+		FolderPrefetch.readsForTests = i -> {
+			try {
+				assertTrue(i < first || looked.await(60, TimeUnit.SECONDS));
+			}
+			catch (InterruptedException e) {
+				throw new RuntimeException(e);
+			}
+		};
+		return looked;
+	}
+
+	/** When the sizes are looked at late, the images taken before count too. */
+	@Test
+	public void theImagesTakenBeforeCount() throws Exception {
+		List<File> files = megabytes("r", 4, 1, true);
+		files.addAll(megabytes("s", 16, 8, false));
+		File last = megabytes("t", 1, 8, false).get(0);
+		lengthen(last, 35);
+		files.add(last);
+		String[] paths = files.stream().map(File::getPath).toArray(String[]::new);
+		room(8, 130); // (of 140 MB)
+		List<ImagePlus> images = new ArrayList<ImagePlus>();
+		CountDownLatch looked = holdFrom(7);
+		try (FolderPrefetch p = FolderPrefetch.startDropped(paths, 8, HeapFit.heapForTests)) {
+			for (int k = 0; k < paths.length; k++) {
+				if (k == 7) {
+					assertTrue("not looked at", p.looked());
+					looked.countDown();
+				}
+				images.add(p.take(p.next()));
+				images.get(k).show();
+			}
+		}
+		assertEquals(names(files), titles(images));
+		assertTrue(virtual(images) + " virtual", virtual(images) >= 4);
+	}
+
+	/** ImageJ's copies of the shown planes, which HeapFit does not count, are left room when they decide whether many small images fit. */
+	@Test
+	public void roomForTheCopiesOnTheScreen() throws Exception {
+		int n = 200, side = 512;
+		List<File> files = new ArrayList<File>();
+		for (int k = 0; k < n; k++) {
+			files.add(new File(tmp.getRoot(), String.format("c%03d.tif", k)));
+			new ParallelWriteNative().parallelWriteTiff(files.get(k).getPath(), new short[2][side * side], side, side, 2, 16);
+		}
+		long planes = n * HeapFit.needed(2, 2L * side * side), copies = n * HeapFit.needed(1, side * side);
+		for (boolean fits : new boolean[] { false, true }) {
+			HeapFit.heapForTests = taken() + HeapFit.headroom(2, 2L * side * side) + planes + (fits ? copies + copies / 8 : copies / 8);
+			List<ImagePlus> images = dropped(files);
+			assertEquals(names(files), titles(images));
+			long held = copies;
+			for (ImagePlus imp : images) held += HeapFit.heldBy(imp);
+			assertTrue("in memory: " + held, held < HeapFit.heapForTests);
+			assertEquals("virtual: " + virtual(images), fits, virtual(images) == 0);
+			images.clear();
+		}
+	}
+
+	/** Images of a single plane, which take no less as virtual stacks, open in memory as far as they fit. */
+	@Test
+	public void singlePlanesThatDoNotFit() throws Exception {
+		int n = 12 + (int) (HeapFit.headroom(1, MB) / HeapFit.needed(1, MB)) + 8; // (more than the heap, so that they are looked at)
+		List<File> files = megabytes("p", n, 1, false);
+		room(1, 12);
+		List<ImagePlus> images = dropped(files);
+		assertEquals("in memory", 12, images.size() - virtual(images), 1);
+	}
+
+	/** Once there is no memory for one image at all, none with planes as big is tried until an image is closed; smaller ones are. */
+	@Test
+	public void notTriedAgainWhileTheHeapIsFull() throws Exception {
+		List<File> files = tiffs("n", 1);
+		files.addAll(megabytes("p", 60, 1, false));
+		files.addAll(tiffs("o", 4));
+		files.addAll(megabytes("q", 2, 1, false));
+		String[] paths = files.stream().map(File::getPath).toArray(String[]::new);
+		HeapFit.allocatedForTests = new ArrayList<WeakReference<Object>>() {
+			@Override
+			public boolean add(WeakReference<Object> plane) {
+				Object p = plane.get();
+				if (p instanceof byte[] && ((byte[]) p).length == MB) throw new OutOfMemoryError("Java heap space");
+				return true;
+			}
+		};
+		List<String> tried = Collections.synchronizedList(new ArrayList<String>());
+		PRT.readsForTests = path -> tried.add(new File(path).getName());
+		int failed = 0;
+		try (FolderPrefetch p = FolderPrefetch.startDropped(paths, 4, 64L << 30)) {
+			for (int k = 0; k < paths.length; k++) {
+				if (k == paths.length - 1) {
+					// (an image was closed, and there is memory again)
+					HeapFit.allocatedForTests = null;
+					Interpreter.removeBatchModeImage(WindowManager.getImage(WindowManager.getIDList()[0]));
+				}
+				try {
+					p.take(p.next()).show();
+				}
+				catch (OutOfMemoryError e) {
+					failed++;
+				}
+			}
+		}
+		assertEquals("not opened", 61, failed);
+		assertEquals("opened", 5, shown().size());
+		assertEquals("tried " + tried, 1, Collections.frequency(tried, "q001.tif"));
+		int big = 0;
+		for (String name : tried) if (name.startsWith("p") || name.equals("q000.tif")) big++;
+		assertTrue("tried " + tried, big <= 30);
 	}
 
 	/** An image there is no memory for at all says so; a text list ends there, dropped files after it open. */
@@ -404,6 +628,99 @@ public class DroppedTest {
 		global.pixelWidth = 7;
 		new ImagePlus().setGlobalCalibration(global);
 		assertNull("a global calibration", FolderPrefetch.startDropped(paths, 24, heap));
+		new ImagePlus().setGlobalCalibration(null);
+		Prefs.useInvertingLut = true;
+		assertNull("the inverting table", FolderPrefetch.startDropped(paths, 24, heap));
+	}
+
+	/** What is dropped on the window opens. */
+	@Test
+	public void theListenerOpensWhatIsDropped() throws Exception {
+		List<File> files = tiffs("d", 4);
+		DragDropListener.open(new Transferable() {
+			@Override
+			public DataFlavor[] getTransferDataFlavors() {
+				return new DataFlavor[] { DataFlavor.javaFileListFlavor };
+			}
+
+			@Override
+			public boolean isDataFlavorSupported(DataFlavor flavor) {
+				return flavor.isFlavorJavaFileListType();
+			}
+
+			@Override
+			public Object getTransferData(DataFlavor flavor) {
+				return files;
+			}
+		}, DataFlavor.javaFileListFlavor);
+		finish();
+		assertEquals(names(files), titles(shown()));
+	}
+
+	/** An item whose path cannot even be looked at says so, and the others open. */
+	@Test
+	public void aPathThatCannotBeLookedAt() throws Exception {
+		List<File> files = tiffs("p", 4), all = new ArrayList<File>(files);
+		all.add(2, new File("no\0path.tif"));
+		assertEquals(names(files), titles(dropped(all)));
+		List<String> lines = lines();
+		// (each system words it differently: all name the path)
+		assertEquals(lines.toString(), 1, lines.stream().filter(l -> l.contains("path.tif")).count());
+	}
+
+	/** A folder of images dropped beside files goes the way of one dropped alone, by its dialog (which a test cannot show). */
+	@Test
+	public void aFolderAmongFiles() throws Exception {
+		assumeTrue(GraphicsEnvironment.isHeadless());
+		File folder = tmp.newFolder("folder");
+		Files.copy(tiff("f.tif", 2, 1).toPath(), new File(folder, "f.tif").toPath());
+		assertEquals(Collections.emptyList(), dropped(Collections.singletonList(folder)));
+		List<String> alone = lines();
+		assertTrue("no word of the dialog", alone.toString().contains("HeadlessException") || alone.toString().contains("DISPLAY"));
+		List<File> files = tiffs("p", 4), all = new ArrayList<File>(files);
+		all.add(1, folder);
+		assertEquals(names(files), titles(dropped(all)));
+		assertEquals(alone, lines());
+	}
+
+	/** The optical density with ImageJ's "Use inverting lookup table" is that of files dropped alone, also of those shown once it is switched on. */
+	@Test
+	public void opticalDensityWithTheInvertingTable() throws Exception {
+		List<File> files = InvertingTable.files(tmp.getRoot(), 24);
+		for (int from : new int[] { 0, 5 }) {
+			try (InvertingTable on = new InvertingTable(from)) {
+				List<ImagePlus> images = dropped(files);
+				assertEquals(24, images.size());
+				InvertingTable.assertDensities(images, 24 - from);
+			}
+		}
+	}
+
+	/** Where memory runs short, a file read ahead whose turn was before gives its memory up too, and is read again. */
+	@Test
+	public void theMemoryOfAFileBefore() throws Exception {
+		FolderPrefetch.patience = 0;
+		List<File> files = tiffs("e", 6);
+		String[] paths = files.stream().map(File::getPath).toArray(String[]::new);
+		CountDownLatch slow = new CountDownLatch(1);
+		FolderPrefetch.readsForTests = i -> {
+			if (i == 3) throw new OutOfMemoryError("(for tests)");
+			try {
+				assertTrue(slow.await(60, TimeUnit.SECONDS));
+			}
+			catch (InterruptedException e) {
+				throw new RuntimeException(e);
+			}
+		};
+		List<String> read = Collections.synchronizedList(new ArrayList<String>());
+		PRT.readsForTests = path -> read.add(new File(path).getName());
+		try (FolderPrefetch p = FolderPrefetch.startDropped(paths, 24, 64L << 30)) {
+			assertEquals(3, p.next());
+			slow.countDown();
+			assertEquals("e003.tif", p.take(3).getTitle());
+			for (int i; (i = p.next()) >= 0;) p.take(i);
+		}
+		assertEquals("e000.tif read twice: " + read, 2, Collections.frequency(read, "e000.tif"));
 	}
 
 	/** An image much bigger than its compressed file tells, and than the others, is read with every core. */
@@ -422,7 +739,7 @@ public class DroppedTest {
 			for (int k = 0; k < paths.length; k++) assertNotNull(p.take(p.next()));
 			assertEquals("all taken", -1, p.next());
 		}
-		int all = Runtime.getRuntime().availableProcessors();
+		int all = ParallelReadNative.threadLimit(); // (this thread's own: every core, or what OMP_NUM_THREADS says)
 		assertEquals(all, (int) threads.get("zeros.tif"));
 		assertEquals(2, (int) threads.get("a008.tif"));
 	}

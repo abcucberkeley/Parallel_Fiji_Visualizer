@@ -382,12 +382,12 @@ public class TextListTest {
 	}
 
 	/**
-	 * With ImageJ's "Use inverting lookup table" the optical density is that of
+	 * With ImageJ's "Use inverting lookup table" the uncalibrated optical density is that of
 	 * files opened one by one: show() inverts the table, and an image that had
 	 * its calibration before that measures with the table as it was.
 	 */
 	@Test
-	public void opticalDensityWithTheInvertingTable() throws Exception {
+	public void opticalDensityOfStacksWithTheInvertingTable() throws Exception {
 		List<String> lines = new ArrayList<String>();
 		for (int f = 0; f < 4; f++) {
 			// (one plane and several, without ImageJ's description)
@@ -420,6 +420,28 @@ public class TextListTest {
 			means.add(imp.getStatistics(Measurements.MEAN).mean);
 		}
 		return means;
+	}
+
+	/**
+	 * With ImageJ's "Use inverting lookup table" the optical density is that of
+	 * files opened one by one, also of those shown once it is switched on: an
+	 * image that had its calibration before show() inverts its table measures
+	 * with the table as it was.
+	 */
+	@Test
+	public void opticalDensityWithTheInvertingTable() throws Exception {
+		List<String> lines = new ArrayList<String>();
+		for (File f : InvertingTable.files(tmp.getRoot(), 24)) lines.add(f.getPath());
+		for (int from : new int[] { 0, 5 }) {
+			try (InvertingTable on = new InvertingTable(from)) {
+				InvertingTable.assertDensities(shown(() -> oneAfterAnother(lines)).images, 24 - from);
+			}
+			try (InvertingTable on = new InvertingTable(from)) {
+				List<ImagePlus> images = imported(lines).images;
+				assertEquals(24, images.size());
+				InvertingTable.assertDensities(images, 24 - from);
+			}
+		}
 	}
 
 	/** While images do not fit in memory none is read ahead: each would be read again without the others. */
