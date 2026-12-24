@@ -1052,6 +1052,8 @@ public class OpeningWindowTest {
 			for (Component b : c.getComponents()) {
 				if (b instanceof Container && press((Container) b, label)) return true;
 				if (!(b instanceof Button) || !((Button) b).getLabel().trim().equals(label)) continue;
+				// (macOS: Java itself crashes, in its drawing thread, if a dialog of ImageJ's is closed as soon as it shows; also without the plugin)
+				if (IJ.isMacOSX()) sleep(800);
 				ActionEvent e = new ActionEvent(b, ActionEvent.ACTION_PERFORMED, label);
 				inItsLoop(() -> {
 					for (ActionListener l : ((Button) b).getActionListeners()) l.actionPerformed(e);
