@@ -23,24 +23,55 @@ public final class FailedStep {
 	public void tell(String file, Throwable e) {
 		try {
 			if (!isTheWindows()) return;
-			String is = e.getMessage() != null ? e.getMessage() : e.toString();
-			if (e instanceof OutOfMemoryError) is = "Not enough memory to read the plane: " + is;
-			String why = is.contains(file) ? is : file + ": " + is;
-			synchronized (told) {
-				// (a Zarr's errors name the chunk's file, another one a few planes on)
-				if (!told.add(why.replaceAll("[0-9]+", ""))) return;
-			}
+			String why = why(file, e);
 			String then = isOpenings() ? "The slider still goes to other planes. If they fail too, open the file again."
 				: "Its slider may not move the image any more. Open the file again.";
-			// Later, as the step holds the image's lock and the message waits for the user.
-			// And not by IJ.error, which would abort a macro that has nothing to do with it
-			EventQueue.invokeLater(() -> IJ.showMessage("Parallel Fiji Visualizer",
-				why + "\n \nThe window may still show the plane before, under the new slice number: do not measure in it."
-					+ "\n" + then));
+			if (isNew(why)) show(why + "\n \nThe window may still show the plane before, under the new slice number: do not measure in it."
+				+ "\n" + then);
 		}
 		catch (Throwable none) {
 			// (no memory for the message either: the caller throws e)
 		}
+	}
+
+	/**
+	 * The same of one file of a folder's stack. True if the window asked for
+	 * the plane, which then is to show an empty one in its place: the other
+	 * files can still be shown. The Log names each such file.
+	 */
+	public boolean tellOfOne(String file, Throwable e) {
+		try {
+			if (!isTheWindows()) return false;
+			String why = why(file, e);
+			synchronized (told) {
+				if (!told.add("Log: " + why)) return true;
+			}
+			FolderPrefetch.log(why);
+			if (isNew(why)) show(why + "\n \nThe window shows an empty plane in its place: do not measure in it."
+				+ "\nThe Log lists other files of which this is so. The rest of the folder can be shown.");
+			return true;
+		}
+		catch (Throwable none) {
+			return false;
+		}
+	}
+
+	private static String why(String file, Throwable e) {
+		String is = e.getMessage() != null ? e.getMessage() : e.toString();
+		if (e instanceof OutOfMemoryError) is = "Not enough memory to read the plane: " + is;
+		return is.contains(file) ? is : file + ": " + is;
+	}
+
+	private boolean isNew(String why) {
+		synchronized (told) {
+			// (a Zarr's errors name the chunk's file, another one a few planes on)
+			return told.add(why.replaceAll("[0-9]+", ""));
+		}
+	}
+
+	/** Later, as the step holds the image's lock and the message waits for the user. And not by IJ.error, which would abort a macro that has nothing to do with it. */
+	private static void show(String message) {
+		EventQueue.invokeLater(() -> IJ.showMessage("Parallel Fiji Visualizer", message));
 	}
 
 	/**

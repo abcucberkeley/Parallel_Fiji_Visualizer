@@ -85,6 +85,11 @@ public final class TiffImage {
 		}
 	}
 
+	/** The file as {@link #open} describes it, but nothing of it is read ahead: for planes read later ({@link #readBlock}). */
+	static TiffImage describe(String path) {
+		return new TiffImage(path);
+	}
+
 	/** The file's state when it was opened; null if it could not be told. */
 	private final List<Object> opened;
 

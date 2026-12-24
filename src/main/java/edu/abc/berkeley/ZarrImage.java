@@ -185,6 +185,42 @@ public final class ZarrImage {
 		return (kind == 'f' && bits == 16) || kind == 'h';
 	}
 
+	/**
+	 * How many planes that follow each other in ImageJ's czt order lie in the
+	 * same chunks, so that reading fewer reads chunks more often: those of the
+	 * chunk's z and of every channel, and of its time points where a chunk
+	 * holds all z.
+	 */
+	public long planesPerChunk() {
+		if (chunks == null) return 1;
+		long z = Math.min(depth(), axes[Z] < 0 ? 1 : Math.max(1, chunks[axes[Z]]));
+		long t = z < depth() || axes[T] < 0 ? 1 : Math.min(frames(), Math.max(1, chunks[axes[T]]));
+		// (one plane of every channel are planes of different chunks, if each has its own)
+		return z * t == 1 && (axes[C] < 0 || chunks[axes[C]] <= 1) ? 1 : channels() * z * t;
+	}
+
+	/** Planes [first, last) of the image in ImageJ's czt order, in as few reads as they take. */
+	public Object[] readPlanes(int first, int last) {
+		final int c = (int) channels(), z = (int) depth();
+		Object[] planes = new Object[last - first];
+		for (int p = first; p < last;) {
+			int c0 = p % c, z0 = p / c % z, t0 = p / c / z, left = last - p;
+			int c1 = Math.min(c, c0 + left), z1 = z0 + 1, t1 = t0 + 1;
+			if (c0 == 0 && left >= c) z1 = Math.min(z, z0 + left / c);
+			if (c1 - c0 == c && z1 - z0 == z) t1 = t0 + left / c / z;
+			Object[] read;
+			try {
+				read = read(new long[] { 0, 0, z0, c0, t0 }, new long[] { width(), height(), z1, c1, t1 });
+			}
+			catch (RuntimeException e) {
+				throw whyNotRead(e);
+			}
+			System.arraycopy(read, 0, planes, p - first, read.length);
+			p += read.length;
+		}
+		return planes;
+	}
+
 	// --- Reading ---
 
 	/**

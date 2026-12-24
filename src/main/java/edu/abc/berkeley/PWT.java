@@ -87,6 +87,9 @@ public class PWT {
 	}
 
 	private static void writeTiff(ImagePlus cImagePlus, ImageStack cImageStack, String fileName) {
+		// (a folder's file also by the writer below, which would leave it whole
+		// but replace one of the folder's images by all of them)
+		if(cImageStack instanceof ParallelVirtualStack && ((ParallelVirtualStack) cImageStack).fileNames() != null) refuseOwnSource(cImagePlus, new File(fileName));
 		// Special case for ImageJ images
 		FileInfo info = cImagePlus.getOriginalFileInfo();
 		if(info!=null) {
@@ -251,7 +254,23 @@ public class PWT {
 				&& isOrIsIn(new File(info.directory, info.fileName), target);
 			if(!own && stack instanceof VirtualStack) own = isFileOf((VirtualStack) stack, target);
 		}
-		if(own) throw new RuntimeException("Could not save " + target.getName() + ": the image is a virtual stack that is read\n"
+		if(own) refuse(target);
+	}
+
+	/** The same for a folder that does not exist yet, but would be in one of the Zarr folders that a folder's stack is read from, perhaps in place of a chunk not stored. */
+	static void refuseInFolderOfOwn(ImagePlus imp, File target) {
+		ImageStack stack = imp.getStack();
+		if(!(stack instanceof ParallelVirtualStack) || ((ParallelVirtualStack) stack).fileNames() == null) return;
+		File in = target.getAbsoluteFile().getParentFile();
+		while(in != null && !in.exists()) in = in.getParentFile();
+		for(String name : in == null ? new String[0] : ((ParallelVirtualStack) stack).fileNames()) {
+			File file = new File(((ParallelVirtualStack) stack).getDirectory(), name);
+			if(file.isDirectory() && isOrIsIn(in, file)) refuse(target);
+		}
+	}
+
+	private static void refuse(File target) {
+		throw new RuntimeException("Could not save " + target.getName() + ": the image is a virtual stack that is read\n"
 			+ "from there as it is shown and saved, and would be lost; choose another name");
 	}
 
@@ -261,15 +280,21 @@ public class PWT {
 			String folder = stack.getDirectory();
 			// (the slices of one file have one name: looked at once)
 			Set<String> names = new LinkedHashSet<String>();
-			for(int i = 1, n = stack.getSize(); folder != null && i <= n; i++) {
-				String name = stack.getFileName(i);
+			// (every file of a folder the plugin reads, also of slices deleted since: they are read along with others)
+			String[] all = stack instanceof ParallelVirtualStack ? ((ParallelVirtualStack) stack).fileNames() : null;
+			for(int i = 1, n = all != null ? all.length : stack.getSize(); folder != null && i <= n; i++) {
+				String name = all != null ? all[i - 1] : stack.getFileName(i);
 				if(name != null && names.add(name) && name.equalsIgnoreCase(target.getName()) && isOrIsIn(new File(folder, name), target)) return true;
 			}
 			// Under another name it can be one of them too: through a link, symbolic or hard
 			String[] files = names.toArray(new String[0]);
+			// (of a Zarr folder also the array in it that is read)
+			String[] read = stack instanceof ParallelVirtualStack ? ((ParallelVirtualStack) stack).filePaths() : null;
 			AtomicBoolean same = new AtomicBoolean();
 			FolderPrefetch.lookUp(files.length, i -> {
-				if(!same.get() && isSame(new File(folder, files[i]), target)) same.set(true);
+				if(same.get()) return;
+				File file = new File(folder, files[i]);
+				if(read != null && file.isDirectory() ? isWithin(file, target) || isWithin(new File(read[i]), target) : isSame(file, target)) same.set(true);
 			});
 			return same.get();
 		}
@@ -277,6 +302,11 @@ public class PWT {
 			// (a stack of no files has no names to give)
 		}
 		return false;
+	}
+
+	/** Whether target, which exists, is the Zarr folder, a folder it is in, or one in it. */
+	private static boolean isWithin(File zarr, File target) {
+		return isOrIsIn(zarr, target) || isOrIsIn(target, zarr);
 	}
 
 	private static boolean isSame(File a, File b) {

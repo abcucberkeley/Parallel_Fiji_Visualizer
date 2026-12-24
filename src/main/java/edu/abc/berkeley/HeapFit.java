@@ -9,6 +9,7 @@ import java.lang.ref.SoftReference;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -321,6 +322,40 @@ public final class HeapFit {
 	}
 
 	/**
+	 * Whether planes of planeBytes each cannot be in the heap beside those of
+	 * ImageJ's open images, whatever is collected: only what is certain counts
+	 * (no headroom, nor planes that may be garbage). Images that do not fit
+	 * need not exceed: they may run the heap out.
+	 */
+	static boolean exceeds(long planes, long planeBytes) {
+		long free = heap() - needed(planes, planeBytes);
+		// (an array that several images or slices show is there once)
+		Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
+		for (ImagePlus imp : images()) {
+			if (free < 0) return true;
+			try {
+				if (Opening.isRead(imp)) {
+					// (its planes are there or claimed; its stack would be waited for)
+					free -= needed(imp.getStackSize(), (long) imp.getWidth() * imp.getHeight() * imp.getBytesPerPixel());
+					continue;
+				}
+				ImageStack stack = imp.getStack();
+				if (stack.isVirtual()) continue;
+				long arrays = 0;
+				for (int i = 1; i <= stack.getSize(); i++) {
+					Object p = stack.getPixels(i);
+					if (p != null && seen.add(p)) arrays++;
+				}
+				free -= needed(arrays, (long) stack.getWidth() * stack.getHeight() * imp.getBytesPerPixel());
+			}
+			catch (RuntimeException e) {
+				// (closed meanwhile: it is not certain to stay)
+			}
+		}
+		return free < 0;
+	}
+
+	/**
 	 * The heap for an image's planes, claimed until it is released (other
 	 * opens count it meanwhile; the calling thread's allocation of them takes
 	 * it over), or null when they do not fit (see the class comment).
@@ -412,13 +447,16 @@ public final class HeapFit {
 		return tracked(null);
 	}
 
+	/** What the lines of virtualMessage have in common. */
+	static final String VIRTUAL = ": opened as a virtual stack, which reads its planes as they are shown: ";
+
 	/**
 	 * The line that tells the user an image opens as a virtual stack, and why:
 	 * it does not fit (see the class comment), or the heap ran short while its
 	 * planes were allocated.
 	 */
 	static String virtualMessage(String title, long planes, long planeBytes, boolean ranShort) {
-		String virtual = title + ": opened as a virtual stack, which reads its planes as they are shown: ";
+		String virtual = title + VIRTUAL;
 		if (ranShort) return virtual + "Fiji's memory ran short while its " + size(planes * planeBytes) + " were read";
 		List<ImagePlus> images = images();
 		long held = held(images), free;

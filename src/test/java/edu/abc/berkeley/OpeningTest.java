@@ -1116,6 +1116,32 @@ public class OpeningTest {
 		assertEquals(0, HeapFit.claimed());
 	}
 
+	/** An image being read counts whole for a folder that may not fit, and is not waited for. */
+	@Test
+	public void anImageBeingReadExceeds() throws Exception {
+		long bytes = 60 * 50 * 2;
+		HeldOpening o = held();
+		ij.macro.Interpreter.batchMode = true;
+		ij.macro.Interpreter.addBatchModeImage(o.imp);
+		try {
+			assertTrue(Opening.isRead(o.imp));
+			for (boolean whole : new boolean[] { false, true }) {
+				if (whole) o.go();
+				HeapFit.heapForTests = HeapFit.needed(PLANES, bytes) + HeapFit.needed(7, bytes);
+				assertEquals(false, within(later(() -> HeapFit.exceeds(7, bytes)), 5000));
+				HeapFit.heapForTests--;
+				assertEquals(true, within(later(() -> HeapFit.exceeds(7, bytes)), 5000));
+				HeapFit.heapForTests = -1;
+			}
+			assertFalse(Opening.isRead(o.imp));
+		}
+		finally {
+			ij.macro.Interpreter.removeBatchModeImage(o.imp);
+			ij.macro.Interpreter.batchMode = false;
+		}
+		o.close();
+	}
+
 	/** Of an image of few planes every one can be seen early, if the heap has room. */
 	@Test
 	public void fewPlanes() throws Exception {

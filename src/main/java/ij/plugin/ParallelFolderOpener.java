@@ -6,8 +6,10 @@ import java.io.*;
 import java.awt.event.*;
 import java.awt.image.ColorModel;
 import java.util.*;
+import java.util.function.Supplier;
 
 import edu.abc.berkeley.FastPlanes;
+import edu.abc.berkeley.FolderPlanes;
 import edu.abc.berkeley.FolderPrefetch;
 import edu.abc.berkeley.PRT;
 import edu.abc.berkeley.PRZ;
@@ -206,6 +208,7 @@ public class ParallelFolderOpener implements PlugIn {
 		// Matt: the TIFF whose description told the size, and its path until
 		// its Info has been looked at (see isDicom)
 		TiffImage described = null;
+		ZarrImage describedZarr = null;
 		String infoOf = null;
 		SeriesLayout layout = null;
 		int firstZ = -1;
@@ -213,6 +216,14 @@ public class ParallelFolderOpener implements PlugIn {
 		// Matt: why the first TIFF the check below passed by could not be
 		// opened, thrown if no file tells the size
 		RuntimeException unopened = null;
+		// PFV: the files as planes that are read as they are shown (null: they are
+		// opened one after another, below)
+		FolderPlanes planes = null;
+		// (makes them, where the files allow it; the slices there were before
+		// each file, and how many files were taken when memory ran short)
+		Supplier<FolderPlanes> asPlanes = null;
+		int[] before = {};
+		int reached = 0;
 		try {
 			for (int i=0; i<list.length; i++) {
 				Opener opener = new Opener();
@@ -254,6 +265,7 @@ public class ParallelFolderOpener implements PlugIn {
 				else if(ZarrMetadata.isZarr(new File(cFile))) {
 					ZarrImage zarr = ZarrImage.open(new File(cFile));
 					IJ.redirectErrorMessages(false);
+					describedZarr = zarr;
 					width = (int)zarr.width();
 					height = (int)zarr.height();
 					if (this.bitDepth==0) {
@@ -421,14 +433,37 @@ public class ParallelFolderOpener implements PlugIn {
 			// window subtitle (60 characters at most) shows the tile/time point
 			// of the current slice instead of a shared prefix
 			String[] labels = SeriesLayout.distinguishingNames(files);
+			// PFV: TIFFs and Zarrs of one size and type, shown as they are, need not be opened
+			// one by one for a virtual stack, and are one if they do not fit in memory
+			before = new int[files.length];
+			if (scale==100.0 && !convertToRGB && !(stackWidth>0 && stackHeight>0) && !dicomImages && !openAsSeparateImages) {
+				final TiffImage known = described;
+				final SeriesLayout grid = layout;
+				final String folder = directory;
+				final int bits = bitDepth;
+				final String[] names = files;
+				asPlanes = () -> FolderPlanes.of(folder, names, openAsVirtualStack ? names : labels, known, grid, bits, !openAsVirtualStack);
+			}
+			if (asPlanes!=null && openAsVirtualStack)
+				planes = asPlanes.get();
+			else if (asPlanes!=null && (FolderPlanes.exceedMemory(described, files.length) || FolderPlanes.exceedMemory(describedZarr, files.length))) {
+				planes = asPlanes.get();
+				if (planes!=null && !planes.exceedMemory()) planes = null;
+				if (planes!=null) planes.sayVirtual(false);
+			}
+			if (planes!=null) planes.say(0);
+			else if (openAsVirtualStack) FolderPlanes.sayZarrsAreBlank(directory, files);
 			// Matt: small TIFFs and Zarrs are read several at a time, ahead of
 			// this loop, which still takes them one by one in order
-			FolderPrefetch prefetch = openAsVirtualStack ? null : FolderPrefetch.start(directory, files, described);
+			FolderPrefetch prefetch = openAsVirtualStack || planes!=null ? null : FolderPrefetch.start(directory, files, described);
 			ProgressEstimator.beginBatch(files.length);
+			FolderPrefetch.keepVirtual();
 			try {
 			// open images as stack
-			for (int i=0; i<files.length; i++) {
+			for (int i=0; planes==null && i<files.length; i++) {
 				ProgressEstimator.batchItem(i+1);
+				reached = i;
+				before[i] = stack!=null ? stack.size() : 0;
 				Opener opener = new Opener();
 				opener.setSilentMode(true);
 				IJ.redirectErrorMessages(true);
@@ -612,8 +647,38 @@ public class ParallelFolderOpener implements PlugIn {
 			}
 			
 		} catch(OutOfMemoryError e) {
-			IJ.outOfMemory("FolderOpener");
-			if (stack!=null) stack.trim();
+			// PFV: the whole folder as a virtual stack, not a part of it in memory
+			if (asPlanes!=null && !openAsVirtualStack)
+				planes = FolderPlanes.afterShortage(stack, asPlanes);
+			FolderPrefetch.endVirtual(planes==null);
+			if (planes!=null) {
+				IJ.redirectErrorMessages(false);
+				planes.say(reached);
+				planes.sayVirtual(true);
+			} else {
+				if (stack!=null) stack.trim();
+				int whole = reached;
+				while (whole>0 && before[whole]>(stack!=null ? stack.size() : 0)) whole--;
+				if (before.length>0)
+					IJ.log(title + ": opened in part only, as Fiji's memory ran short: " + (before.length-whole) + " of its " + before.length + " files are missing or incomplete");
+				IJ.outOfMemory("FolderOpener");
+				IJ.redirectErrorMessages(false);
+			}
+		} finally {
+			FolderPrefetch.endVirtual(true);
+		}
+		if (planes!=null) {
+			stack = null;
+			allSameCalibration = true;
+			// PFV: the first file tells the rest, as of ImageJ's virtual stacks
+			ImagePlus one = planes.takeFirst();
+			fi = one.getOriginalFileInfo();
+			info1 = (String)one.getProperty("Info");
+			cal = one.getCalibration();
+			min = one.getProcessor().getMin();
+			max = one.getProcessor().getMax();
+			stack = new ParallelVirtualStack(planes);
+			stack.setColorModel(one.getProcessor().getColorModel());
 		}
 		if (stack!=null && stack.size()>0) {
 			
@@ -633,7 +698,8 @@ public class ParallelFolderOpener implements PlugIn {
 			
 			ImagePlus imp2 = FolderPrefetch.newImage(title, stack);
 			
-			if (imp2.getType()==ImagePlus.GRAY16 || imp2.getType()==ImagePlus.GRAY32)
+			// (PFV: of a virtual stack of 8-bit files the first one's too, as in memory)
+			if (imp2.getType()==ImagePlus.GRAY16 || imp2.getType()==ImagePlus.GRAY32 || planes!=null && imp2.getBitDepth()==8 && (min!=0 || max!=255))
 				imp2.getProcessor().setMinAndMax(min, max);
 			if (fi==null)
 				fi = new FileInfo();
@@ -694,6 +760,15 @@ public class ParallelFolderOpener implements PlugIn {
 					imp2.setDimensions(layout.channels, 1, layout.frames);
 					imp2.setOpenAsHyperStack(true);
 				}
+			}
+			// PFV: the same for planes that are read in this order already
+			if (planes!=null && planes.isHyperstack && !openAsVirtualStack) {
+				final ImagePlus planar = imp2;
+				final FolderPlanes grid = planes;
+				imp2 = FolderPrefetch.newImage(() -> HyperStackConverter.toHyperStack(planar, grid.channels, grid.depth, grid.frames, "xyczt", grid.channels<=7 ? "Composite" : "Color"));
+			} else if (planes!=null && planes.isHyperstack) {
+				imp2.setDimensions(planes.channels, planes.depth, planes.frames);
+				imp2.setOpenAsHyperStack(true);
 			}
 			if (arg==null && !saveImage) {
 				String time = (System.currentTimeMillis()-t0)/1000.0 + " seconds";
