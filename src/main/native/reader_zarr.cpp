@@ -31,6 +31,7 @@
 
 #include "jni_marshal.h"
 #include "stop_flag.h"
+#include "freed_aside.h"
 #include "edu_abc_berkeley_ParallelReadNative.h"
 
 namespace {
@@ -434,6 +435,9 @@ jobjectArray readToJava(JNIEnv* env, jstring fileName, jlongArray jStart, jlongA
 			cuts = cutsOf(w);
 			uint8_t fillElem[16];
 			fillValueElement(Zarr.get_fill_value(), Zarr.get_dtype(), fillElem);
+#ifdef _WIN32
+			pfv::roomForBuffer(w.thickest(X) * w.thickest(Y) * w.thickest(Z) * w.thickest(C) * w.thickest(T) * sizeof(S));
+#endif
 			buf = malloc(w.thickest(X) * w.thickest(Y) * w.thickest(Z) * w.thickest(C) * w.thickest(T) * sizeof(S));
 			if (buf == nullptr) problem = "Out of native memory reading the Zarr";
 			// Every combination of one piece per axis, the slowest axis outermost
@@ -461,6 +465,9 @@ jobjectArray readToJava(JNIEnv* env, jstring fileName, jlongArray jStart, jlongA
 		problem = "Parallel Zarr read failed";
 	}
 	const double freed = now();
+#ifdef _WIN32
+	if (problem.empty() && pfv::freeAside(env, buf)) buf = nullptr;
+#endif
 	free(buf);
 	endRead(before, !problem.empty());
 	if (timingWanted())

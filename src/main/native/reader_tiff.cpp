@@ -48,6 +48,7 @@
 #include "jni_marshal.h"
 #include "stop_flag.h"
 #include "raw_file.h"
+#include "freed_aside.h"
 #include "edu_abc_berkeley_ParallelReadNative.h"
 
 namespace {
@@ -129,7 +130,7 @@ uint64_t threadsFor(const TiffInfo& info, jlong zStart, jlong zEnd) {
 // 2.3-3.5 s for 67 GB); on Linux every thread first hands back a part of them
 // (MADV_DONTNEED, which threads do side by side), and free then only unmaps
 // the addresses: 0.05-0.07 s for 8.4 GB, 0.5-0.6 s for 67 GB on 48 cores.
-// Elsewhere free does it all.
+// Elsewhere free does it all, on Windows on a thread of its own (releaseAfter).
 void release(void* buf, uint64_t bytes) {
 #ifdef __linux__
 	const uint64_t piece = (uint64_t)64 << 20;
@@ -147,6 +148,16 @@ void release(void* buf, uint64_t bytes) {
 	(void)bytes;
 #endif
 	free(buf);
+}
+
+// The same at the end of a read, which on Windows does not wait for it
+void releaseAfter(JNIEnv* env, void* buf, uint64_t bytes) {
+#ifdef _WIN32
+	if (pfv::freeAside(env, buf)) return;
+#else
+	(void)env;
+#endif
+	release(buf, bytes);
 }
 
 // A read: the file, its description, and its slices [zStart, zStart + slices)
@@ -520,6 +531,9 @@ bool readImageJSlabs(JNIEnv* env, const Request& r, const ImageJStack& s, Delive
 	uint64_t per = (slabOverride > 0 ? slabOverride : imageJSlabBytes) / sliceBytes;
 	if (per < 1) per = 1;
 	if (per > r.slices) per = r.slices;
+#ifdef _WIN32
+	pfv::roomForBuffer(per * sliceBytes);
+#endif
 	void* buf = malloc((size_t)(per * sliceBytes));
 	if (buf == nullptr) {
 		pfv::throwRuntime(env, "Not enough native memory to read the TIFF");
@@ -539,7 +553,7 @@ bool readImageJSlabs(JNIEnv* env, const Request& r, const ImageJStack& s, Delive
 		tDeliver += now() - b;
 	}
 	const double t1 = now();
-	release(buf, per * sliceBytes);
+	releaseAfter(env, buf, per * sliceBytes);
 	if (timing())
 		fprintf(stderr, "    [native tiff] ImageJ stack read through a %.2f GB buffer: reads %.3f s, into Java planes %.3f s, free %.3f s (%.2f GB, threads %d)\n",
 			per * sliceBytes / 1e9, tRead, tDeliver, now() - t1, r.slices * sliceBytes / 1e9, omp_get_max_threads());
@@ -631,6 +645,9 @@ bool readSlabs(JNIEnv* env, const Request& r, const ImageJStack& s, Deliver deli
 	const uint64_t sliceBytes = r.sliceBytes(), per = tiffSlabSlices(r);
 	const double t0 = now();
 	void* buf = nullptr;
+#ifdef _WIN32
+	pfv::roomForBuffer(per * sliceBytes);
+#endif
 	if (per < r.slices && (buf = malloc((size_t)(per * sliceBytes))) == nullptr) {
 		pfv::throwRuntime(env, "Not enough native memory to read the TIFF");
 		return false;
@@ -667,7 +684,7 @@ bool readSlabs(JNIEnv* env, const Request& r, const ImageJStack& s, Deliver deli
 		ok = false;
 	}
 	const double t1 = now();
-	release(buf, per * sliceBytes);
+	releaseAfter(env, buf, per * sliceBytes);
 	if (timing())
 		fprintf(stderr, "    [native tiff] cpp-tiff read in %llu slab(s) through a %.2f GB buffer: reads %.3f s, into Java planes %.3f s, free %.3f s, total %.3f s (%.2f GB, threads %d)\n",
 			(unsigned long long)slabs, per * sliceBytes / 1e9, tRead, tDeliver, now() - t1, now() - t0, r.slices * sliceBytes / 1e9, omp_get_max_threads());
@@ -809,6 +826,35 @@ JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelReadNative_setTiffSlabBytes
 {
 	slabOverride = bytes > 0 ? (uint64_t)bytes : 0;
 }
+
+#ifdef _WIN32
+
+// For tests: see ParallelReadNative.java
+JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelReadNative_freedAsideForTests
+	(JNIEnv*, jclass, jlong least, jlong physical, jlong promised, jint holdMillis)
+{
+	pfv::FreedAside& a = pfv::freedAside();
+	AcquireSRWLockExclusive(&a.lock);
+	a.least = least > 0 ? (uint64_t)least : pfv::FreedAside::defaultLeast;
+	a.physical = physical;
+	a.promised = promised;
+	a.hold = (DWORD)holdMillis;
+	ReleaseSRWLockExclusive(&a.lock);
+}
+
+JNIEXPORT jlongArray JNICALL Java_edu_abc_berkeley_ParallelReadNative_freedAside
+	(JNIEnv* env, jclass)
+{
+	pfv::FreedAside& a = pfv::freedAside();
+	AcquireSRWLockExclusive(&a.lock);
+	const jlong v[3] = { (jlong)a.bytes, (jlong)a.count, (jlong)a.waits };
+	ReleaseSRWLockExclusive(&a.lock);
+	jlongArray out = env->NewLongArray(3);
+	if (out != nullptr) env->SetLongArrayRegion(out, 0, 3, v);
+	return out;
+}
+
+#endif
 
 // The most threads the native reads of the calling thread use from now on
 // (OpenMP keeps it per thread): readers of a folder's files opened at once
