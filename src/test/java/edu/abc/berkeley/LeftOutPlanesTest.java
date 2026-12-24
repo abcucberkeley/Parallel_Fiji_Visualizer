@@ -19,6 +19,7 @@ import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 
 import org.junit.After;
+import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Rule;
 import org.junit.Test;
@@ -48,6 +49,12 @@ public class LeftOutPlanesTest {
 		ParallelReadNative.setTiffSlabBytes(0);
 		ParallelReadNative.setZarrSlabBytes(1L << 30);
 		ParallelReadNative.limitThreads(0);
+	}
+
+	/** HeapFit knows an image's planes by the first, which the plugin never leaves out: those read here without it would count as held in every test after this. */
+	@AfterClass
+	public static void forgetsThePlanes() {
+		HeapFit.collect();
 	}
 
 	private File file(String name) {

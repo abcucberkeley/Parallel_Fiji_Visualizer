@@ -14,6 +14,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import java.awt.Color;
 import java.io.ByteArrayOutputStream;
@@ -1157,6 +1158,59 @@ public class OpeningTest {
 		}, "full"));
 		assertEquals("read early", 12, early.get());
 		for (int n = 1; n <= 12; n++) assertEquals(n - 1, within(plane(o, n), 5000));
+	}
+
+	/**
+	 * Near the heap's end a step reads one plane, without asking for a
+	 * collection, which it could wait seconds for: only once not even one
+	 * plane can be allocated.
+	 */
+	@Test
+	public void nearTheHeapsEnd() throws Exception {
+		for (boolean full : new boolean[] { false, true }) {
+			HeldOpening o = held();
+			ImageStack s = ((Opening.Shown) o.imp).raw();
+			AtomicInteger collections = new AtomicInteger();
+			List<WeakReference<Object>> made = Collections.synchronizedList(new ArrayList<>());
+			HeapFit.gcForTests = collections::incrementAndGet;
+			HeapFit.roomForTests = 0;
+			HeapFit.allocatedForTests = made;
+			if (full) HeapFit.failAtForTests = 0;
+			try {
+				// (one jump: after another, or a step, a thread of its own would read ahead)
+				assertEquals(8, (int) within(later(() -> (int) ((short[]) s.getPixels(9))[0]), 20000));
+				assertEquals("collections: " + collections, full, collections.get() > 0);
+				assertEquals("planes read", 1, made.size());
+			}
+			finally {
+				HeapFit.gcForTests = null;
+				HeapFit.roomForTests = -1;
+				HeapFit.failAtForTests = -1;
+				HeapFit.allocatedForTests = null;
+			}
+			o.go();
+			for (int n = 1; n <= PLANES; n++) assertEquals(n - 1, id(o.imp.getStack().getProcessor(n)));
+			o.close();
+		}
+	}
+
+	/** Planes that find no room for a step do not stop another image's allocation, as others that run short do: the reserve stays. */
+	@Test
+	public void noRoomForAStepStopsNoOther() {
+		HeapFit.planes(1, 100, byte[][]::new, i -> new byte[100]);
+		Object reserve = HeapFit.reserveForTests();
+		assertNotNull(reserve);
+		HeapFit.roomForTests = 0;
+		try {
+			HeapFit.promptly(() -> HeapFit.planes(2, 100, byte[][]::new, i -> new byte[100]));
+			fail("no room for two planes");
+		}
+		catch (HeapFit.DoesNotFit e) {
+			assertSame(reserve, HeapFit.reserveForTests());
+		}
+		finally {
+			HeapFit.roomForTests = -1;
+		}
 	}
 
 	/** Plane n's first pixel, by a script. */

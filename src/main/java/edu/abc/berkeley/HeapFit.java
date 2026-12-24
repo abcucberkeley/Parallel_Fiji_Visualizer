@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.IntFunction;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import ij.ImagePlus;
 import ij.ImageStack;
@@ -82,9 +83,11 @@ public final class HeapFit {
 	// plane allocation that fails, counted from 0 in the order they start,
 	// once (negative: none); a list that is given every plane allocated; the
 	// values a JVM flag is not let be set to; and how many of the plugin's
-	// allocations were looked at one by one (guarded by HeapFit.class)
+	// allocations were looked at one by one (guarded by HeapFit.class);
+	// roomForTests is the heap's room that allocations find (negative: the real one)
 	static volatile long heapForTests = -1;
 	static volatile int failAtForTests = -1;
+	static volatile long roomForTests = -1;
 	static volatile List<WeakReference<Object>> allocatedForTests = null;
 	static volatile Predicate<String> refusedForTests = null;
 	static long lookedAtForTests = 0;
@@ -95,6 +98,8 @@ public final class HeapFit {
 	private static final List<Claim> claims = new ArrayList<Claim>();
 	/** The claim of the image the calling thread opens, which its allocation of planes takes over. */
 	private static final ThreadLocal<Claim> CLAIM = new ThreadLocal<Claim>();
+	/** Whether the user waits for the planes the calling thread reads (see {@link #promptly}), or null. */
+	private static final ThreadLocal<Boolean> PROMPT = new ThreadLocal<Boolean>();
 	/** The plugin's allocations of planes not collected yet (guarded by HeapFit.class). */
 	private static final Set<Allocation> allocations = new HashSet<Allocation>();
 	/**
@@ -731,6 +736,9 @@ public final class HeapFit {
 	 * <p>
 	 * Planes that the thread's StopFlag leaves out are not made: their places
 	 * are null (never the first's, by which the allocation is known).
+	 * <p>
+	 * In {@link #promptly} no collection is asked for: near the heap's end
+	 * several planes do not fit, and a single one is made all the same.
 	 *
 	 * @throws DoesNotFit when the heap ran short, or the thread's StopFlag was
 	 * raised: no plane is held any more
@@ -762,6 +770,7 @@ public final class HeapFit {
 		final AtomicBoolean ranShort = new AtomicBoolean();
 		final StopFlag stop = StopFlag.current();
 		if (stop != null) stop.planes(p, false);
+		final boolean prompt = isPrompt();
 		final int[] collections = { 0 };
 		final Object wall = new Object();
 		Runnable work = () -> {
@@ -776,7 +785,12 @@ public final class HeapFit {
 				if (at >= lookAt.get()) {
 					long want = Math.min(run, n - at) * how.perPlane;
 					long room = room(unseenBefore[0] + unseenEach * at);
-					if (room < how.margin + want) {
+					if (prompt && n > 1 && room < how.margin + want) {
+						// (not ranShort(), as above)
+						ranShort.set(true);
+						break;
+					}
+					if (!prompt && room < how.margin + want) {
 						// Near the end of the heap: one core collects (twice at most)
 						// and the others wait for what it finds
 						boolean goOn = false;
@@ -857,6 +871,29 @@ public final class HeapFit {
 		}
 		if (stop != null) stop.planes(p, true);
 		return p;
+	}
+
+	/**
+	 * What read gives, for a user who waits for a plane while an image is being
+	 * read. Its allocations ask for no collection: on Java 21 that waits until no
+	 * native of the other read holds an array, for up to two seconds. Where the
+	 * heap is short several planes do not fit, and a single one is allocated all
+	 * the same: the image's claim has room for it, so only garbage is in its way,
+	 * and of that the JVM frees enough by itself, in a tenth of a second.
+	 */
+	static <T> T promptly(Supplier<T> read) {
+		PROMPT.set(true);
+		try {
+			return read.get();
+		}
+		finally {
+			PROMPT.remove();
+		}
+	}
+
+	/** Whether the calling thread is in {@link #promptly}. */
+	public static boolean isPrompt() {
+		return PROMPT.get() != null;
 	}
 
 	/** How many of the planes from (0-based) up to to the read leaves out. */
@@ -1047,6 +1084,7 @@ public final class HeapFit {
 
 	/** The heap's room: its maximum less its use and less unseen, what Java 8 leaves out of the use. */
 	private static long room(long unseen) {
+		if (roomForTests >= 0) return roomForTests;
 		Runtime rt = Runtime.getRuntime();
 		return rt.maxMemory() - rt.totalMemory() + rt.freeMemory() - unseen;
 	}

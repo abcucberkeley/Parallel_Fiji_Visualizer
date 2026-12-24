@@ -421,7 +421,7 @@ final class Opening implements ProgressEstimator.Follower {
 			synchronized (source) {
 				source.setMaxBlockPlanes(block);
 				// (the progress bar is the whole read's)
-				p = ProgressEstimator.quietly(() -> source.getPixels(n));
+				p = ProgressEstimator.quietly(() -> alone ? source.getPixels(n) : HeapFit.promptly(() -> source.getPixels(n)));
 			}
 		}
 		catch (RuntimeException | OutOfMemoryError e) {

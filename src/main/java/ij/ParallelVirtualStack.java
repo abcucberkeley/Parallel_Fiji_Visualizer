@@ -543,6 +543,7 @@ public class ParallelVirtualStack extends VirtualStack {
 	private Object readOnRequest(int c, int z, int t, Box b) {
 		cancelPlanned();
 		blockReads++;
+		boolean prompt = HeapFit.isPrompt();
 		for (;;) {
 			makeRoom(b.planes());   // the blocks dropped here become garbage before the read allocates
 			try {
@@ -565,8 +566,10 @@ public class ParallelVirtualStack extends VirtualStack {
 					apart = true;
 					b = new Box(c, c + 1, z, z + 1, t, t + 1);
 				}
-				else if (!kept) throw e;
-				HeapFit.collect();   // (before the retry, which would count the blocks just dropped)
+				else if (!kept && !prompt) throw e;
+				else prompt = false;
+				// (before the retry, which would count the blocks just dropped; for a user who waits, only when one plane did not fit)
+				if (!prompt) HeapFit.collect();
 			}
 		}
 	}
