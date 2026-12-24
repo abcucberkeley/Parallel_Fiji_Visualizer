@@ -57,6 +57,19 @@ public class SmallTiffTest {
 		Natives.required();
 	}
 
+	/**
+	 * The planes of earlier tests are collected first. They may fill the heap (the tests' has 512 MB),
+	 * and a file is then rightly opened anew after a collection, and what is counted shrinks as they go.
+	 */
+	@Before
+	public void withoutOthersPlanes() throws Exception {
+		for (int k = 0; k < 100 && HeapFit.tracked() > 0; k++) {
+			HeapFit.collect();
+			Thread.sleep(10);
+		}
+		assertEquals("planes of earlier tests", 0, HeapFit.tracked());
+	}
+
 	@After
 	public void after() {
 		SmallTiff.offForTests = false;

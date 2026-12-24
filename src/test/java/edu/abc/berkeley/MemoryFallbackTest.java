@@ -447,6 +447,8 @@ public class MemoryFallbackTest {
 		Interpreter.batchMode = true;
 		try {
 			for (int at = 1; at <= 12; at++) {
+				// (the last round's planes, counted until they are collected, would leave room as they go)
+				collectAll();
 				ImageStack stack = new ImageStack(512, 512);
 				for (short[] p : HeapFit.shortPlanes(40, 512 * 512)) stack.addSlice(null, p);
 				ImagePlus shown = new ImagePlus("shown", stack);
