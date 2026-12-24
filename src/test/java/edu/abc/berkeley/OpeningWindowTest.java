@@ -36,8 +36,10 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
@@ -54,6 +56,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import ij.CompositeImage;
 import ij.IJ;
 import ij.ImageJ;
 import ij.ImageListener;
@@ -67,6 +70,7 @@ import ij.gui.StackWindow;
 import ij.io.FileSaver;
 import ij.plugin.Duplicator;
 import ij.plugin.ParallelFolderOpener;
+import ij.process.ColorProcessor;
 
 /**
  * Images shown with their first plane while the rest is read (Opening), in
@@ -145,6 +149,7 @@ public class OpeningWindowTest {
 			run("closing a changed image", stack, InWindows::savedOnClosing);
 			run("a folder", dir.getPath(), InWindows::folder);
 			run("a folder dropped", dir.getPath(), InWindows::folderDropped);
+			run("composites dropped", dir.getPath(), InWindows::compositesDropped);
 			// (the last: the two threads never let go of each other if it fails)
 			run("the wheel beside a command", deep, InWindows::wheelBesideACommand);
 			FOUND.add("done");
@@ -175,6 +180,88 @@ public class OpeningWindowTest {
 
 		private static HeldOpening held() throws Exception {
 			return new HeldOpening(path, null, true);
+		}
+
+		/** Composites dropped together are shown by the picture their reader drew, which is that of one opened alone, and are drawn anew as they change, and one changed as it is shown. */
+		private static void compositesDropped() throws Exception {
+			File dir = new File(path, "composites");
+			dir.mkdir();
+			List<File> files = new ArrayList<File>();
+			for (int i = 0; i < 6; i++) {
+				File f = new File(dir, "c" + i + (i % 2 == 0 ? ".tif" : ".zarr"));
+				ImagePlus imp = HeldOpening.made(6, 300, 200);
+				for (int n = 1; n <= 6; n++) for (int k = 0; k < 60000; k++) ((short[]) imp.getStack().getPixels(n))[k] = (short) (100 * i + k % 300 * n);
+				imp.setDimensions(3, 2, 1);
+				if (i % 2 == 0) new FileSaver(new CompositeImage(imp, IJ.COMPOSITE)).saveAsTiffStack(f.getPath());
+				else ZarrFixture.writeV2(f, new long[] { 3, 2, 200, 300 }, new long[] { 3, 2, 200, 300 }, 'C', "{\"_ARRAY_DIMENSIONS\": [\"c\", \"z\", \"y\", \"x\"]}");
+				files.add(f);
+			}
+			int before = WindowManager.getImageCount();
+			Set<ImagePlus> changed = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<ImagePlus, Boolean>()));
+			ImageListener changes = new ImageListener() {
+				@Override
+				public void imageOpened(ImagePlus i) { }
+
+				@Override
+				public void imageClosed(ImagePlus i) { }
+
+				@Override
+				public void imageUpdated(ImagePlus i) {
+					// (told once the reader has drawn it)
+					if (i.getTitle().equals("c4.tif") && i instanceof DrawnComposite && changed.add(i)) {
+						i.setDisplayRange(0, 77);
+						i.updateImage();
+					}
+				}
+			};
+			ImagePlus.addImageListener(changes);
+			Dropped.open(files);
+			FailedStepTest.until(() -> WindowManager.getImageCount() == before + 6);
+			settle();
+			settle();
+			for (File f : files) {
+				ImagePlus imp = WindowManager.getImage(f.getName());
+				ImagePlus alone = f.isDirectory() ? new PRZ(f.getPath(), false).getImp() : new PRT(f.getPath(), false).getImp();
+				boolean set = f.getName().equals("c4.tif");
+				check(f.getName() + ", drawn ahead", true, imp instanceof DrawnComposite && (set || ((DrawnComposite) imp).isUsed) && !(alone instanceof DrawnComposite));
+				EventQueue.invokeAndWait(alone::show);
+				if (set) EventQueue.invokeAndWait(() -> {
+					alone.setDisplayRange(0, 77);
+					alone.updateAndDraw();
+				});
+				for (String step : new String[] { "as shown", "the next slice", "another range", "one channel", "together again" }) {
+					String[] drawn = new String[2];
+					for (ImagePlus i : new ImagePlus[] { alone, imp }) EventQueue.invokeAndWait(() -> {
+						if (step.equals("the next slice")) i.setPosition(2, 2, 1);
+						else if (step.equals("another range")) i.setDisplayRange(50, 400);
+						else if (step.equals("one channel")) i.setDisplayMode(IJ.COLOR);
+						else if (step.equals("together again")) i.setDisplayMode(IJ.COMPOSITE);
+						if (!step.equals("as shown")) i.updateAndDraw();
+						drawn[i == alone ? 0 : 1] = i.getDisplayRangeMin() + " " + i.getDisplayRangeMax() + " " + Arrays.hashCode((int[]) i.flatten().getProcessor().getPixels());
+					});
+					check(f.getName() + ", " + step, drawn[0], drawn[1]);
+				}
+				check(f.getName() + ", its labels and dimensions", alone.isHyperStack() + Arrays.toString(alone.getDimensions()) + alone.getStack().getSliceLabel(1) + alone.getCalibration() + sum(alone),
+					imp.isHyperStack() + Arrays.toString(imp.getDimensions()) + imp.getStack().getSliceLabel(1) + imp.getCalibration() + sum(imp));
+				closed(alone);
+				closed(imp);
+			}
+			ImagePlus.removeImageListener(changes);
+			// Changed between the two, its range is drawn as ImageJ draws it
+			int[] sums = new int[2];
+			for (boolean ahead : new boolean[] { false, true }) {
+				ImagePlus imp = HeldOpening.made(6, 300, 200);
+				for (int n = 1; n <= 6; n++) for (int k = 0; k < 60000; k++) ((short[]) imp.getStack().getPixels(n))[k] = (short) (k % 300 * n);
+				imp.setDimensions(3, 2, 1);
+				CompositeImage composite = ahead ? new DrawnComposite(imp, IJ.COMPOSITE) : new CompositeImage(imp, IJ.COMPOSITE);
+				if (ahead) ((DrawnComposite) composite).drawAhead();
+				else composite.getImage();
+				composite.getProcessor().setMinAndMax(0, 77);
+				composite.show();
+				sums[ahead ? 1 : 0] = Arrays.hashCode((int[]) new ColorProcessor(composite.getImage()).getPixels());
+				closed(composite);
+			}
+			check("a range set after it was drawn ahead", sums[0], sums[1]);
 		}
 
 		/** A folder's image, there with its first file, takes the range of all files as they are read, unless the user sets one, and is then drawn as one opened without this. */

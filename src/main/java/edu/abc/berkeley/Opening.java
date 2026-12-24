@@ -889,9 +889,10 @@ final class Opening implements ProgressEstimator.Follower {
 		return imp;
 	}
 
-	/** new CompositeImage(imp, mode), numbered in turn. */
+	/** new CompositeImage(imp, mode), numbered in turn; of a file dropped with others one that can be drawn ahead. */
 	static ImagePlus composite(ImagePlus imp, int mode) {
-		return FolderPrefetch.newImage(() -> imp instanceof Image ? new Composite(imp, mode) : new CompositeImage(imp, mode));
+		return FolderPrefetch.newImage(() -> imp instanceof Image ? new Composite(imp, mode)
+			: mode == IJ.COMPOSITE && FolderPrefetch.opensDropped() ? new DrawnComposite(imp, mode) : new CompositeImage(imp, mode));
 	}
 
 	private static final class Image extends ImagePlus implements Shown {

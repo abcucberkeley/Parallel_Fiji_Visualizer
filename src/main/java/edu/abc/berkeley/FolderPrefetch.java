@@ -80,7 +80,11 @@ public final class FolderPrefetch implements AutoCloseable {
 	private static final int FILES_EACH = 8;
 	private static final long SMALL = 16L << 20;
 
-	/** Pixels of a plane from which a reader draws it for the window of a dropped image: smaller ones are drawn in no time. */
+	/**
+	 * Pixels of a plane from which a reader draws it for the window of a
+	 * dropped image: smaller ones are drawn in no time, unless their channels
+	 * are shown together.
+	 */
 	private static final long DRAWN = 1L << 20;
 
 	/** The files, in the order they are taken. */
@@ -1119,7 +1123,8 @@ public final class FolderPrefetch implements AutoCloseable {
 		if (imp != null) imp.getStack();
 		// A dropped image's window is made next. Drawing a big plane for it takes
 		// longer than making it, so the reader does that too
-		if (dropped && imp.getWidth() * (long) imp.getHeight() >= DRAWN) imp.getImage();
+		if (dropped && imp instanceof DrawnComposite) ((DrawnComposite) imp).drawAhead();
+		else if (dropped && imp.getWidth() * (long) imp.getHeight() >= DRAWN) imp.getImage();
 		return imp;
 	}
 
@@ -1136,6 +1141,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			return (tiff != null ? PRT.open(paths[i], tiff) : new PRT(paths[i], false, described)).getImp();
 		}
 		HeapFit.BLOCK_PLANES.set(viewPlanes);
+		DROPPED.set(true);
 		ImagePlus imp = null;
 		try {
 			if (isFull(i)) throw new HeapFit.DoesNotFit("The heap is full: no plane of the image fits");
@@ -1149,8 +1155,16 @@ public final class FolderPrefetch implements AutoCloseable {
 		}
 		finally {
 			HeapFit.BLOCK_PLANES.remove();
+			DROPPED.remove();
 			opened(i, true, imp != null ? HeapFit.moreScreen(imp) : 0);
 		}
+	}
+
+	/** Set while the thread opens a file dropped with others. */
+	private static final ThreadLocal<Boolean> DROPPED = new ThreadLocal<Boolean>();
+
+	static boolean opensDropped() {
+		return DROPPED.get() != null;
 	}
 
 	/** The Log's lines of a file being opened on this thread, or null when they go to the Log at once. */

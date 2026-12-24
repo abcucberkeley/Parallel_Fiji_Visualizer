@@ -115,7 +115,13 @@ public class PRZ {
 			final ImagePlus planar = FolderPrefetch.newImage(zarr.title, stack);
 			imp = planar;
 			// The planes are in ImageJ's czt order
-			if(c > 1 || t > 1) imp = FolderPrefetch.newImage(() -> HyperStackConverter.toHyperStack(planar, (int)c, (int)d, (int)t, "xyczt", c <= 7 ? "Composite" : "Color"));
+			if(c > 1 && c <= 7 && FolderPrefetch.opensDropped()) {
+				// (what toHyperStack makes of planes in that order)
+				planar.setDimensions((int)c, (int)d, (int)t);
+				imp = Opening.composite(planar, IJ.COMPOSITE);
+				imp.setOpenAsHyperStack(true);
+			}
+			else if(c > 1 || t > 1) imp = FolderPrefetch.newImage(() -> HyperStackConverter.toHyperStack(planar, (int)c, (int)d, (int)t, "xyczt", c <= 7 ? "Composite" : "Color"));
 			name(imp, f);
 		}
 		else {
