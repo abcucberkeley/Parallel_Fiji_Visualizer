@@ -29,10 +29,12 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import org.junit.After;
 import org.junit.Before;
@@ -1335,6 +1337,198 @@ public class OpeningTest {
 			return whole;
 		}, "places"));
 		assertEquals(0, wrong.get());
+	}
+
+	// --- Planes that arrive one after another ---
+
+	/** Opens the test's file so, for load, which has no more than this opening. */
+	private Opening inTurn(Consumer<Opening> load) {
+		TiffImage tiff = TiffImage.open(path);
+		Opening.least = 1;
+		CountDownLatch shown = new CountDownLatch(1);
+		Opening.showsForTests = i -> {
+			arriving = i;
+			shown.countDown();
+		};
+		Opening o = Opening.beginInTurn(60, 50, PLANES, 6000, () -> new ParallelVirtualStack(tiff));
+		assertNotNull(o);
+		assertEquals("each file claims its own heap", 0, HeapFit.claimed());
+		assertTrue(o.openInTurn(() -> Opening.image("folder", o.stack), () -> {
+			OpeningWindowTest.InWindows.await(shown);
+			load.accept(o);
+		}, "folder"));
+		assertEquals("nothing is claimed any more", 0, HeapFit.claimed());
+		return o;
+	}
+
+	private volatile ImagePlus arriving;
+
+	/** New arrays of the file's planes. */
+	private Object[] planes() {
+		return today(path).getStack().getImageArray();
+	}
+
+	/** In any order, while the user steps and changes pixels: a plane stays what it was when he saw it first, and a command gets the image once all have come. */
+	@Test
+	public void planesArriveInAnyOrder() throws Exception {
+		Object[] planes = planes(), expected = planes();
+		List<Integer> order = new ArrayList<Integer>();
+		for (int n = 1; n <= PLANES; n++) order.add(n);
+		Collections.shuffle(order, new Random(3));
+		int seen = order.get(30), changed = order.get(5);
+		Future<?>[] command = { null };
+		Opening o = inTurn(p -> {
+			assertEquals(seen - 1, within(plane(p, seen), 5000));
+			((short[]) p.stack.getPixels(seen))[7] = -7;
+			// (a file with as many planes as the folder: none of its own is left out)
+			assertFalse(Arrays.asList(HeapFit.shortPlanes(PLANES, 3000)).contains(null));
+			command[0] = later(() -> sum(new Duplicator().run(arriving)));
+			assertEquals(WAITS, within(command[0], 1200));
+			for (int k = 0; k < PLANES; k++) {
+				if (k % 10 == 0) assertEquals("Waiting for folder: " + 100 * k / PLANES + " %", p.at(0.99));
+				p.arrive(order.get(k), planes[order.get(k) - 1], "label " + order.get(k));
+				if (k == 5) ((short[]) p.stack.getPixels(changed))[8] = -8;
+			}
+			assertEquals("until the read is over", WAITS, within(command[0], 50));
+		});
+		((short[]) expected[seen - 1])[7] = -7;
+		((short[]) expected[changed - 1])[8] = -8;
+		for (int n = 1; n <= PLANES; n++) {
+			Object p = o.stack.getPixels(n);
+			assertTrue("plane " + n, Arrays.equals((short[]) expected[n - 1], (short[]) p));
+			assertEquals("the one that arrived, " + n, n != seen && n != 1, planes[n - 1] == p);
+			assertEquals("label " + n, o.stack.getSliceLabel(n));
+		}
+		assertEquals(sum(arriving), within(command[0], 5000));
+	}
+
+	/** The planes that arrive before the image is shown (those of a folder's first file) are its own: none is read for it. */
+	@Test
+	public void planesArriveBeforeTheImageIsMade() throws Exception {
+		Object[] planes = planes();
+		Opening.least = 1;
+		Opening.showsForTests = i -> { };
+		Opening.beforePlane = () -> fail("read");
+		Opening o = Opening.beginInTurn(60, 50, PLANES, 6000, () -> new ParallelVirtualStack(TiffImage.open(path)));
+		for (int n = 1; n <= 5; n++) o.arrive(n, planes[n - 1], null);
+		assertTrue(o.openInTurn(() -> Opening.image("folder", o.stack), () -> {
+			for (int n = 6; n <= PLANES; n++) o.arrive(n, planes[n - 1], null);
+		}, "folder"));
+		for (int n = 1; n <= PLANES; n++) assertSame(planes[n - 1], o.stack.getPixels(n));
+	}
+
+	/** From several threads, beside others that step and change what they see. */
+	@Test
+	public void planesArriveBesideSteps() throws Exception {
+		for (int seed = 0; seed < 20; seed++) {
+			Object[] planes = planes(), expected = planes();
+			AtomicInteger next = new AtomicInteger();
+			Random random = new Random(seed);
+			List<Integer> order = new ArrayList<Integer>(), steps = new ArrayList<Integer>();
+			for (int n = 1; n <= PLANES; n++) {
+				order.add(n);
+				if (random.nextInt(3) > 0) steps.add(n);
+			}
+			Collections.shuffle(order, random);
+			Collections.shuffle(steps, random);
+			Opening o = inTurn(p -> {
+				List<Future<?>> all = new ArrayList<Future<?>>();
+				all.add(later(() -> {
+					for (int n : steps) ((short[]) p.stack.getPixels(n))[n] = (short) -n;
+					return null;
+				}));
+				for (int t = 0; t < 3; t++) all.add(later(() -> {
+					for (int k; (k = next.getAndIncrement()) < PLANES;) p.arrive(order.get(k), planes[order.get(k) - 1], null);
+					return null;
+				}));
+				for (Future<?> f : all) assertNull(within(f, 20000));
+			});
+			for (int n : steps) ((short[]) expected[n - 1])[n] = (short) -n;
+			for (int n = 1; n <= PLANES; n++)
+				assertTrue("seed " + seed + ", plane " + n, Arrays.equals((short[]) expected[n - 1], (short[]) o.stack.getPixels(n)));
+		}
+	}
+
+	/** A plane arrives under the opening's lock: a step could put its own there after arrive has looked, and the user's changes in that would be lost. */
+	@Test
+	public void planesArriveUnderTheLock() throws Exception {
+		Object[] planes = planes();
+		inTurn(p -> {
+			Future<?> arrives;
+			synchronized (p) {
+				arrives = later(() -> {
+					p.arrive(2, planes[1], null);
+					return null;
+				});
+				assertEquals(WAITS, within(arrives, 300));
+			}
+			assertNull(within(arrives, 5000));
+			for (int n = 3; n <= PLANES; n++) p.arrive(n, planes[n - 1], null);
+		});
+	}
+
+	/** Closed meanwhile: what arrives then is turned away, and not kept. */
+	@Test
+	public void planesArriveAfterTheClose() throws Exception {
+		Object[] planes = planes();
+		String[] says = { null };
+		Opening o = inTurn(p -> {
+			for (int n = 1; n <= 10; n++) p.arrive(n, planes[n - 1], null);
+			Future<?> command = later(() -> sum(new Duplicator().run(arriving)));
+			assertEquals(WAITS, within(command, 100));
+			arriving.changes = false;
+			arriving.close();
+			arriving.flush();
+			assertEquals(CANCELLED, within(command, 5000));
+			says[0] = String.valueOf(within(later(() -> {
+				p.arrive(11, planes[10], "late");
+				return "taken";
+			}), 5000));
+			p.arrive(12, planes[11], "late");
+			fail("taken");
+		});
+		assertEquals(CANCELLED, says[0]);
+		for (Object p : o.stack.getImageArray()) assertTrue(p != planes[10] && p != planes[11]);
+	}
+
+	/** The heap runs short: the planes that have arrived give their room back, and the image goes on as the virtual stack. */
+	@Test
+	public void planesArriveUntilTheHeapRunsShort() throws Exception {
+		for (OutOfMemoryError e : new OutOfMemoryError[] { new HeapFit.DoesNotFit("test"), new OutOfMemoryError("test") }) {
+			Object[] planes = planes();
+			String expected = sum(today(path));
+			Opening o = inTurn(p -> {
+				for (int n = 1; n <= 20; n++) p.arrive(n, planes[n - 1], null);
+				throw e;
+			});
+			for (Object p : o.stack.getImageArray()) assertNull(p);
+			assertEquals(expected, within(later(() -> sum(new Duplicator().run(arriving))), 20000));
+			HeldOpening.settle();
+			assertTrue(raw(arriving) instanceof ParallelVirtualStack);
+			assertEquals(expected, sum(arriving));
+		}
+	}
+
+	/** A file that cannot be read, or one whose planes never came: the open fails, and who waited goes on. */
+	@Test
+	public void planesThatDoNotArrive() throws Exception {
+		for (boolean fails : new boolean[] { true, false }) {
+			Object[] planes = planes();
+			Future<?>[] command = { null };
+			try {
+				inTurn(p -> {
+					command[0] = later(() -> sum(new Duplicator().run(arriving)));
+					for (int n = 1; n < PLANES; n++) p.arrive(n, planes[n - 1], null);
+					if (fails) throw new IllegalStateException("cannot be read");
+				});
+				fail("opened");
+			}
+			catch (IllegalStateException e) {
+				assertEquals(fails ? "cannot be read" : "Plane " + PLANES + " of folder was not read", e.getMessage());
+			}
+			assertEquals(CANCELLED, within(command[0], 5000));
+			HeldOpening.settle();
+		}
 	}
 
 	/** A plane that neither read has is never shown: the opening fails, and says so. */

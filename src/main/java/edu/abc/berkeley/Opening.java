@@ -51,6 +51,10 @@ import ij.process.ImageStatistics;
  * image's lock, but where its caller has that already or is the event thread.
  * <p>
  * No step may change the slice of an image that a command has: see {@link Steps}.
+ * <p>
+ * Of an image whose planes are in many files (a folder) there is no array of
+ * all planes: they are put into the stack as their files are read ({@link
+ * #arrive}), but where one is already.
  */
 final class Opening implements ProgressEstimator.Follower {
 	/** The ImageJ preference: true or false. */
@@ -103,7 +107,7 @@ final class Opening implements ProgressEstimator.Follower {
 	/** The image could not get its virtual stack, as its plane could not be read. */
 	private volatile boolean turnsLater;
 	/** Ends the whole read when the image is closed. */
-	private final StopFlag stop = new StopFlag(new StopFlag.Taker() {
+	private StopFlag stop = new StopFlag(new StopFlag.Taker() {
 		@Override
 		public void planes(Object[] planes, boolean allocated) {
 			fills(planes, allocated);
@@ -114,6 +118,9 @@ final class Opening implements ProgressEstimator.Follower {
 			return leavesOut(i);
 		}
 	});
+	/** The planes come one after another (see arrive), and so many have. */
+	private boolean inTurn;
+	private int arrived;
 	/** The plane asked for last, the step to it, and how many such steps there were in a row. */
 	private int last = 1, lastStep, travelled;
 	/** The image, once it is shown, and the name of its file. */
@@ -159,6 +166,19 @@ final class Opening implements ProgressEstimator.Follower {
 		finally {
 			if (o == null) heap.release();
 		}
+	}
+
+	/**
+	 * The same for an image whose planes come one after another (see {@link
+	 * #arrive}), by reads that claim their heap themselves.
+	 */
+	static Opening beginInTurn(int width, int height, long planes, long planeBytes, Supplier<ParallelVirtualStack> source) {
+		Opening o = begin(width, height, planes, planeBytes, source);
+		if (o == null) return null;
+		o.heap.release();
+		o.inTurn = true;
+		o.stop = new StopFlag(); // (nothing is left out)
+		return o;
 	}
 
 	/**
@@ -221,6 +241,53 @@ final class Opening implements ProgressEstimator.Follower {
 			}
 			heap.release();
 		}
+	}
+
+	/**
+	 * The same for an image that {@link #beginInTurn} began: load gives each
+	 * plane that is not there yet to {@link #arrive}, and returns when all have
+	 * come.
+	 */
+	boolean openInTurn(Supplier<ImagePlus> make, Runnable load, String title) {
+		int planes = stack.getSize();
+		return open(make, () -> {
+			ProgressEstimator p = ProgressEstimator.begin("folder", planes * planeBytes, planes, "Reading " + title, this::arrived);
+			try {
+				// (the files' own progress would go from 0 to 1 again and again)
+				ProgressEstimator.quietly(() -> {
+					load.run();
+					return null;
+				});
+				p.finish();
+			}
+			catch (HeapFit.DoesNotFit e) {
+				throw e;
+			}
+			catch (OutOfMemoryError e) {
+				throw new HeapFit.DoesNotFit("The heap ran short while " + title + " was read");
+			}
+			finally {
+				p.abort();
+			}
+			return new Object[planes];
+		}, title);
+	}
+
+	/**
+	 * Plane n (1-based) of an image begun in turn has been read, by any thread:
+	 * it enters the stack, unless the user has seen the plane already, whose
+	 * changes stay. Throws once the image was closed.
+	 */
+	synchronized void arrive(int n, Object pixels, String label) {
+		if (state != State.MADE && state != State.READ) throw cancelled();
+		if (stack.at(n) == null) stack.put(pixels, n);
+		stack.setSliceLabel(label, n);
+		arrived++;
+	}
+
+	/** The part of the planes that have arrived. */
+	private synchronized double arrived() {
+		return (double) arrived / stack.getSize();
 	}
 
 	private void showLater(ImagePlus imp) {
@@ -289,6 +356,9 @@ final class Opening implements ProgressEstimator.Follower {
 			early.setColorModel(stack.getColorModel());
 			early.setMaxBlockPlanes(ParallelVirtualStack.BLOCK_PLANES);
 			state = State.VIRTUAL;
+			// (those that have arrived fill the heap: the virtual stack would have no room for its planes)
+			if (inTurn)
+				for (int n = 1; n <= stack.getSize(); n++) stack.put(null, n);
 			notifyAll();
 		}
 		// On the event thread, after the image's show(): setStack beside it can end in
@@ -504,7 +574,7 @@ final class Opening implements ProgressEstimator.Follower {
 		}
 		if (isEnded()) progress.abort(); // (nobody waits for the rest of a closed image)
 		if (!isRead()) return null;
-		percent = (int) (100 * part);
+		percent = (int) (100 * (inTurn ? arrived() : part));
 		mark();
 		return isLong ? ProgressEstimator.shorten("Waiting for " + name + ": " + percent + " %") : null;
 	}
