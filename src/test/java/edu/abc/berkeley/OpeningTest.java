@@ -1196,23 +1196,102 @@ public class OpeningTest {
 		}
 	}
 
-	/** Planes that find no room for a step do not stop another image's allocation, as others that run short do: the reserve stays. */
+	/** Planes that find no room for a step, or a single one that cannot be allocated, do not stop another image's allocation, as others that run short do: the reserve stays. */
 	@Test
 	public void noRoomForAStepStopsNoOther() {
 		HeapFit.planes(1, 100, byte[][]::new, i -> new byte[100]);
 		Object reserve = HeapFit.reserveForTests();
 		assertNotNull(reserve);
-		HeapFit.roomForTests = 0;
+		for (int planes = 1; planes <= 2; planes++) {
+			int n = planes;
+			HeapFit.roomForTests = 0;
+			if (n == 1) HeapFit.failAtForTests = 0;
+			try {
+				HeapFit.promptly(() -> HeapFit.planes(n, 100, byte[][]::new, i -> new byte[100]));
+				fail("no room for " + n);
+			}
+			catch (HeapFit.DoesNotFit e) {
+				assertSame(n + " planes", reserve, HeapFit.reserveForTests());
+				assertFalse("the thread's later reads may collect", HeapFit.isPrompt());
+			}
+			finally {
+				HeapFit.roomForTests = -1;
+				HeapFit.failAtForTests = -1;
+			}
+		}
+	}
+
+	/** Nor does an image that is closed at the end of its allocation, when the planes left out are nobody's any more. */
+	@Test
+	public void closedAsItsPlanesAreCheckedStopsNoOther() {
+		HeapFit.planes(1, 100, byte[][]::new, i -> new byte[100]);
+		Object reserve = HeapFit.reserveForTests();
+		assertNotNull(reserve);
+		StopFlag[] stop = { null };
+		AtomicInteger asked = new AtomicInteger();
+		stop[0] = new StopFlag(new StopFlag.Taker() {
+			@Override
+			public void planes(Object[] planes, boolean allocated) { }
+
+			@Override
+			public boolean has(int i) {
+				// (asked for the second time once every other plane is made)
+				if (i != 2 || asked.incrementAndGet() == 1) return i == 2;
+				stop[0].raise();
+				return false;
+			}
+		});
 		try {
-			HeapFit.promptly(() -> HeapFit.planes(2, 100, byte[][]::new, i -> new byte[100]));
-			fail("no room for two planes");
+			stop[0].during(() -> HeapFit.planes(4, 100, byte[][]::new, i -> new byte[100]));
+			fail("it was closed");
 		}
 		catch (HeapFit.DoesNotFit e) {
+			assertEquals(2, asked.get());
 			assertSame(reserve, HeapFit.reserveForTests());
 		}
-		finally {
-			HeapFit.roomForTests = -1;
-		}
+	}
+
+	/** Each plane is counted once in the heap, whoever read it: those seen before the whole read's are allocated, meanwhile, and once they are. */
+	@Test
+	public void eachPlaneCountedOnce() throws Exception {
+		TiffImage tiff = TiffImage.open(path);
+		Opening.least = 1;
+		Opening.showsForTests = i -> { };
+		Opening o = Opening.begin(60, 50, PLANES, 6000, () -> new ParallelVirtualStack(tiff));
+		assertNotNull(o);
+		// Every plane made from now on, kept: a collection would take it off the count
+		List<Object> made = Collections.synchronizedList(new ArrayList<>());
+		AtomicInteger wholes = new AtomicInteger();
+		assertTrue(o.open(() -> Opening.image("counted", o.stack), () -> {
+			HeapFit.collect();
+			long before = HeapFit.tracked(), each = HeapFit.needed(PLANES, 6000) / PLANES;
+			HeapFit.allocatedForTests = new ArrayList<WeakReference<Object>>() {
+				private static final long serialVersionUID = 1L;
+
+				@Override
+				public boolean add(WeakReference<Object> plane) {
+					return made.add(plane.get());
+				}
+			};
+			try {
+				steps(o, 2, 7);
+				Object[] whole = HeapFit.planes(PLANES, 6000, short[][]::new, i -> {
+					if (wholes.incrementAndGet() == 12) steps(o, 8, 28);
+					return new short[3000];
+				});
+				for (int last : new int[] { 28, 34 }) {
+					if (last > 28) steps(o, 29, last);
+					int there = PLANES - (last - 1);
+					// (planes read ahead are counted a moment after they are made: the two agree in between)
+					assertEquals("as many counted as there are, " + last + " seen", true, within(later(() ->
+						FailedStepTest.until(() -> (HeapFit.tracked() - before + each / 2) / each == made.size() - wholes.get() + there)), 60000));
+				}
+				return whole;
+			}
+			finally {
+				HeapFit.allocatedForTests = null;
+			}
+		}, "counted"));
 	}
 
 	/** Plane n's first pixel, by a script. */

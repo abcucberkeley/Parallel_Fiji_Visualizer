@@ -35,7 +35,9 @@ import ij.process.ImageStatistics;
  * leaves out the planes that are there: under one lock a plane enters the stack
  * and its place among the whole read's becomes null ({@link StopFlag.Taker}). A
  * thread of that read which has the array of the place already fills it for
- * nothing. So nearly no plane is in the heap twice.
+ * nothing. So nearly no plane is in the heap twice, and {@link HeapFit} is told,
+ * so that it counts none twice. (Its lock is taken inside this one: nothing may
+ * come here with HeapFit.class held.)
  * <p>
  * Nothing may compute on an image that is not complete. Two gates see to it.
  * The stack ({@link Planes}) has nothing, not zeros, where a plane is not there
@@ -102,6 +104,8 @@ final class Opening implements ProgressEstimator.Follower {
 	private final int beside;
 	/** The planes the whole read fills, from their allocation to its end; null where the stack has the plane. */
 	private Object[] dest;
+	/** All of them are allocated: HeapFit counts them, less those whose places are null. */
+	private boolean counted;
 	/** The image could not be shown while it was read: that is tried again afterwards. */
 	private boolean showAgain;
 	/** The image could not get its virtual stack, as its plane could not be read. */
@@ -326,10 +330,15 @@ final class Opening implements ProgressEstimator.Follower {
 	private synchronized void fills(Object[] planes, boolean allocated) {
 		if (state != State.READ || planes.length != stack.getSize()) return;
 		dest = planes;
+		counted = allocated;
 		if (!allocated) return;
-		// (made by a core that looked before the stack had the plane)
-		for (int n = 2; n <= planes.length; n++)
+		int dropped = 0;
+		for (int n = 2; n <= planes.length; n++) {
+			// (made by a core that looked before the stack had the plane)
 			if (stack.at(n) != null) planes[n - 1] = null;
+			if (planes[n - 1] == null) dropped++;
+		}
+		HeapFit.dropped(planes[0], dropped);
 	}
 
 	/** Whether the whole read leaves out plane i (0-based). Not the first, by which HeapFit knows its planes. */
@@ -507,7 +516,10 @@ final class Opening implements ProgressEstimator.Follower {
 			if (there != null) return there;
 			if (state == State.ENDED) throw cancelled();
 			stack.put(p, n);
-			if (dest != null && n > 1) dest[n - 1] = null;
+			if (dest != null && n > 1 && dest[n - 1] != null) {
+				dest[n - 1] = null;
+				if (counted) HeapFit.dropped(dest[0], 1);
+			}
 			if (turnsLater) {
 				turnsLater = false;
 				EventQueue.invokeLater(turning(image));

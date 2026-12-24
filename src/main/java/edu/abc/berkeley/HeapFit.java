@@ -135,11 +135,12 @@ public final class HeapFit {
 
 	/** Planes the plugin allocated, known by the first of them while it lives. */
 	private static final class Allocation extends WeakReference<Object> {
-		/** Their heap, and the part of it Java 8 leaves out of the heap's use. */
-		final long need, unseen;
+		/** How many, their heap, and the part of it Java 8 leaves out of the heap's use (guarded by HeapFit.class). */
+		private long planes, need, unseen;
 
-		Allocation(Object first, long need, long unseen) {
+		Allocation(Object first, long planes, long need, long unseen) {
 			super(first, COLLECTED);
+			this.planes = planes;
 			this.need = need;
 			this.unseen = unseen;
 		}
@@ -403,6 +404,24 @@ public final class HeapFit {
 		for (Allocation a : allocations) {
 			if (a.get() != planes[0]) continue;
 			remove(a);
+			return;
+		}
+	}
+
+	/**
+	 * Counts dropped planes less of the allocation with this first plane: they
+	 * were left out, or somebody else has them, whose allocations count them.
+	 */
+	static synchronized void dropped(Object first, int dropped) {
+		if (dropped == 0) return;
+		for (Allocation a : allocations) {
+			if (a.get() != first) continue;
+			long need = a.need / a.planes * dropped, unseen = a.unseen / a.planes * dropped;
+			a.planes -= dropped;
+			a.need -= need;
+			a.unseen -= unseen;
+			allocatedNeed -= need;
+			allocatedUnseen -= unseen;
 			return;
 		}
 	}
@@ -839,7 +858,9 @@ public final class HeapFit {
 						p[i] = t;
 					}
 					catch (OutOfMemoryError e) {
-						ranShort(p, ranShort, canary);
+						// (in promptly not ranShort(), as above)
+						if (prompt) ranShort.set(true);
+						else ranShort(p, ranShort, canary);
 					}
 				}
 			}
@@ -849,7 +870,11 @@ public final class HeapFit {
 			// With the heap full, Java can drop a core's work without running its
 			// catch ("failed reallocation of scalar replaced objects"): its planes are missing
 			for (int i = 0; i < n && !ranShort.get(); i++)
-				if (p[i] == null && !(stop != null && stop.leavesOut(i))) ranShort(p, ranShort, canary);
+				if (p[i] == null && !(stop != null && stop.leavesOut(i))) {
+					// (stopped meanwhile, so that nothing is left out any more: as above)
+					if (stop != null && stop.isRaised()) ranShort.set(true);
+					else ranShort(p, ranShort, canary);
+				}
 		}
 		catch (OutOfMemoryError e) {
 			ranShort(p, ranShort, canary);
@@ -863,7 +888,7 @@ public final class HeapFit {
 			long need = needed(n, planeBytes);
 			synchronized (HeapFit.class) {
 				drain();
-				add(new Allocation(p[0], need, unseenEach * n));
+				add(new Allocation(p[0], n, need, unseenEach * n));
 				// The image's claim, if this thread opens one, becomes these planes
 				Claim c = CLAIM.get();
 				if (c != null) c.bytes -= Math.min(c.bytes, need);
@@ -879,7 +904,8 @@ public final class HeapFit {
 	 * native of the other read holds an array, for up to two seconds. Where the
 	 * heap is short several planes do not fit, and a single one is allocated all
 	 * the same: the image's claim has room for it, so only garbage is in its way,
-	 * and of that the JVM frees enough by itself, in a tenth of a second.
+	 * and of that the JVM frees enough by itself, in a tenth of a second: nearly
+	 * always; if not, the caller collects and tries again.
 	 */
 	static <T> T promptly(Supplier<T> read) {
 		PROMPT.set(true);
