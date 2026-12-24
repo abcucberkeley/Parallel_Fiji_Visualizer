@@ -471,7 +471,8 @@ public class DroppedTest {
 		all.add(2, new File("no\0path.tif"));
 		assertEquals(names(files), titles(dropped(all)));
 		List<String> lines = lines();
-		assertEquals(lines.toString(), 1, lines.stream().filter(l -> l.contains("Nul character")).count());
+		// (each system words it differently: all name the path)
+		assertEquals(lines.toString(), 1, lines.stream().filter(l -> l.contains("path.tif")).count());
 	}
 
 	/** A folder of images dropped beside files goes the way of one dropped alone, by its dialog (which a test cannot show). */
