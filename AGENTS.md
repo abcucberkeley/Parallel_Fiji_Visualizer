@@ -188,7 +188,8 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 
 - A pass is `BUILD SUCCESS`. Before a commit the suite passes with `-Pnative`. No linter or formatter: follow the
   surrounding code.
-- It needs no display (`OpeningWindowTest` skips); unset `DISPLAY` remotely (an unreachable X server fails tests).
+- It needs no display (`OpeningWindowTest` skips; tests of stepping skip with one); unset `DISPLAY` remotely (an
+  unreachable X server fails tests).
 - Without `-Pnative` the tests that need the natives skip (on Linux 104 of 208).
 - CI checks the staged natives, zipped: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (others: `tests.yml`).

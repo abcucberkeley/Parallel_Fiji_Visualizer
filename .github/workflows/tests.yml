@@ -87,6 +87,16 @@ jobs:
       - name: Build the natives and run the tests
         run: mvn -B -ntp package -Pnative
 
+      # GitHub's Windows and macOS machines have a display, with which these
+      # tests skip: their windows are made without being drawn
+      - name: Run the tests of stepping through slices without a display
+        if: ${{ !cancelled() && runner.os != 'Linux' }}
+        shell: bash
+        run: |
+          mvn -B -ntp test -Dpfv.requireNatives=true -DargLine=-Djava.awt.headless=true \
+            -Dtest=StepsTest,FailedStepTest,SlidersTest | tee "$RUNNER_TEMP/steps.log"
+          grep -q "Skipped: 0 *$" "$RUNNER_TEMP/steps.log" || { echo "Some of them were skipped"; exit 1; }
+
       # The macOS 26 job tests these natives (see below)
       - name: Keep the macOS natives for macOS 26
         if: ${{ !cancelled() && matrix.os == 'macos-15' }}
