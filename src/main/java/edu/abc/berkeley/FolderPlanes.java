@@ -1,15 +1,20 @@
 package edu.abc.berkeley;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntConsumer;
 import java.util.function.Supplier;
 
+import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
+import ij.VirtualStack;
 import ij.io.FileInfo;
+import ij.io.Opener;
+import ij.io.TiffDecoder;
 
 /**
  * The TIFFs and Zarrs of a folder as the planes of one image, file after file, which a
@@ -19,8 +24,9 @@ import ij.io.FileInfo;
  * BigTIFFs.) Only for files that are all TIFFs or Zarrs of one size and type: any
  * other folder opens without this.
  * <p>
- * Each file is described once, when the folder is opened. After that it is
- * open only while planes of it are read, however many files there are.
+ * Each file is described once: when the folder is opened, or, in the place of
+ * ImageJ's virtual stack (see {@link Tiff}), when it is first read. After that
+ * it is open only while planes of it are read, however many files there are.
  */
 public final class FolderPlanes {
 
@@ -33,8 +39,12 @@ public final class FolderPlanes {
 		long planes();
 		long bytesPerPlane();
 
-		/** Planes [first, last) as pixel arrays, those of the file as it is now. */
-		Object[] read(int first, int last);
+		/**
+		 * Planes [first, last) as pixel arrays, those of the file as it is now.
+		 * With asked, the plane is the one a user or a macro waits for, and this
+		 * is the thread that does; without, null if only that thread may read it.
+		 */
+		Object[] read(int first, int last, boolean asked);
 
 		/** The file as an image of its own, a virtual stack. */
 		ImagePlus virtual();
@@ -55,46 +65,155 @@ public final class FolderPlanes {
 		String changed();
 	}
 
+	/**
+	 * A TIFF. In ImageJ's virtual stack's place it is taken to be like the
+	 * folder's first until it is first read, as that stack does, and is
+	 * described only then: thousands of files on network storage take seconds
+	 * to describe. One that is another is shown as that stack shows it.
+	 */
 	private static final class Tiff implements Source {
-		private final TiffImage tiff;
+		private final String path;
+		/** What tells the size, type and planes shown: its own description, or that of the folder's first file. */
+		private final TiffImage like;
+		/** The file's length when the folder was listed; -1 if it was described then. */
+		private final long length;
+		/** Its own description, or null until it is read, and of one that is another. */
+		private volatile TiffImage own;
+		/** Whether it is not like the first, but another image. */
+		private volatile boolean another;
+		/** Why it could not be described, or null. ImageJ may open it nevertheless. */
+		private volatile RuntimeException failed;
+		/** ImageJ's label for another, once it has been read. */
+		private volatile String label;
 
 		Tiff(TiffImage tiff) {
-			this.tiff = tiff;
+			this(tiff.path, tiff, -1);
+			own = tiff;
+		}
+
+		Tiff(String path, TiffImage like, long length) {
+			this.path = path;
+			this.like = like;
+			this.length = length;
+		}
+
+		/** Whether it is like the first; describes it, if that has not been done. */
+		private synchronized boolean isLike() {
+			if (own != null || another) return own != null;
+			File f = new File(path);
+			TiffImage tiff = null;
+			RuntimeException why = null;
+			try {
+				tiff = TiffImage.describe(path);
+			}
+			catch (RuntimeException e) {
+				why = e;
+			}
+			if (tiff != null && tiff.width == like.width && tiff.height == like.height && tiff.displayBits() == like.displayBits()) {
+				own = tiff;
+				String line = isShort();
+				if (line != null) FolderPrefetch.log(line);
+				if (tiff.planes() > 1) FolderPrefetch.log(tiff.title + ": only the first of its " + tiff.planes() + " planes is shown, as the folder's first file has one");
+				return true;
+			}
+			if (!f.exists()) throw new IllegalStateException(TiffImage.gone(f.getName()), why);
+			if (f.length() != length) throw hasChanged(f.getName());
+			failed = why;
+			another = why == null;
+			return false;
+		}
+
+		/**
+		 * The plane that ImageJ's virtual stack shows of another, on the thread
+		 * that would have it from that stack: where ImageJ cannot open a file it
+		 * ends the macro that runs, whoever's it is, or a dialog appears (its own,
+		 * or Bio-Formats' in Fiji, as every command that ends sends errors back to
+		 * dialogs). From a thread that reads ahead that would be for a file nobody
+		 * asked for, and ImageJ would stand still for good if its event thread
+		 * waited for that read.
+		 */
+		private Object[] asImageJ() {
+			File f = new File(path);
+			if (!f.exists()) throw new IllegalStateException(TiffImage.gone(f.getName()));
+			RuntimeException why = failed;
+			if (!imageJOpens(f)) throw why != null ? why : new IllegalStateException(f.getName() + " cannot be shown: it has another size or type than the folder's first file, and ImageJ, which would fit it to that, cannot open it");
+			try {
+				if (why != null) {
+					// (ImageJ's stack shows what it cannot open as an empty plane, whoever asks)
+					Opener opener = new Opener();
+					opener.setSilentMode(true);
+					IJ.redirectErrorMessages(true);
+					ImagePlus imp = opener.openTempImage(f.getParent() + File.separator, f.getName());
+					if (imp == null) throw why;
+					another = true;
+					failed = null;
+				}
+				VirtualStack stack = new VirtualStack(like.width, like.height, null, f.getParent());
+				stack.setBitDepth(like.displayBits());
+				stack.addSlice(f.getName());
+				Object pixels = stack.getProcessor(1).getPixels();
+				label = stack.getSliceLabel(1);
+				return new Object[] { pixels };
+			}
+			finally {
+				IJ.redirectErrorMessages(false);
+			}
+		}
+
+		/** Whether ImageJ's Opener can open the file, asked without it: where it cannot, a dialog can stand on this thread, which holds the stack's lock. */
+		private static boolean imageJOpens(File f) {
+			int type = new Opener().getFileType(f.getPath());
+			if (type != Opener.TIFF) return type != Opener.UNKNOWN && type != Opener.TEXT; // (both go to a plugin that may ask)
+			try {
+				return new TiffDecoder(f.getParent() + File.separator, f.getName()).getTiffInfo() != null;
+			}
+			catch (IOException | RuntimeException e) {
+				return false;
+			}
 		}
 
 		@Override
 		public int width() {
-			return tiff.width;
+			return like.width;
 		}
 
 		@Override
 		public int height() {
-			return tiff.height;
+			return like.height;
 		}
 
 		@Override
 		public int bits() {
-			return tiff.displayBits();
+			return like.displayBits();
 		}
 
 		@Override
 		public long planes() {
-			return tiff.planes();
+			return like.planes();
 		}
 
 		@Override
 		public long bytesPerPlane() {
-			return tiff.bytesPerPlane();
+			return like.bytesPerPlane();
 		}
 
 		@Override
-		public Object[] read(int first, int last) {
-			return tiff.readBlock(first, last, null);
+		public Object[] read(int first, int last, boolean asked) {
+			if (!isLike()) return asked ? asImageJ() : null;
+			try {
+				return own.readBlock(first, last, null);
+			}
+			catch (RuntimeException e) {
+				File f = new File(path);
+				// (its description, made only now, does not tell that it changed before)
+				if (length >= 0 && f.exists() && f.length() != length) throw new IllegalStateException(own.title + " has changed since it was opened: open it again", e);
+				throw e;
+			}
 		}
 
 		@Override
 		public ImagePlus virtual() {
-			return PRT.virtual(tiff);
+			return PRT.virtual(own);
 		}
 
 		@Override
@@ -104,12 +223,13 @@ public final class FolderPlanes {
 
 		@Override
 		public String path() {
-			return tiff.path;
+			return path;
 		}
 
 		@Override
 		public String isShort() {
-			return tiff.slices < tiff.claimedSlices ? PRT.endsEarly(tiff.title, tiff.slices, tiff.claimedSlices) : null;
+			TiffImage tiff = own;
+			return tiff != null && tiff.slices < tiff.claimedSlices ? PRT.endsEarly(tiff.title, tiff.slices, tiff.claimedSlices) : null;
 		}
 
 		@Override
@@ -119,7 +239,8 @@ public final class FolderPlanes {
 
 		@Override
 		public String changed() {
-			return tiff.hasChanged() ? TiffImage.CHANGED : null;
+			TiffImage tiff = own;
+			return tiff != null && tiff.hasChanged() ? TiffImage.CHANGED : null;
 		}
 	}
 
@@ -159,7 +280,7 @@ public final class FolderPlanes {
 		}
 
 		@Override
-		public Object[] read(int first, int last) {
+		public Object[] read(int first, int last, boolean asked) {
 			return zarr.readPlanes(first, last);
 		}
 
@@ -275,6 +396,17 @@ public final class FolderPlanes {
 	 * shows each file's.
 	 */
 	public static FolderPlanes of(String directory, String[] names, String[] labels, TiffImage described, SeriesLayout layout, int bits, boolean inMemory) {
+		return of(directory, names, labels, described, layout, bits, inMemory, null);
+	}
+
+	/**
+	 * The same, sooner, in the place of ImageJ's virtual stack: with listing,
+	 * the folder's (or null), TIFFs too short for several planes are described
+	 * only when they are read (see {@link Tiff}), if the first has one. (Of a
+	 * first file of several ImageJ's stack shows every plane of each file,
+	 * however many it has.)
+	 */
+	public static FolderPlanes of(String directory, String[] names, String[] labels, TiffImage described, SeriesLayout layout, int bits, boolean inMemory, FolderListing listing) {
 		if (names.length == 0) return null;
 		int other = firstOther(names);
 		boolean zarrs = other < names.length;
@@ -286,8 +418,14 @@ public final class FolderPlanes {
 		ImagePlus first;
 		int n = 0;
 		try {
-			inTurns(count, DESCRIBED_AT_ONCE, 1, i -> {
-				all[i] = describe(directory + File.separator + names[i], described);
+			all[0] = describe(directory + File.separator + names[0], described);
+			final TiffImage like = listing != null && all[0] instanceof Tiff ? ((Tiff) all[0]).like : null;
+			// (one long enough for a second plane may hold more, which are shown too if it is like the first otherwise)
+			final long two = like != null && like.planes() == 1 && !zarrs ? 2L * like.width * like.height * like.samples * (like.bits / 8) : 0;
+			inTurns(count - 1, DESCRIBED_AT_ONCE, 1, i -> {
+				String path = directory + File.separator + names[i + 1];
+				long length = two > 0 ? listing.size(names[i + 1]) : -1;
+				all[i + 1] = length > 0 && length < two ? new Tiff(path, like, length) : describe(path, described);
 			});
 			for (Source f : all)
 				if (f == null) return null;
@@ -451,7 +589,7 @@ public final class FolderPlanes {
 
 	/** What is known of file i, the TIFF at path, or null (of another, or where files of another size were left out before it). */
 	TiffImage tiff(int i, String path) {
-		return i < files.length && files[i] instanceof Tiff && files[i].path().equals(path) ? ((Tiff) files[i]).tiff : null;
+		return i < files.length && files[i] instanceof Tiff && files[i].path().equals(path) ? ((Tiff) files[i]).own : null;
 	}
 
 	/** The file that holds a plane of the folder. */
@@ -482,6 +620,8 @@ public final class FolderPlanes {
 	/** The label of ImageJ's plane i (0-based): the file's, and in a file of several planes the plane's number. */
 	public String label(int i) {
 		int plane = inOrder(i), f = fileOf(plane);
+		String own = files[f] instanceof Tiff ? ((Tiff) files[f]).label : null;
+		if (own != null) return own;
 		return from[f + 1] - from[f] == 1 ? labels[f] : labels[f] + ":" + (plane - from[f] + 1);
 	}
 
@@ -537,8 +677,10 @@ public final class FolderPlanes {
 	/**
 	 * Planes [z0, z1) of channels [c0, c1) and time points [t0, t1), in
 	 * ImageJ's order, as pixel arrays. The files they are in are read side by
-	 * side. With show, the progress bar shows. Where a file cannot be read, its
-	 * planes are null, and those of the others are there: ask for it alone.
+	 * side. With show, somebody waits for them, on this thread: the progress bar
+	 * shows. Where a file cannot be read, its planes are null, and those of the
+	 * others are there: ask for it alone. So it is with one that is not like the
+	 * first, which is read for who waits for its one plane, and for no other.
 	 * After a Zarr that cannot be read nothing read beside it is kept, as a
 	 * chunk decoded at that moment can come out wrong without an error (see
 	 * endRead in reader_zarr.cpp): once all those reads have ended, the files
@@ -565,16 +707,16 @@ public final class FolderPlanes {
 			}
 		ProgressEstimator progress = show ? ProgressEstimator.begin("readFolder", n * files[0].bytesPerPlane(), n, "Reading " + title) : null;
 		try {
-			if (count == 1) read(runs[0], planes);
+			if (count == 1) read(runs[0], planes, show && n == 1);
 			else {
 				int atOnce = Math.min(count, READ_AT_ONCE);
 				final AtomicBoolean again = new AtomicBoolean();
 				inTurns(count, atOnce, Math.max(1, ParallelReadNative.threadLimit() / atOnce), i -> {
-					if (!read(runs[i], planes) && files[runs[i].file] instanceof Zarr) again.set(true);
+					if (!read(runs[i], planes, false) && files[runs[i].file] instanceof Zarr) again.set(true);
 				});
 				if (again.get()) {
 					Arrays.fill(planes, null);
-					for (int i = 0; i < count; i++) read(runs[i], planes);
+					for (int i = 0; i < count; i++) read(runs[i], planes, false);
 				}
 			}
 			if (progress != null) progress.finish();
@@ -599,14 +741,14 @@ public final class FolderPlanes {
 	/** For tests: told the file of every read that begins, by its number. */
 	static volatile IntConsumer readsForTests = null;
 
-	/** Whether the run could be read. */
-	private boolean read(Run run, Object[] planes) {
+	/** Whether the run could be read (see {@link Source#read} for asked). */
+	private boolean read(Run run, Object[] planes, boolean asked) {
 		String name = names[run.file];
 		IntConsumer test = readsForTests;
 		if (test != null) test.accept(run.file);
 		Object[] read;
 		try {
-			read = files[run.file].read(run.first, run.first + run.planes);
+			read = files[run.file].read(run.first, run.first + run.planes, asked);
 		}
 		catch (RuntimeException e) {
 			String m = String.valueOf(e.getMessage());
@@ -614,6 +756,7 @@ public final class FolderPlanes {
 			if (planes.length > 1) return false;
 			throw m.contains(name) ? e : new RuntimeException(name + ": " + m, e);
 		}
+		if (read == null) return false;
 		for (int i = 0; i < read.length; i++) planes[run.to[i]] = read[i];
 		return true;
 	}

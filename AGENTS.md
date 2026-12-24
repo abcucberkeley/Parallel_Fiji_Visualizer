@@ -115,7 +115,8 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
   or inverting LUT.
 - An image that does not fit in Fiji's memory, or runs out of it while being read, opens as a virtual stack. So does
   a folder of TIFFs or Zarrs of one type (`FolderPlanes`), always with the virtual box. Other folders are cut short,
-  with a Log line, and with the box are ImageJ's `VirtualStack`.
+  with a Log line, and with the box are ImageJ's `VirtualStack`. After a first TIFF of one plane the box describes
+  TIFFs too short for several only when shown, and those of another size or type are read through that class.
 - A virtual stack reads blocks along the axis its planes are asked for in (z, time, or channels shown together) and
   keeps the last few: 16 planes each, fewer for large ones or in short memory, at first in folders; whole chunks of
   a folder's Zarrs, up to an eighth of the heap; up to 8 channels together.

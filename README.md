@@ -86,15 +86,23 @@ With **Use virtual stack** ticked in the dialog, a folder's images are read only
 when they are shown, a few files at a time. The plugin reads TIFFs and Zarrs of
 one size and type this way: every slice of every file, BigTIFFs too, as a
 hyperstack if the names tell channels and time points. The slices that lie in
-the same chunks of a Zarr are read together. In a folder with Zarrs, files of
-another size than the first are left out, and the Log names them. Other folders
-(other formats, TIFFs of different sizes, a mix of types, another type chosen in
-the dialog, or an overlay in the first file) open with ImageJ's own virtual
-stack, which shows one slice of each file unless the first has several, and
-cannot read BigTIFFs or Zarrs: it shows Zarrs blank, and the Log says so. If
-only later files have overlays, these are not shown. A folder that opens as a
-virtual stack because it does not fit in memory shows no overlays, but when
-memory runs short partway, those of the files read so far.
+the same chunks of a Zarr are read together. If the first of a folder of TIFFs
+has one slice, the others are opened only when they are shown, but for those
+long enough to hold several, so that thousands are there at once. One of another
+size or type is then shown as in ImageJ's own virtual stack: cut or filled up to
+the first one's size, and converted to its type. If ImageJ cannot open it, as a
+BigTIFF, it is an empty slice with its name, and an error for a macro. Of a
+compressed one with several slices that is too short to tell, only the first
+slice is shown, and the Log says so. In a folder with Zarrs, files of another
+size than the first are left out, and the Log names them. Other folders (other
+formats, long files or a first one of several slices among files of different
+sizes or types, another type chosen in the dialog, or an overlay in the first
+file) open with ImageJ's own virtual stack, which shows one slice of each file
+unless the first has several, and cannot read BigTIFFs or Zarrs: it shows Zarrs
+blank, and the Log says so. If only later files have overlays, these are not
+shown. A folder that opens as a virtual stack because it does not fit in memory
+shows no overlays, but when memory runs short partway, those of the files read
+so far.
 
 Drop several TIFF files and Zarr folders together to open each as an image of
 its own. From three on they are read a few at a time too, and each appears as

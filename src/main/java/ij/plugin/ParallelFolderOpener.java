@@ -467,11 +467,12 @@ public class ParallelFolderOpener implements PlugIn {
 			before = new int[files.length];
 			if (scale==100.0 && !convertToRGB && !(stackWidth>0 && stackHeight>0) && !dicomImages && !openAsSeparateImages) {
 				final TiffImage known = described;
+				final FolderListing sizes = openAsVirtualStack ? listing : null;
 				final SeriesLayout grid = layout;
 				final String folder = directory;
 				final int bits = bitDepth;
 				final String[] names = files;
-				asPlanes = () -> FolderPlanes.of(folder, names, openAsVirtualStack ? names : labels, known, grid, bits, !openAsVirtualStack);
+				asPlanes = () -> FolderPlanes.of(folder, names, openAsVirtualStack ? names : labels, known, grid, bits, !openAsVirtualStack, sizes);
 			}
 			if (asPlanes!=null && openAsVirtualStack)
 				planes = asPlanes.get();

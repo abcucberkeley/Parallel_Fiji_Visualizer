@@ -337,10 +337,21 @@ public class FolderPlanesTest {
 			one.setProperty("Info", "0020,0013  Image Number: " + (5 - i) + "\n7FE0,0010  Pixel Data: 1200\n");
 			imageJ(new File(dicom, "f0" + i + ".tif"), one);
 		}
-		for (File dir : new File[] { size, type, png, junk, overlay, dicom }) assertEquals(dir.getName(), VirtualStack.class, stackOf(dir).getClass());
+		// (files of another size or type are shown as ImageJ's stack shows them: see FolderOfUnlikeFilesTest)
+		File large = folder("large", 5, 1, false);
+		imageJ(new File(large, "f02.tif"), new ImagePlus("large", new ShortProcessor(2 * W, H)));
+		assertEquals(W, stackOf(size).getWidth());
+		assertEquals(16, stackOf(type).getProcessor(3).getBitDepth());
+		for (File dir : new File[] { png, large, overlay, dicom }) assertEquals(dir.getName(), VirtualStack.class, stackOf(dir).getClass());
 		assertEquals(6, stackOf(png).getSize());
 		assertEquals(5, stackOf(junk).getSize());
-		assertEquals("a blank plane", 255, stackOf(junk).getProcessor(3).get(W - 1, H - 1));
+		try {
+			stackOf(junk).getProcessor(3);
+			fail("what is no image was shown to a script");
+		}
+		catch (RuntimeException e) {
+			assertTrue(e.getMessage(), e.getMessage().contains("f02.tif"));
+		}
 		assertNotNull(stackOf(overlay).getProcessor(1).getOverlay());
 		File plain = folder("plain", 5, 1, false);
 		assertEquals(VirtualStack.class, ParallelFolderOpener.open(plain.getPath(), 2 * W, H, "virtual").getStack().getClass());
