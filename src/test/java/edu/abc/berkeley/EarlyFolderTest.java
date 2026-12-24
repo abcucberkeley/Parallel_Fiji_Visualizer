@@ -858,7 +858,7 @@ public class EarlyFolderTest {
 
 				@Override
 				public boolean add(WeakReference<Object> plane) {
-					if (Opening.isRead(shown)) throw e;
+					if (isStillRead()) throw e;
 					return true;
 				}
 			});
@@ -902,7 +902,7 @@ public class EarlyFolderTest {
 
 						@Override
 						public boolean add(WeakReference<Object> plane) {
-							if (Opening.isRead(shown)) throw new HeapFit.DoesNotFit("test");
+							if (isStillRead()) throw new HeapFit.DoesNotFit("test");
 							return true;
 						}
 					};
@@ -1014,7 +1014,7 @@ public class EarlyFolderTest {
 
 						@Override
 						public boolean add(WeakReference<Object> plane) {
-							if (Opening.isRead(shown)) throw new HeapFit.DoesNotFit("test");
+							if (isStillRead()) throw new HeapFit.DoesNotFit("test");
 							return true;
 						}
 					};
@@ -1047,6 +1047,7 @@ public class EarlyFolderTest {
 				}
 				else move(cameras ? "tSelector" : "zSelector", cameras ? 2 : 4);
 				assertTrue(how + ", at " + at(), FailedStepTest.until(() -> at() == 4));
+				HeldOpening.settle(); // (without the plugin's own listener the wheel's step is made on the event thread, slice first and pixels after)
 				assertEquals(sum(filled(16, cameras ? 3 : 1, 0)), sum(imp.getProcessor()));
 				assertTrue("it has its virtual stack", FailedStepTest.until(() -> ((Opening.Shown) imp).raw() instanceof ParallelVirtualStack));
 				FailedStepTest.end(window);
@@ -1072,7 +1073,7 @@ public class EarlyFolderTest {
 
 			@Override
 			public boolean add(WeakReference<Object> plane) {
-				if (Opening.isRead(shown)) throw new HeapFit.DoesNotFit("test");
+				if (isStillRead()) throw new HeapFit.DoesNotFit("test");
 				return true;
 			}
 		});
