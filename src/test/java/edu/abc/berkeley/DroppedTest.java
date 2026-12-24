@@ -41,14 +41,19 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import ij.CompositeImage;
 import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
 import ij.Prefs;
+import ij.VirtualStack;
 import ij.WindowManager;
+import ij.io.FileSaver;
 import ij.macro.Interpreter;
 import ij.measure.Calibration;
 import ij.plugin.ParallelFolderOpener;
+import ij.process.ImageProcessor;
+import ij.process.ShortProcessor;
 
 /**
  * Files dropped on the window together open as each of them does dropped
@@ -100,6 +105,7 @@ public class DroppedTest {
 		FolderPrefetch.patience = 50;
 		PRT.readsForTests = null;
 		System.clearProperty("pfv.forceVirtual");
+		System.clearProperty(FolderPrefetch.READERS_PROPERTY);
 		new ImagePlus().setGlobalCalibration(null);
 		Prefs.useInvertingLut = inverting;
 		finish();
@@ -675,6 +681,116 @@ public class DroppedTest {
 			for (ImagePlus imp : images) held += HeapFit.heldBy(imp);
 			assertTrue("in memory: " + held, held < HeapFit.heapForTests);
 			assertEquals("virtual: " + virtual(images), fits, virtual(images) == 0);
+			images.clear();
+		}
+	}
+
+	/** Images of 512 x 512 pixels whose channels are shown together, or one at a time: Zarrs, TIFFs with a sample for each channel, or ImageJ's. */
+	private List<File> channels(String kind, int n, int channels) throws Exception {
+		List<File> files = new ArrayList<File>();
+		int side = 512;
+		for (int k = 0; k < n; k++) {
+			File f = new File(tmp.getRoot(), String.format("%s%d_%03d.%s", kind, channels, k, kind.equals("zarr") ? "zarr" : "tif"));
+			if (kind.equals("zarr")) ZarrFixture.writeV2(f, new long[] { channels, side, side }, new long[] { channels, side, side }, 'C', "{\"_ARRAY_DIMENSIONS\": [\"c\", \"y\", \"x\"]}");
+			else if (kind.equals("samples")) TiffFixture.write(f, side, side, 1, channels, false);
+			else {
+				ImageStack stack = new ImageStack(side, side);
+				for (int c = 0; c < channels; c++) stack.addSlice(null, new short[side * side]);
+				ImagePlus imp = new ImagePlus(f.getName(), stack);
+				imp.setDimensions(channels, 1, 1);
+				assertTrue(new FileSaver(new CompositeImage(imp, kind.equals("color") ? IJ.COLOR : IJ.COMPOSITE)).saveAsTiffStack(f.getPath()));
+			}
+			files.add(f);
+		}
+		return files;
+	}
+
+	/**
+	 * Of channels shown together ImageJ keeps a copy each, and the color plane
+	 * they make: they are left room, so that every image opens, and all in
+	 * memory where they fit with them.
+	 */
+	@Test
+	public void roomForTheCopiesOfChannelsShownTogether() throws Exception {
+		int n = 60, pixels = 512 * 512;
+		for (String kind : new String[] { "samples", "composite", "zarr" }) {
+			// (with few readers, what is kept for each image as it opens tells; with many, what is kept for those being opened)
+			if (kind.equals("composite")) System.clearProperty(FolderPrefetch.READERS_PROPERTY);
+			else System.setProperty(FolderPrefetch.READERS_PROPERTY, "2");
+			for (int channels : kind.equals("composite") ? new int[] { 2, 3, 7 } : new int[] { 3, 7 }) {
+				List<File> files = channels(kind, n, channels);
+				long planes = n * HeapFit.needed(channels, 2 * pixels);
+				long copies = n * (channels * HeapFit.needed(1, pixels) + HeapFit.needed(1, 4 * pixels));
+				for (boolean fits : new boolean[] { false, true }) {
+					String what = kind + " of " + channels + (fits ? " that fit" : "");
+					// (without: for a copy of each image, as if the channels were shown one at a time, and some)
+					HeapFit.heapForTests = taken() + HeapFit.headroom(channels, 2 * pixels) + planes + (fits ? copies : n * HeapFit.needed(1, pixels) + copies / 8);
+					List<ImagePlus> images = dropped(files);
+					assertEquals(what, names(files), titles(images));
+					long held = 0;
+					for (ImagePlus imp : images) {
+						held += HeapFit.heldBy(imp) + HeapFit.screen(imp);
+						assertEquals(what, imp.getStack().isVirtual() ? 0 : IJ.COMPOSITE, imp.getDisplayMode());
+					}
+					assertTrue(what + ", in memory: " + held + " of " + HeapFit.heapForTests, held < HeapFit.heapForTests);
+					assertEquals(what + ", virtual: " + virtual(images), fits, virtual(images) == 0);
+					images.clear();
+				}
+			}
+		}
+	}
+
+	/** Channels shown one at a time have one copy, so that images which fit with it open in memory. */
+	@Test
+	public void noRoomForCopiesThatAreNotMade() throws Exception {
+		int n = 60, pixels = 512 * 512;
+		for (int channels : new int[] { 3, 9 }) {
+			List<File> files = channels(channels == 9 ? "samples" : "color", n, channels);
+			HeapFit.heapForTests = taken() + HeapFit.headroom(channels, 2 * pixels) + n * (HeapFit.needed(channels, 2 * pixels) + HeapFit.needed(1, pixels));
+			List<ImagePlus> images = dropped(files);
+			assertEquals(names(files), titles(images));
+			assertEquals(channels + " channels, virtual", 0, virtual(images));
+			images.clear();
+		}
+	}
+
+	/** The copies of images open before count too, also of virtual stacks whose channels the user has shown together. */
+	@Test
+	public void theCopiesOfImagesOpenBeforeCount() throws Exception {
+		int n = 60, pixels = 512 * 512;
+		List<File> files = channels("samples", n, 2);
+		// (ImageJ's class, whose planes are not the plugin's)
+		ImageStack stack = new VirtualStack(512, 512, null, null) {
+			@Override
+			public int getSize() {
+				return 3;
+			}
+
+			@Override
+			public ImageProcessor getProcessor(int slice) {
+				return new ShortProcessor(512, 512);
+			}
+		};
+		List<ImagePlus> open = new ArrayList<ImagePlus>();
+		for (int k = 0; k < n; k++) {
+			ImagePlus imp = new ImagePlus("before " + k, stack);
+			imp.setDimensions(3, 1, 1);
+			open.add(imp);
+		}
+		long room = HeapFit.headroom(2, 2 * pixels) + n * (HeapFit.needed(2, 2 * pixels) + 2 * HeapFit.needed(1, pixels) + HeapFit.needed(1, 4 * pixels) + HeapFit.needed(1, pixels));
+		for (boolean together : new boolean[] { false, true }) {
+			for (int k = 0; k < n; k++) {
+				if (together) open.set(k, new CompositeImage(open.get(k), IJ.COMPOSITE));
+				Interpreter.addBatchModeImage(open.get(k));
+			}
+			assertEquals(n * (together ? 3 * HeapFit.needed(1, pixels) + HeapFit.needed(1, 4 * pixels) : HeapFit.needed(1, pixels)), HeapFit.screens());
+			HeapFit.heapForTests = taken() + room;
+			Dropped.open(files);
+			finish();
+			List<ImagePlus> images = shown();
+			images.removeAll(open);
+			assertEquals(names(files), titles(images));
+			assertEquals("virtual: " + virtual(images), together, virtual(images) > 0);
 			images.clear();
 		}
 	}

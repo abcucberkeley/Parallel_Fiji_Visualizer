@@ -18,11 +18,15 @@ import java.util.function.IntConsumer;
 import java.util.function.IntPredicate;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+import ij.CompositeImage;
 import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
 import ij.Prefs;
+import ij.io.FileInfo;
 
 /**
  * Opens a folder's TIFFs and Zarrs several at a time, ahead of the folder
@@ -144,6 +148,10 @@ public final class FolderPrefetch implements AutoCloseable {
 	private boolean looked = false;
 	/** Of dropped files: which are opened (guarded by itself, as are views, kept and keeps). */
 	private final boolean[] isOpen;
+	/** Of those: what ImageJ's copies for the screen take beyond one, once they are shown (see {@link HeapFit#moreScreen}). */
+	private final long[] more;
+	/** What those copies of the images open before, and of the dropped files' taken since, take in all. */
+	private long copies;
 	/**
 	 * Of dropped files whose images do not all fit in memory: the heap each
 	 * takes as a virtual stack, and what is kept for those not opened (and
@@ -336,24 +344,51 @@ public final class FolderPrefetch implements AutoCloseable {
 	private double firstRatio() {
 		int i = 0;
 		while (!ours[i]) i++;
-		long[] image = imageSize(i);
+		long[] image = imageSize(i, true);
 		return stored[i] > 0 ? (double) (HeapFit.needed(image[0], image[1]) + image[2]) / stored[i] : 0;
 	}
 
-	/** The planes of the image at index i, the bytes of each and the heap of ImageJ's copy for the screen; none of a file that cannot be opened, which says so when it is. */
-	private long[] imageSize(int i) {
+	/**
+	 * The planes of the image at index i, the bytes of each and, if screen,
+	 * the heap of ImageJ's copies for the screen, and what they take beyond
+	 * one; none of a file that cannot be opened, which says so when it is.
+	 */
+	private long[] imageSize(int i, boolean screen) {
 		try {
 			if (PRT.isTiff(paths[i])) {
 				TiffImage t = TiffImage.open(paths[i]);
-				return new long[] { t.planes(), t.bytesPerPlane(), HeapFit.screen(t.displayBits(), (long) t.width * t.height) };
+				return imageSize(t.planes(), t.bytesPerPlane(), t.displayBits(), (long) t.width * t.height, screen ? together(t) : 1);
 			}
 			ZarrImage z = ZarrImage.open(new File(paths[i]));
-			return new long[] { z.depth() * z.channels() * z.frames(), z.width() * z.height() * (z.displayBits() / 8), HeapFit.screen(z.displayBits(), z.width() * z.height()) };
+			// (as PRZ shows them)
+			int together = z.channels() <= 7 ? (int) z.channels() : 1;
+			return imageSize(z.depth() * z.channels() * z.frames(), z.width() * z.height() * (z.displayBits() / 8), z.displayBits(), z.width() * z.height(), together);
 		}
 		catch (RuntimeException | Error e) {
-			return new long[3];
+			return new long[4];
 		}
 	}
+
+	private static long[] imageSize(long planes, long planeBytes, int bits, long pixels, int together) {
+		long copies = HeapFit.screen(bits, pixels, together);
+		return new long[] { planes, planeBytes, copies, copies - HeapFit.screen(bits, pixels) };
+	}
+
+	/** How many channels of a TIFF are shown together, as PRT opens it in memory: its samples, or what ImageJ's description says. */
+	private static int together(TiffImage t) {
+		int channels = t.channels();
+		if (channels == 1 && t.planes() > 1) {
+			FileInfo[] info = ImageJDescription.read(t.path, t.directories());
+			String text = info != null && info.length > 0 ? info[0].description : null;
+			if (text == null || !text.contains("mode=composite")) return 1;
+			Matcher m = CHANNELS.matcher(text);
+			if (m.find()) channels = Integer.parseInt(m.group(1));
+		}
+		return channels <= CompositeImage.MAX_CHANNELS ? channels : 1;
+	}
+
+	/** The channels in ImageJ's description of a TIFF. */
+	private static final Pattern CHANNELS = Pattern.compile("(?m)^channels=([0-9]{1,9})");
 
 	/** For files each of which opens as an image of its own. */
 	private static FolderPrefetch start(String[] paths, boolean dropped, int cores, long maxHeap) {
@@ -557,6 +592,8 @@ public final class FolderPrefetch implements AutoCloseable {
 		this.dropped = dropped;
 		this.gone = new boolean[paths.length];
 		this.isOpen = new boolean[paths.length];
+		this.more = new long[paths.length];
+		this.copies = dropped ? HeapFit.screens() : 0;
 		for (long bytes : stored) storedLeft += bytes;
 		this.everyCore = dropped ? ParallelReadNative.threadLimit() : 0;
 		this.rehearsal = rehearsal;
@@ -649,6 +686,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			long heap = HeapFit.heldBy(imp);
 			imageHeap = Math.max(imageHeap, heap);
 			held += heap;
+			if (dropped) copies += HeapFit.screen(imp);
 			if (dropped && heap > 0 && stored[i] > 0) {
 				takenStored += stored[i];
 				takenHeap += heap + HeapFit.screen(imp);
@@ -670,23 +708,24 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * leave the others not even a plane each. So as many open in memory as
 	 * leave that room, and the others as virtual stacks. Room is kept too for
 	 * ImageJ's copies of the shown planes, which many small images have many
-	 * of. Images of a single plane take as much as virtual stacks: where there
+	 * of, and the more the more channels are shown together. Images of a single plane take as much as virtual stacks: where there
 	 * are no others, nothing is kept.
 	 */
 	private void keepRoom(double ratio) {
-		if (looked || ratio * storedLeft <= HeapFit.heap() - held) return;
+		if (looked || ratio * storedLeft <= HeapFit.heap() - held - copies) return;
 		looked = true;
-		final long[] planes = new long[paths.length], bytes = new long[paths.length], screen = new long[paths.length];
+		final long[] planes = new long[paths.length], bytes = new long[paths.length], screen = new long[paths.length], beyond = new long[paths.length];
 		lookUp(paths.length, i -> {
 			if (gone[i]) return;
-			long[] image = imageSize(i);
+			long[] image = imageSize(i, true);
 			planes[i] = image[0];
 			bytes[i] = image[1];
 			screen[i] = image[2];
+			beyond[i] = image[3];
 		});
 		// (held, not what is held by now: files opened by themselves, being read
 		// or read ahead are among those left)
-		long room = HeapFit.heap() - held, screens = HeapFit.screens(), images = 0, beside = 0;
+		long room = HeapFit.heap() - held, screens = copies, images = 0, beside = 0;
 		boolean stacks = false;
 		for (int i = 0; i < paths.length; i++) {
 			if (planes[i] <= 0) continue;
@@ -699,8 +738,17 @@ public final class FolderPrefetch implements AutoCloseable {
 		// Blocks as long as leave a quarter of the room to images in memory
 		// (beside what HeapFit does not count: those copies, for which a plane
 		// each is kept, as ImageJ's windows take some heap too)
-		long uncounted = HeapFit.young() + HeapFit.screens();
-		for (int i = 0; i < paths.length; i++) uncounted += HeapFit.needed(Math.min(1, planes[i]), bytes[i]);
+		long uncounted = HeapFit.young() + copies, most = 0;
+		for (int i = 0; i < paths.length; i++) {
+			uncounted += HeapFit.needed(Math.min(1, planes[i]), bytes[i]);
+			most = Math.max(most, beyond[i]);
+			// (a file read by itself says nothing here once it is opened)
+			if (!ours[i]) uncounted += beyond[i];
+		}
+		// Channels shown together take more than that plane. Of images in memory
+		// that is kept as each is opened (virtual stacks show one channel); of
+		// those just being opened, one for each thread, nobody knows yet
+		uncounted += most * Math.min(paths.length, readers + 1);
 		room -= beside + uncounted;
 		long[] each = new long[paths.length];
 		int n = HeapFit.VIEW_PLANES;
@@ -714,19 +762,28 @@ public final class FolderPrefetch implements AutoCloseable {
 			views = each;
 			kept = HeapFit.keep();
 			keeps = uncounted;
-			for (int i = 0; i < paths.length; i++)
+			for (int i = 0; i < paths.length; i++) {
 				if (ours[i] && !isOpen[i]) keeps += each[i];
+				else if (!gone[i]) keeps += more[i]; // (else among copies)
+			}
 			kept.hold(keeps);
 		}
 	}
 
-	/** Notes that a dropped file is opened (or not any more), and holds what it takes of the heap itself. */
-	private void opened(int i, boolean now) {
+	/**
+	 * Notes that a dropped file is opened (or not any more), and holds what it
+	 * takes of the heap itself, but for what ImageJ's copies for the screen
+	 * will take beyond the plane kept for each file.
+	 */
+	private void opened(int i, boolean now, long beyond) {
 		synchronized (isOpen) {
-			if (isOpen[i] == now) return;
+			// (one that failed in its reader may be opened again)
+			long change = beyond - more[i];
+			more[i] = beyond;
+			if (views != null && isOpen[i] != now) change += now ? -views[i] : views[i];
 			isOpen[i] = now;
-			if (views == null) return;
-			keeps += now ? -views[i] : views[i];
+			if (views == null || change == 0) return;
+			keeps += change;
 			kept.hold(keeps);
 		}
 	}
@@ -748,7 +805,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			if (HeapFit.claimed() != (kept == null ? 0 : keeps)) return;
 		}
 		fullHeld = HeapFit.held();
-		fullPlane = imageSize(i)[1];
+		fullPlane = imageSize(i, false)[1];
 	}
 
 	/**
@@ -757,7 +814,7 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * the full heap collected several times, and Fiji stands still meanwhile.
 	 */
 	private boolean isFull(int i) {
-		return fullPlane < Long.MAX_VALUE && HeapFit.held() >= fullHeld && imageSize(i)[1] >= fullPlane;
+		return fullPlane < Long.MAX_VALUE && HeapFit.held() >= fullHeld && imageSize(i, false)[1] >= fullPlane;
 	}
 
 	/**
@@ -853,7 +910,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			if (f == null) continue;
 			any = true;
 			if (!pool.remove(f)) arrives(f);
-			if (dropped) opened(j, false);
+			if (dropped) opened(j, false, 0);
 			lines.set(j, null);
 		}
 		submitted = Math.min(submitted, i + 1);
@@ -1079,19 +1136,20 @@ public final class FolderPrefetch implements AutoCloseable {
 			return (tiff != null ? PRT.open(paths[i], tiff) : new PRT(paths[i], false, described)).getImp();
 		}
 		HeapFit.BLOCK_PLANES.set(viewPlanes);
+		ImagePlus imp = null;
 		try {
 			if (isFull(i)) throw new HeapFit.DoesNotFit("The heap is full: no plane of the image fits");
-			if (!PRT.isTiff(paths[i])) return new PRZ(paths[i], false).getImp();
+			if (!PRT.isTiff(paths[i])) return imp = new PRZ(paths[i], false).getImp();
 			// A compressed file's size does not tell how big its image is: a reader
 			// opens one much bigger than those before it with every core, as if it
 			// had been dropped alone
-			return PRT.open(paths[i], tiff -> {
+			return imp = PRT.open(paths[i], tiff -> {
 				if (Thread.currentThread() instanceof Reader && tiff.planeBytes() > Math.max(biggest(size, dropped), imageHeap)) ParallelReadNative.limitThreads(everyCore);
 			}).getImp();
 		}
 		finally {
 			HeapFit.BLOCK_PLANES.remove();
-			opened(i, true);
+			opened(i, true, imp != null ? HeapFit.moreScreen(imp) : 0);
 		}
 	}
 

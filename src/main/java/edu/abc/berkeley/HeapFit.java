@@ -29,6 +29,7 @@ import java.util.function.IntFunction;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
+import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
 import ij.ParallelVirtualStack;
@@ -447,6 +448,14 @@ public final class HeapFit {
 		return bits == 16 || bits == 32 ? needed(1, pixels) : 0;
 	}
 
+	/**
+	 * The same of an image so many of whose channels are shown together:
+	 * ImageJ keeps such a copy of each, and the color plane it draws them into.
+	 */
+	static long screen(int bits, long pixels, int together) {
+		return together > 1 ? together * screen(bits, pixels) + needed(1, 4 * pixels) : screen(bits, pixels);
+	}
+
 	/** Those copies of the images ImageJ has open. */
 	static long screens() {
 		long screens = 0;
@@ -454,8 +463,14 @@ public final class HeapFit {
 		return screens;
 	}
 
+	/** Those copies of one image, also of a virtual stack. */
 	static long screen(ImagePlus imp) {
-		return screen(imp.getBitDepth(), (long) imp.getWidth() * imp.getHeight());
+		return screen(imp.getBitDepth(), (long) imp.getWidth() * imp.getHeight(), imp.getDisplayMode() == IJ.COMPOSITE ? imp.getNChannels() : 1);
+	}
+
+	/** What those copies take beyond the one that most images have: 0 unless its channels are shown together. */
+	static long moreScreen(ImagePlus imp) {
+		return screen(imp) - screen(imp.getBitDepth(), (long) imp.getWidth() * imp.getHeight());
 	}
 
 	/**

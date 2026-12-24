@@ -104,8 +104,8 @@ long does not hold up the others. Read all at once are files of more than
 (OME-Zarr), and all files if they are typically more than 1/32 of Fiji's memory
 or if ImageJ has a global calibration or uses inverting lookup tables. When the
 images do not all fit in Fiji's memory, some open as virtual stacks (see below),
-so that there is room for each. A file that cannot be opened does not keep the
-others from opening.
+so that there is room for each (images of a single plane open until the memory
+is full). A file that cannot be opened does not keep the others from opening.
 
 ### The first plane at once
 Tick **Show the first plane while the rest is read** in the plugin window, and
