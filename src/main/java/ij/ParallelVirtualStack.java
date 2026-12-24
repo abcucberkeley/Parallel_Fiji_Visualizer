@@ -1166,7 +1166,7 @@ public class ParallelVirtualStack extends VirtualStack {
 
 	private ImageProcessor failedPlane(int plane, RuntimeException e) {
 		String name = folder.fileName(plane - 1);
-		if (!failedStep.tellOfOne(name, e)) throw e;
+		if (!failedStep.tellOfOne(name, e)) throw FailedStep.toCaller(name, e);
 		return unread(name);
 	}
 

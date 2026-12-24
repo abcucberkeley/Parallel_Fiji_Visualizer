@@ -1,6 +1,7 @@
 package edu.abc.berkeley;
 
 import java.awt.EventQueue;
+import java.io.PrintWriter;
 import java.lang.reflect.Field;
 import java.util.HashSet;
 import java.util.Map;
@@ -42,15 +43,12 @@ public final class FailedStep {
 	 * The same of one file of a folder's stack. True if the window asked for
 	 * the plane, or a key or Play did for it, which then is to show an empty one in
 	 * its place: the other files can still be shown. The Log names each such file.
-	 * A macro or script that asked by a command ends (see endCaller).
+	 * Else e is to be thrown as toCaller gives it.
 	 */
 	public boolean tellOfOne(String file, Throwable e) {
 		try {
+			if (!isTheWindows(true)) return false;
 			String why = why(file, e);
-			if (!isTheWindows(true)) {
-				endCaller(why);
-				return false;
-			}
 			synchronized (told) {
 				if (!told.add("Log: " + why)) return true;
 			}
@@ -82,43 +80,135 @@ public final class FailedStep {
 		EventQueue.invokeLater(() -> IJ.showMessage("Parallel Fiji Visualizer", message));
 	}
 
+	/** e, the failure of a file of a folder's stack, for who asked for the plane: if that is a command of a run(...), so that it ends the caller too. */
+	public static RuntimeException toCaller(String file, RuntimeException e) {
+		try {
+			if (!(e instanceof OfCommand) && commandsRun(new Throwable().getStackTrace()) >= 0) return new OfCommand(why(file, e), e);
+		}
+		catch (Throwable none) {
+			// (no memory for it: e itself)
+		}
+		return e;
+	}
+
 	/**
 	 * ImageJ's run(...) shows the exception of the command it runs, and returns: a
 	 * macro or script would go on, and measure the plane shown before as this
-	 * one. So the one that this thread runs is ended. A macro quietly (the
-	 * exception is shown) and by itself: Interpreter.abort() would take the one
-	 * started last, and could stop the threads of all. A script or plugin as when a
-	 * dialog is canceled, by the exception that its run(...) then ends in, if
-	 * ImageJ's window is open. ImageJ marks that for all threads: where
-	 * another one is in a run(...) too, it is left alone, and so is this one.
-	 * Where the plane's exception comes to the caller itself, nothing is done.
+	 * one. ImageJ's own way to end them is a mark for all threads, which could
+	 * cancel what another one runs. But it asks this exception for its text, on
+	 * the thread and at the place of the run(...): there it goes on to the script
+	 * or plugin that called it, as from any other method.
+	 * <p>
+	 * A macro is ended quietly instead, while ImageJ shows the exception: one that
+	 * came to its interpreter could have ImageJ stop the threads of all macros. If it
+	 * cannot be told from others that run, it goes on, and the Log says so.
 	 */
-	private static void endCaller(String why) {
-		StackTraceElement[] here = new Throwable().getStackTrace();
-		int run = commandsRun(here);
-		if (run < 0) return; // (none, or a command of the user's own)
-		boolean others = false, othersRun = false, othersMacroRuns = false;
-		for (Map.Entry<Thread, StackTraceElement[]> t : Thread.getAllStackTraces().entrySet()) {
-			if (t.getKey() == Thread.currentThread()) continue;
-			boolean macro = has(t.getValue(), "ij.macro.Interpreter", null), runs = has(t.getValue(), "ij.IJ", "run");
-			others |= macro;
-			othersRun |= runs;
-			othersMacroRuns |= macro && runs;
+	private static final class OfCommand extends RuntimeException {
+		private static final long serialVersionUID = 1L;
+		private final String why;
+		private final RuntimeException e;
+		private boolean isLogged;
+
+		OfCommand(String why, RuntimeException e) {
+			super(e.getMessage(), e);
+			this.why = why;
+			this.e = e;
+			setStackTrace(e.getStackTrace());
 		}
-		if (has(here, "ij.macro.Interpreter", null)) {
-			Interpreter its = othersMacroRuns ? null : runningCommand();
-			if (its == null && !others) its = Interpreter.getInstance();
-			if (its != null) {
-				its.setIgnoreErrors(true);
-				its.abort(why);
+
+		@Override
+		public String toString() {
+			return e.toString();
+		}
+
+		@Override
+		public void printStackTrace(PrintWriter w) {
+			if (goesOn()) throw this;
+			e.printStackTrace(w);
+		}
+
+		/** Whether ImageJ's run(...) asks, for a script or plugin that called it. */
+		private boolean goesOn() {
+			try {
+				StackTraceElement[] here = new Throwable().getStackTrace();
+				int run = here[2].getClassName().equals("ij.Executer") ? commandsRun(here) : -1;
+				if (run < 0) return false; // (it only prints, or runs a command of the user's own)
+				boolean macro = here[run + 1].getClassName().equals("ij.macro.Functions");
+				String then = !macro ? "" : endMacro(why) ? "\nThe macro that came to it was ended."
+					: "\nThe macro that came to it goes on, as others run beside it: do not use what it measures from here on.";
+				if (!isLogged) FolderPrefetch.log(why + then);
+				else if (macro) FolderPrefetch.log(then.substring(1));
+				isLogged = true;
+				if (!macro) {
+					// (what run(...) does at its end)
+					Macro.setOptions(null);
+					set("macroRunning", false);
+				}
+				return !macro;
+			}
+			catch (Throwable none) {
+				return false;
 			}
 		}
-		if (othersRun || here[run + 1].getClassName().equals("ij.macro.Functions")) return;
-		try {
-			Macro.abort();
+	}
+
+	/** Ends the macro whose run(...) this thread is in, and no other; false if it cannot be told. */
+	private static boolean endMacro(String why) {
+		Interpreter its = macroOfThisThread();
+		if (its == null) return false;
+		its.setIgnoreErrors(true);
+		its.abort(why);
+		// (or a for (;;) would go round for ever: it ends by the errors that it makes now, which are not shown)
+		its.setIgnoreErrors(false);
+		return true;
+	}
+
+	/**
+	 * The interpreter of the run(...) that this thread is in. ImageJ keeps only that
+	 * of the last run(...), or of the last macro started. So between two looks at it,
+	 * which must agree, no other thread's macro may be where it sets it; and
+	 * the last run(...) must be this thread's. Several times, as another one could come
+	 * and go just between. Null if it cannot be told.
+	 */
+	private static Interpreter macroOfThisThread() {
+		Interpreter its = null;
+		for (int k = 0; k < 4; k++) {
+			Object command = get("macroInterpreter"), last = Interpreter.getInstance();
+			boolean others = false, othersCommand = false;
+			for (Map.Entry<Thread, StackTraceElement[]> t : Thread.getAllStackTraces().entrySet()) {
+				if (t.getKey() == Thread.currentThread() || !has(t.getValue(), "ij.macro.Interpreter", null)) continue;
+				others = true;
+				othersCommand |= has(t.getValue(), "ij.IJ", "run") || has(t.getValue(), "ij.IJ", "getImage");
+			}
+			Object now = null;
+			if (command != null && !othersCommand && get("macroInterpreter") == command && get("previousThread") == Thread.currentThread()) now = command;
+			else if (!others && Interpreter.getInstance() == last) now = last;
+			if (now == null || its != null && now != its) return null;
+			its = (Interpreter) now;
 		}
-		catch (RuntimeException canceled) {
-			// (thrown to a macro's thread; the plane's own exception goes there)
+		return its;
+	}
+
+	/** A field that ImageJ keeps to itself; null if it cannot be read. */
+	private static Object get(String field) {
+		try {
+			Field f = IJ.class.getDeclaredField(field);
+			f.setAccessible(true);
+			return f.get(null);
+		}
+		catch (ReflectiveOperationException | RuntimeException e) {
+			return null;
+		}
+	}
+
+	private static void set(String field, Object value) {
+		try {
+			Field f = IJ.class.getDeclaredField(field);
+			f.setAccessible(true);
+			f.set(null, value);
+		}
+		catch (ReflectiveOperationException | RuntimeException e) {
+			// (the next command sets it)
 		}
 	}
 
@@ -136,18 +226,6 @@ public final class FailedStep {
 	private static boolean has(StackTraceElement[] trace, String type, String method) {
 		for (StackTraceElement f : trace) if (f.getClassName().equals(type) && (method == null || f.getMethodName().equals(method))) return true;
 		return false;
-	}
-
-	/** The macro whose run(...) is under way, which ImageJ keeps to itself; null if there is none, or it cannot be told. */
-	private static Interpreter runningCommand() {
-		try {
-			Field its = IJ.class.getDeclaredField("macroInterpreter");
-			its.setAccessible(true);
-			return (Interpreter) its.get(null);
-		}
-		catch (ReflectiveOperationException | RuntimeException e) {
-			return null;
-		}
 	}
 
 	/**

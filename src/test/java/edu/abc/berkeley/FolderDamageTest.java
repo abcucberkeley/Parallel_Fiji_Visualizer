@@ -540,15 +540,20 @@ public class FolderDamageTest {
 		assertEquals("read again: " + reads, new java.util.HashSet<String>(reads).size(), reads.size());
 	}
 
-	/** A camera folder of 8-bit files that is too large shows the first file's range in each channel, as in memory. */
+	/** A camera folder that is too large shows the first file's range in each channel, as in memory. */
 	@Test
-	public void eightBitDisplayRangeOfAComposite() throws Exception {
-		File dir = tmp.newFolder("range of cameras");
+	public void displayRangeOfAComposite() throws Exception {
+		for (int bits : new int[] { 8, 16, 32 }) displayRangeOfAComposite(bits);
+	}
+
+	private void displayRangeOfAComposite(int bits) throws Exception {
+		File dir = tmp.newFolder("range of cameras " + bits);
 		for (int t = 0; t < 4; t++)
 			for (int c = 0; c < 2; c++) {
 				byte[] p = new byte[W * H];
 				for (int k = 0; k < p.length; k++) p[k] = (byte) (k + 9 * t + c);
-				ImagePlus imp = new ImagePlus("r", new ij.process.ByteProcessor(W, H, p, null));
+				ij.process.ImageProcessor ip = new ij.process.ByteProcessor(W, H, p, null);
+				ImagePlus imp = new ImagePlus("r", bits == 8 ? ip : bits == 16 ? ip.convertToShort(false) : ip.convertToFloat());
 				imp.setDisplayRange(5, 99);
 				assertTrue(new FileSaver(imp).saveAsTiff(new File(dir, String.format("scan_Cam%s_ch0_t%04d.tif", c == 0 ? "A" : "B", t)).getPath()));
 			}
@@ -561,7 +566,7 @@ public class FolderDamageTest {
 			for (int c = 1; c <= 2; c++) {
 				memory.setPosition(c, 1, t);
 				large.setPosition(c, 1, t);
-				String what = "channel " + c + ", t " + t;
+				String what = bits + " bits, channel " + c + ", t " + t;
 				assertEquals(what, 5, memory.getDisplayRangeMin(), 0);
 				assertEquals(what, memory.getDisplayRangeMin(), large.getDisplayRangeMin(), 0);
 				assertEquals(what, memory.getDisplayRangeMax(), large.getDisplayRangeMax(), 0);

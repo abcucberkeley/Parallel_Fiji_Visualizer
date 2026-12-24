@@ -910,7 +910,7 @@ public class ParallelFolderOpener implements PlugIn {
 			final ImagePlus planar = imp2;
 			final FolderPlanes grid = planes;
 			imp2 = FolderPrefetch.newImage(() -> HyperStackConverter.toHyperStack(planar, grid.channels, grid.depth, grid.frames, "xyczt", grid.channels<=7 ? "Composite" : "Color"));
-			if (imp2.isComposite() && bitDepth==8 && (min!=0 || max!=255)) {
+			if (imp2.isComposite() && bitDepth!=24 && min<=max && !(bitDepth==8 && min==0 && max==255)) {
 				// (the composite took the channels' ranges from the stack, which has none)
 				LUT[] luts = imp2.getLuts();
 				for (LUT lut : luts) {

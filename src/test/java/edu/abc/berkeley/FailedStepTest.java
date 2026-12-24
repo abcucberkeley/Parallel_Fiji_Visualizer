@@ -114,6 +114,7 @@ public class FailedStepTest {
 		table.put("Start Animation [\\]", "ij.plugin.Animator(\"start\")");
 		// (as ImageJ's commands of these names work, without their dialogs, which need a display)
 		table.put("Set Slice...", Goes.class.getName() + "(\"slice\")");
+		for (String how : new String[] { "nothing", "steps", "tries" }) table.put("Goes " + how, Goes.class.getName() + "(\"" + how + "\")");
 		table.put("Wait", Goes.class.getName() + "(\"wait\")");
 		table.put("Z Project...", Goes.class.getName() + "(\"project\")");
 		set(Menus.class, null, "pluginsTable", table);
@@ -474,11 +475,25 @@ public class FailedStepTest {
 	}
 
 	private static volatile boolean waits, under;
+	private static volatile String measured;
 
 	/** Commands that a macro runs: one that goes to slice 21, one that reads every slice, and one that waits. */
 	public static class Goes implements ij.plugin.PlugIn {
 		@Override
 		public void run(String how) {
+			if (how.equals("nothing")) return;
+			if (how.equals("steps") || how.equals("tries")) {
+				ImagePlus imp = IJ.getImage();
+				try {
+					IJ.run(imp, "Next Slice [>]", "");
+					measured = "slice " + imp.getCurrentSlice();
+				}
+				catch (RuntimeException e) {
+					measured = "ended";
+					if (how.equals("steps")) throw e;
+				}
+				return;
+			}
 			if (how.equals("wait")) {
 				under = true;
 				while (waits) IJ.wait(5);
@@ -577,7 +592,10 @@ public class FailedStepTest {
 		File on = new File(tmp.getRoot(), "went on.txt"), go = new File(tmp.getRoot(), "go.txt");
 		String then = " File.saveString(\"on\", \"" + on.getPath().replace('\\', '/') + "\");";
 		for (String step : new String[] { "run(\"Next Slice [>]\");", "run(\"Set Slice...\", \"slice=21\");", "run(\"Z Project...\", \"projection=[Max Intensity]\");", "setSlice(21);",
-			"function all() { for (i = 0; i < 9; i++) run(\"Next Slice [>]\"); } all();" }) {
+			"function all() { for (i = 0; i < 9; i++) run(\"Next Slice [>]\"); } all();",
+			"for (i = 0; i < 3; i++) { for (j = 0; j < 3; j++) { run(\"Next Slice [>]\"); k = j; } }",
+			"for (;;) { run(\"Next Slice [>]\"); }", "eval(\"for (;;) run('Next Slice [>]');\"); exit;",
+			"i = 0; while (i < 3) { do { run(\"Next Slice [>]\"); i++; } while (i < 3); }" }) {
 			drag('z', 20);
 			said.reset();
 			ended.clear();
@@ -623,15 +641,85 @@ public class FailedStepTest {
 		assertTrue("the other did not go on: " + said + ended, new File(tmp.getRoot(), "on2").exists());
 	}
 
-	/** A plugin or script that runs the command gets ImageJ's exception of a canceled command; its own call of ImageJ's Animator, the plane's. */
+	/** A plugin that a macro runs, and that runs the command itself, ends too, and the macro with it; not one whose plugin deals with the error. */
+	@Test
+	public void aMacrosPluginEndsAtAFoldersGoneFile() throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("a plugin of a macro");
+		File on = new File(tmp.getRoot(), "went on");
+		String then = " File.saveString(\"on\", \"" + on.getPath().replace('\\', '/') + "\");";
+		for (String how : new String[] { "steps", "tries" }) {
+			drag('z', 20);
+			said.reset();
+			measured = null;
+			Thread macro = macro(imp, "run(\"Goes " + how + "\");" + then);
+			macro.join(20000);
+			assertFalse(how, macro.isAlive());
+			assertEquals(how, "ended", measured);
+			assertEquals(how + ": " + said, how.equals("tries"), on.exists());
+			assertTrue(how + " told nothing: " + said, said.toString().contains("f20.tif" + GONE));
+			assertEquals(how + ": " + said, how.equals("steps"), said.toString().contains("The macro that came to it was ended"));
+		}
+		drag('z', 18);
+		IJ.run(imp, "Next Slice [>]", "");
+		assertEquals("the command after it", 19, imp.getCurrentSlice());
+		assertFalse("ImageJ takes a macro to run", IJ.macroRunning());
+	}
+
+	/** Scripts and macros that come to the slice again and again end no other that runs commands all the time. */
+	@Test
+	public void othersBesideAGoneFileGoOn() throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("others");
+		drag('z', 20);
+		ImagePlus another = new ImagePlus("another", new ij.process.ByteProcessor(9, 9));
+		boolean batch = Interpreter.batchMode;
+		for (boolean macros : new boolean[] { false, true }) {
+			boolean[] stop = { false };
+			int[] times = new int[2];
+			Interpreter.batchMode = !macros;   // (ImageJ cancels a script's command only so, or with its window open)
+			Thread other = new Thread(() -> {
+				while (!stop[0]) {
+					String end = "whole";
+					if (macros) end = IJ.runMacro("for (i = 0; i < 100; i++) { run(\"Goes nothing\"); x = 0; for (j = 0; j < 9; j++) x += getWidth(); } return \"whole\";");
+					else try {
+						IJ.run(another, "Goes nothing", "");
+					}
+					catch (RuntimeException e) {
+						end = e.toString();
+					}
+					times["whole".equals(end) ? 0 : 1]++;
+				}
+			}, "other");
+			WindowManager.setTempCurrentImage(other, another);
+			other.start();
+			int ended = 0;
+			for (int k = 0; k < 400; k++) {
+				imp.setSlice(20);
+				WindowManager.setTempCurrentImage(imp);
+				if (macros) IJ.runMacro("run(\"Next Slice [>]\");");
+				else try {
+					IJ.run(imp, "Next Slice [>]", "");
+				}
+				catch (RuntimeException e) {
+					ended++;
+				}
+			}
+			stop[0] = true;
+			other.join(20000);
+			Interpreter.batchMode = batch;
+			assertFalse("the other hangs: " + java.util.Arrays.toString(other.getStackTrace()), other.isAlive());
+			assertEquals("others ended, macros " + macros, 0, times[1]);
+			assertTrue("the other did nothing", times[0] > 0);
+			if (!macros) assertEquals("scripts that came to it", 400, ended);
+		}
+	}
+
+	/** A plugin or script that runs the command, or calls ImageJ's Animator, gets the plane's exception. */
 	@Test
 	public void pluginsEndAtAFoldersGoneFile() throws Exception {
 		ImagePlus imp = withoutTheTwentyFirst("plugins");
 		drag('z', 20);
-		boolean batch = Interpreter.batchMode;
-		Interpreter.batchMode = true;   // (ImageJ throws it only so, or with its window open)
 		try {
-			assertFails("IJ.run", ij.Macro.MACRO_CANCELED, () -> {
+			assertFails("IJ.run", "f20.tif" + GONE, () -> {
 				IJ.run(imp, "Next Slice [>]", "");
 				return null;
 			});
@@ -655,16 +743,16 @@ public class FailedStepTest {
 			}, "other");
 			other.start();
 			assertTrue(until(() -> under));
-			said.reset();
-			IJ.run(imp, "Next Slice [>]", "");
-			assertTrue(said.toString(), said.toString().contains("f20.tif" + GONE));
+			assertFails("IJ.run beside another", "f20.tif" + GONE, () -> {
+				IJ.run(imp, "Next Slice [>]", "");
+				return null;
+			});
 			waits = false;
 			other.join(20000);
 			assertEquals("through", end[0]);
 		}
 		finally {
 			waits = false;
-			Interpreter.batchMode = batch;
 		}
 		drag('z', 20);
 		assertFails("Animator", "f20.tif" + GONE, () -> {
