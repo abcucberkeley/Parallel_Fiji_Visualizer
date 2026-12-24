@@ -41,7 +41,7 @@ println("${imp.width} x ${imp.height} x ${imp.stackSize}")
 f.delete()
 ```
 
-Without network: copy the release's jar (GitHub release) into Fiji's `plugins` folder; it then never updates.
+Without network: copy the GitHub release's jar into Fiji's `plugins` folder; it then never updates.
 From a clone: `mvn -B -ntp package -Pnative` (see "Build"), then copy `target/Parallel_Fiji_Visualizer-<version>.jar`
 (not the `-sources` or `-tests` jar); it holds this system's natives only. List them:
 `jar tf "$(ls target/Parallel_Fiji_Visualizer-*.jar | grep -v -e -sources -e -tests)" | grep natives/`.
@@ -66,20 +66,19 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 
 - **The window:** drop a TIFF file (`.tif`, `.tiff`, any case), a Zarr folder (it holds `.zarray`, `zarr.json`
   or `.zgroup`, or is named `.zarr`) or a folder of images (one stack, after a dialog).
-  Buttons: Save as Tiff and Save as Zarr save the current image in the background; Import from Text List
-  opens what a text file lists, one path a line. "Zarr axis order" is for unnamed Zarr axes.
+  Buttons: Save as Tiff and Save as Zarr save the current image in the background; Import from Text List opens
+  what a text file lists, one path a line. "Zarr axis order" is for unnamed Zarr axes.
 - **Macros** can only open the window (`run(...)` above) and set the axis order:
-  `call("ij.Prefs.set", "pfv.zarrAxisOrder", "tzyxc");` (under `--headless`,
-  for that run only); not open or save a given path.
+  `call("ij.Prefs.set", "pfv.zarrAxisOrder", "tzyxc");` (under `--headless`, for that run only); not open or save.
 - **Scripts** (Groovy, Jython and the like, also under `--headless`) can call the readers in `edu.abc.berkeley`:
   `new PRT(path, false).getImp()` opens a TIFF, `new PRZ(path, false).getImp()` a Zarr folder; `true` also shows it;
   `ij.plugin.ParallelFolderOpener.open(path, null)` a folder. Saving is only through the window.
-- `PRZ(path, startX, startY, startZ, endX, endY, endZ, show)` reads a window: X is the rows (y) and Y the
-  columns (x), ends are exclusive, and -1 means the end of the image. Every channel and time point is read.
+- `PRZ(path, startX, startY, startZ, endX, endY, endZ, show)` reads a window (X: rows, y; Y: columns, x; ends
+  exclusive, -1 for the image's end) of every channel and time point.
 - Unnamed Zarr axes are guessed (`README.md`, "Opening Zarr"): Zarr v2 in MATLAB's order (y, x, z, c, t),
   but in NumPy's (t, c, z, y, x) when the first chunk size is 1 and the last is not, or, when the two do not
   tell (both 1, or neither), for 4D and 5D arrays in C order; Zarr v3 as (t, z, y, x, c), or (t, c, z, y, x)
-  when the last axis is longer than 8. A wrong guess opens silently with mixed-up axes: set the axis order.
+  when the last axis is longer than 8. A wrong guess mixes up the axes silently: set the order.
 - Saved Zarr arrays are Zarr v2 in MATLAB's order (y, x, z) or (y, x, z, c, t), axis names recorded, chunk
   files (blosc, zstd level 1) in nested folders. Types ImageJ lacks open as 32-bit float (bool as 0 and 1).
 
@@ -91,8 +90,8 @@ run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
 | `-Dpfv.tiffReadAhead=false` | no reading ahead of large TIFFs (default: on) |
 | `-Dpfv.forceVirtual=true` | every image but a folder's opens as a virtual stack |
 | `-Dpfv.folderReaders=<n>` | files of a folder, list or drop read at once (default: by size and count; 1: none ahead) |
-| `-Dpfv.natives.dir=<folder>` | load the native libraries from that folder instead of the jar |
-| `-Dpfv.requireNatives=true` | tests that need the natives fail instead of skipping when they cannot load; `-Pnative` sets it |
+| `-Dpfv.natives.dir=<folder>` | load the native libraries from there, not from the jar |
+| `-Dpfv.requireNatives=true` | tests that cannot load the natives fail instead of skipping; `-Pnative` sets it |
 | `-Dnative.build.dir=<folder>` | Maven property: where the CMake build tree goes (default `target/native-build`) |
 | `PFV_TIMING` | any value: timing lines of reads and writes on stderr, first four of `WarmUp` |
 
@@ -101,7 +100,7 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
 ### Threads and memory
 
 - Native reads and writes use OpenMP: every core, unless `OMP_NUM_THREADS` was set when Fiji started. A TIFF
-  read uses at most about one per MiB it reads.
+  read uses about one per MiB at most.
 - Opening a folder reads up to 8 files at once (at most half the cores). Of small files it reads more after about 16:
   32 to 64 of up to 1 MB (twice the cores, at most one for 8 files; not on a Mac's disk), 8 to 32 of up to 16 MB (one
   per core), fewer when those read ahead would pass 4 GiB or an eighth of the heap. Each reader's OpenMP count
@@ -125,8 +124,8 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
   for Zarr at least 256 planes (17 GB of 8192 × 4096 16-bit ones). Saving a virtual stack as TIFF reads the next
   run while one is written: 2 GB, or half of it if that is not free.
 - Once the window is open, a thread unpacks the natives to a temporary folder (else the first use does), reads
-  a tiny TIFF there (`WarmUp`) and readies `FastDrawing`: images (not RGB) opened later, of 131,072 pixels a
-  plane or more, are drawn by every core, as ImageJ would.
+  a tiny TIFF there (`WarmUp`) and readies `FastDrawing`: images (not RGB) opened later, of 131,072 pixels a plane
+  or more, are drawn by every core.
 - Copies of such images' whole planes (Duplicate) use every core from the 4th in a row and 8 MB on, into arrays made
   ahead: at most a 16th of the heap or 512 MB, dropped after a second or when memory is needed.
 
@@ -171,8 +170,8 @@ mvn -B -ntp clean package        # Java only: a jar without natives; tests that 
 mvn process-classes -Pnative     # natives only, for IDE runs (after mvn clean, run it again)
 ```
 
-- Costs on 24 cores: the first `-Pnative` build 224 s, a repeat 166 to 181 s (nearly all tests), the Java-only
-  build 47 s; largest process 1.6 GB; `target` about 200 MB, the Maven repository 70 MB.
+- Costs on 24 cores: the first `-Pnative` build 224 s, a repeat 166 to 181 s (nearly all tests), Java-only 47 s;
+  largest process 1.6 GB; `target` 200 MB, the Maven repository 70 MB.
 - `mvn clean` also deletes the native build tree (`target/native-build`): the next `-Pnative` build fetches and
   builds all again, with every core. Without `clean`, a Java-only `package` reuses staged natives.
 
@@ -180,14 +179,14 @@ mvn process-classes -Pnative     # natives only, for IDE runs (after mvn clean, 
 
 ```sh
 mvn -B -ntp test -Dtest=PackagingTest     # quick (seconds, no natives): Java 8 class files, the menu entry
-mvn -B -ntp package -Pnative              # the suite, as CI runs it (costs under "Build")
+mvn -B -ntp package -Pnative              # the suite, as CI runs it
 python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or newer, seconds
 ```
 
-- A pass is `BUILD SUCCESS` (some tests skip elsewhere). Before a commit the suite passes with `-Pnative`.
-  No linter or formatter: follow the surrounding code.
+- A pass is `BUILD SUCCESS`. Before a commit the suite passes with `-Pnative`. No linter or formatter: follow the
+  surrounding code.
 - It needs no display; unset `DISPLAY` remotely (an unreachable X server fails tests).
-- Without `-Pnative` the tests that need the natives skip (on Linux 91 of 195); `-Dpfv.requireNatives=true` fails them.
+- Without `-Pnative` the tests that need the natives skip (on Linux 95 of 199).
 - CI checks the staged natives, zipped: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (the others: `tests.yml`).
 
@@ -220,7 +219,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 
 ### Releases
 
-- The version is `<version>` in `pom.xml` (the jar's name follows); the "Checked against release" line follows it.
+- The version is `<version>` in `pom.xml`; the jar's name and the "Checked against release" line follow it.
 - A release is a tag `vX.Y.Z`, the jar with all three systems' natives on the ImageJ update site, and a GitHub
   release with that jar. The release build is not in this repository.
 

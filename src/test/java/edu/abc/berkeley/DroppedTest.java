@@ -6,6 +6,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.junit.Assume.assumeTrue;
 
 import java.awt.GraphicsEnvironment;
@@ -40,10 +41,12 @@ import org.junit.rules.TemporaryFolder;
 
 import ij.IJ;
 import ij.ImagePlus;
+import ij.ImageStack;
 import ij.Prefs;
 import ij.WindowManager;
 import ij.macro.Interpreter;
 import ij.measure.Calibration;
+import ij.plugin.ParallelFolderOpener;
 
 /**
  * Files dropped on the window together open as each of them does dropped
@@ -681,6 +684,129 @@ public class DroppedTest {
 		all.add(1, folder);
 		assertEquals(names(files), titles(dropped(all)));
 		assertEquals(alone, lines());
+	}
+
+	private static ImagePlus folder(File dir, String options) {
+		return ParallelFolderOpener.open(dir.getPath(), options, null);
+	}
+
+	private static File moved(List<File> files, File dir) throws Exception {
+		for (File f : files) Files.move(f.toPath(), new File(dir, f.getName()).toPath());
+		return dir;
+	}
+
+	/** The line of each dropped file that opens as a virtual stack is there at once, and once, also while a folder being opened keeps its files' back. */
+	@Test
+	public void theLinesBesideAFolder() throws Exception {
+		File dir = moved(tiffs("f", 10), tmp.newFolder("folder"));
+		List<File> files = megabytes("d", 12, 8, false);
+		CountDownLatch reads = new CountDownLatch(1), go = new CountDownLatch(1);
+		PRT.readsForTests = path -> {
+			if (!path.endsWith("f005.tif")) return;
+			reads.countDown();
+			try {
+				assertTrue(go.await(60, TimeUnit.SECONDS));
+			}
+			catch (InterruptedException e) {
+				throw new RuntimeException(e);
+			}
+		};
+		room(8, 40);
+		ImagePlus[] opened = new ImagePlus[1];
+		Thread opener = new Thread(() -> opened[0] = folder(dir, ""));
+		opener.start();
+		List<ImagePlus> images;
+		try {
+			assertTrue(reads.await(60, TimeUnit.SECONDS));
+			Dropped.open(files);
+			for (long end = System.nanoTime() + 60_000_000_000L; WindowManager.getImageCount() < 12 || threads().contains("PFV open"); Thread.sleep(5))
+				assertTrue("shown: " + WindowManager.getImageCount(), System.nanoTime() < end);
+			images = shown();
+			List<String> lines = lines();
+			assertTrue("all in memory", virtual(images) > 0);
+			assertEquals("lines", virtual(images), lines.size());
+			for (ImagePlus imp : images)
+				assertEquals(imp.getTitle(), imp.getStack().isVirtual() ? 1 : 0, lines.stream().filter(l -> l.startsWith(imp.getTitle() + ": opened as a virtual stack")).count());
+		}
+		finally {
+			go.countDown();
+			opener.join(60_000);
+		}
+		assertEquals(names(files), titles(images));
+		assertEquals("of 10 files", 19, opened[0].getStackSize());
+	}
+
+	/** A folder too big for memory opens whole beside files dropped, which have heap kept for them, and takes none of them its own. */
+	@Test
+	public void aFolderTooBigBesideFilesThatDoNotFit() throws Exception {
+		File dir = moved(megabytes("f", 20, 8, false), tmp.newFolder("folder"));
+		List<File> files = megabytes("d", 12, 8, false);
+		String[] paths = files.stream().map(File::getPath).toArray(String[]::new);
+		room(8, 40);
+		List<ImagePlus> images = new ArrayList<ImagePlus>();
+		CountDownLatch opened = holdFrom(1);
+		try (FolderPrefetch p = FolderPrefetch.startDropped(paths, 8, HeapFit.heapForTests)) {
+			assertTrue("nothing kept", HeapFit.claimed() > 0);
+			ImagePlus folder = folder(dir, "");
+			assertTrue("in memory", folder.getStack().isVirtual());
+			assertEquals(160, folder.getStackSize());
+			List<String> lines = lines();
+			assertEquals(lines.toString(), 1, lines.size());
+			assertTrue(lines.get(0), lines.get(0).startsWith("folder: opened as a virtual stack"));
+			opened.countDown();
+			for (int k = 0; k < paths.length; k++) {
+				images.add(p.take(p.next()));
+				images.get(k).show();
+			}
+		}
+		assertEquals(names(files), titles(images));
+		assertTrue("none in memory", virtual(images) < 12);
+	}
+
+	/** A file cut short among those dropped, and one in a folder opened meanwhile, keep none of the others from being shown. */
+	@Test
+	public void damagedFilesHereAndInAFolder() throws Exception {
+		// (ImageJ's: the directory lies before the pixels, so that a file cut short is still known for one)
+		File dir = tmp.newFolder("folder");
+		List<File> inFolder = new ArrayList<File>(), files = new ArrayList<File>();
+		for (int k = 0; k < 24; k++) {
+			File f = new File(k < 12 ? tmp.getRoot() : dir, String.format("%s%03d.tif", k < 12 ? "d" : "f", k % 12));
+			short[] plane = new short[W * H];
+			Arrays.fill(plane, (short) (1000 + k));
+			ImageStack stack = new ImageStack(W, H);
+			stack.addSlice(null, plane);
+			IJ.saveAsTiff(new ImagePlus("", stack), f.getPath());
+			(k < 12 ? files : inFolder).add(f);
+		}
+		for (File f : new File[] { files.get(7), inFolder.get(4) })
+			try (RandomAccessFile r = new RandomAccessFile(f, "rw")) {
+				r.setLength(r.length() - W * H);
+			}
+		ImagePlus[] opened = new ImagePlus[1];
+		Thread opener = new Thread(() -> opened[0] = folder(dir, "virtual"));
+		opener.start();
+		List<ImagePlus> images = dropped(files);
+		opener.join(60_000);
+		List<String> expected = names(files);
+		assertEquals("d007.tif", expected.remove(7));
+		assertEquals(expected, titles(images));
+		List<String> lines = lines();
+		assertEquals(lines.toString(), 1, lines.size());
+		for (int k = 0; k < 11; k++) assertEquals(expected.get(k), 1000 + k + (k < 7 ? 0 : 1), images.get(k).getProcessor().get(W * H - 1));
+		assertEquals(12, opened[0].getStackSize());
+		for (int k = 0; k < 12; k++) {
+			if (k != 4) {
+				assertEquals("plane " + k, 1012 + k, ((short[]) opened[0].getStack().getPixels(k + 1))[W * H - 1]);
+				continue;
+			}
+			try {
+				opened[0].getStack().getPixels(5);
+				fail("read");
+			}
+			catch (RuntimeException e) {
+				assertTrue(e.getMessage(), e.getMessage().contains("f004.tif"));
+			}
+		}
 	}
 
 	/** The optical density with ImageJ's "Use inverting lookup table" is that of files dropped alone, also of those shown once it is switched on. */
