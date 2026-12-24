@@ -35,7 +35,8 @@ import ij.WindowManager;
  * Whether an image's planes fit in Java's heap, and their allocation from all
  * cores in a way that does not run the heap dry for the rest of Fiji.
  * <p>
- * G1, the collector Fiji starts Java with, gives an array of more than half a
+ * G1, Java's collector since Java 9 (a Fiji with Java 8 mostly runs Java 8's
+ * default one, which does not), gives an array of more than half a
  * region (1 to 32 MB, set by the heap's size) whole regions of its own, and
  * packs smaller arrays into regions. Planes of 2048 x 2048 16-bit pixels (8 MB
  * and an array header) take 16 MB in 16 MB regions and 12 MB in 4 MB ones:
@@ -362,17 +363,57 @@ public final class HeapFit {
 	}
 
 	/**
+	 * The heap of the 8-bit copy of the shown plane that ImageJ draws an open
+	 * image from: 8-bit and RGB planes are drawn as they are. held() leaves
+	 * the copies out, and beside a big image they are nothing.
+	 */
+	static long screen(int bits, long pixels) {
+		return bits == 16 || bits == 32 ? needed(1, pixels) : 0;
+	}
+
+	/** Those copies of the images ImageJ has open. */
+	static long screens() {
+		long screens = 0;
+		for (ImagePlus imp : images()) screens += screen(imp);
+		return screens;
+	}
+
+	static long screen(ImagePlus imp) {
+		return screen(imp.getBitDepth(), (long) imp.getWidth() * imp.getHeight());
+	}
+
+	/**
 	 * The part of the heap that Java 8's default collector gives to new
 	 * objects only: images that stay open fill the rest, and then allocations
 	 * fail with this much free. 0 for G1, whose parts change places.
 	 */
 	static long young() {
-		if (heapForTests >= 0) return 0;
-		for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
-			if (!pool.getName().endsWith("Old Gen") && !pool.getName().endsWith("Tenured Gen")) continue;
-			long old = pool.getUsage().getMax();
-			if (old > 0) return Math.max(0, MAX_HEAP - old);
+		long old = old();
+		return old > 0 ? Math.max(0, MAX_HEAP - old) : 0;
+	}
+
+	/**
+	 * How much more heap there will be once big images are in it: that
+	 * collector sets a third of its part for new objects aside at first, which
+	 * maxMemory() leaves out, and makes it an eighth or less of the part later.
+	 */
+	static long mayGrow() {
+		long old = old();
+		if (old <= 0) return 0;
+		try {
+			long all = Long.parseLong(vmOption("MaxHeapSize"));
+			return Math.max(0, all - (all - old) / 8 - heap());
 		}
+		catch (NumberFormatException e) {
+			return 0; // (not told)
+		}
+	}
+
+	/** The most heap for objects that stay, where new ones have a part of their own; 0 for G1. */
+	private static long old() {
+		if (heapForTests >= 0 || REGION > 0) return 0;
+		for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans())
+			if (pool.getName().endsWith("Old Gen") || pool.getName().endsWith("Tenured Gen")) return pool.getUsage().getMax();
 		return 0;
 	}
 

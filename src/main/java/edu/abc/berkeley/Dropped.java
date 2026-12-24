@@ -89,9 +89,9 @@ final class Dropped {
 					ImagePlus imp = ahead.take(ahead.next());
 					// On a Mac show() waits 25 ms for a window to get ImageJ's menu
 					// bar. As with ImageJ's commands that show several images, only
-					// the last one's does (and one every second, as the next may
-					// take long); the others' do when they are next used
-					boolean withMenu = k == together || System.nanoTime() - menu > 1_000_000_000L;
+					// the last one's does, one's that is followed by none yet, and one
+					// every second; the others' do when they are next used
+					boolean withMenu = k == together || !ahead.isReady() || System.nanoTime() - menu > 1_000_000_000L;
 					if (withMenu) menu = System.nanoTime();
 					else imp.setIJMenuBar(false);
 					imp.show();

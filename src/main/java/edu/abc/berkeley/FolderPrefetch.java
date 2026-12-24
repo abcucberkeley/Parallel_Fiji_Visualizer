@@ -94,6 +94,8 @@ public final class FolderPrefetch implements AutoCloseable {
 	private final List<List<String>> lines;
 	/** The last image fit in memory (while they do not, none is read ahead). */
 	private boolean roomy = true;
+	/** Of dropped files, one there was no memory for at all: its planes' size, and what ImageJ's images held then (see isFull). */
+	private volatile long fullPlane = Long.MAX_VALUE, fullHeld = 0;
 	/** None is read ahead of the files before this one: memory ran short a moment ago. */
 	private int alone = 0;
 	/** The bytes of the TIFFs opened here (0: a Zarr folder). */
@@ -111,7 +113,7 @@ public final class FolderPrefetch implements AutoCloseable {
 	private final long budget;
 	/** Past this much heap in images, only the sure files are read ahead (3/4 of it). */
 	private final long nearlyFull;
-	/** The heap of the images ImageJ has open and of those taken. */
+	/** The heap of the images ImageJ has open and of those taken (for dropped files also of those being opened as it began). */
 	private long held;
 	/** The most heap an image of this folder takes, as far as known (0: none known yet). */
 	private volatile long imageHeap;
@@ -142,8 +144,9 @@ public final class FolderPrefetch implements AutoCloseable {
 	private final boolean[] isOpen;
 	/**
 	 * Of dropped files whose images do not all fit in memory: the heap each
-	 * takes as a virtual stack, and what is kept for those not opened (and of
-	 * the heap's part for new objects). Null while they seem to fit.
+	 * takes as a virtual stack, and what is kept for those not opened (and
+	 * for what HeapFit does not count: see keepRoom). Null while they seem to
+	 * fit.
 	 */
 	private long[] views = null;
 	private HeapFit.Claim kept = null;
@@ -334,21 +337,21 @@ public final class FolderPrefetch implements AutoCloseable {
 		int i = 0;
 		while (!ours[i]) i++;
 		long[] image = imageSize(i);
-		return stored[i] > 0 ? (double) HeapFit.needed(image[0], image[1]) / stored[i] : 0;
+		return stored[i] > 0 ? (double) (HeapFit.needed(image[0], image[1]) + image[2]) / stored[i] : 0;
 	}
 
-	/** The planes of the image at index i and the bytes of each; none of a file that cannot be opened, which says so when it is. */
+	/** The planes of the image at index i, the bytes of each and the heap of ImageJ's copy for the screen; none of a file that cannot be opened, which says so when it is. */
 	private long[] imageSize(int i) {
 		try {
 			if (PRT.isTiff(paths[i])) {
 				TiffImage t = TiffImage.open(paths[i]);
-				return new long[] { t.planes(), t.bytesPerPlane() };
+				return new long[] { t.planes(), t.bytesPerPlane(), HeapFit.screen(t.displayBits(), (long) t.width * t.height) };
 			}
 			ZarrImage z = ZarrImage.open(new File(paths[i]));
-			return new long[] { z.depth() * z.channels() * z.frames(), z.width() * z.height() * (z.displayBits() / 8) };
+			return new long[] { z.depth() * z.channels() * z.frames(), z.width() * z.height() * (z.displayBits() / 8), HeapFit.screen(z.displayBits(), z.width() * z.height()) };
 		}
-		catch (RuntimeException e) {
-			return new long[2];
+		catch (RuntimeException | Error e) {
+			return new long[3];
 		}
 	}
 
@@ -569,7 +572,7 @@ public final class FolderPrefetch implements AutoCloseable {
 		this.sure = 2 * this.few;
 		this.budget = Math.min(MOST_AHEAD, maxHeap / 8);
 		this.nearlyFull = maxHeap / 4 * 3;
-		this.held = HeapFit.held();
+		this.held = dropped ? HeapFit.heap() - HeapFit.room() : HeapFit.held();
 		this.threadsEach = Math.max(1, cores / this.few);
 		this.pending = new ArrayList<Reading>(java.util.Collections.<Reading>nCopies(paths.length, null));
 		final AtomicInteger n = new AtomicInteger();
@@ -593,6 +596,20 @@ public final class FolderPrefetch implements AutoCloseable {
 	/** Whether the file at index i is opened here (a TIFF or Zarr). */
 	public boolean handles(int i) {
 		return ours[i];
+	}
+
+	/** For tests: whether the files have been asked for their images' sizes. */
+	boolean looked() {
+		return looked;
+	}
+
+	/** Whether one of the dropped files left has been read. */
+	boolean isReady() {
+		for (int j = first; j < submitted; j++) {
+			Reading f = pending.get(j);
+			if (f != null && f.isDone()) return true;
+		}
+		return false;
 	}
 
 	/** Whether the dropped file at index i is opened here and has not been taken. */
@@ -619,7 +636,14 @@ public final class FolderPrefetch implements AutoCloseable {
 	public ImagePlus take(int i) {
 		if (dropped) gone[i] = true;
 		else readAhead(i);
-		ImagePlus imp = taken(i);
+		ImagePlus imp;
+		try {
+			imp = taken(i);
+		}
+		catch (OutOfMemoryError e) {
+			if (dropped) full(i);
+			throw e;
+		}
 		taken++;
 		if (imp != null) {
 			long heap = HeapFit.heldBy(imp);
@@ -627,7 +651,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			held += heap;
 			if (dropped && heap > 0 && stored[i] > 0) {
 				takenStored += stored[i];
-				takenHeap += heap;
+				takenHeap += heap + HeapFit.screen(imp);
 			}
 		}
 		if (dropped) {
@@ -644,28 +668,40 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * heap is kept for each file not opened yet to open as a virtual stack at
 	 * least. The first images, which stay open, would else fill the heap and
 	 * leave the others not even a plane each. So as many open in memory as
-	 * leave that room, and the others as virtual stacks.
+	 * leave that room, and the others as virtual stacks. Room is kept too for
+	 * ImageJ's copies of the shown planes, which many small images have many
+	 * of. Images of a single plane take as much as virtual stacks: where there
+	 * are no others, nothing is kept.
 	 */
 	private void keepRoom(double ratio) {
 		if (looked || ratio * storedLeft <= HeapFit.heap() - held) return;
 		looked = true;
-		final long[] planes = new long[paths.length], bytes = new long[paths.length];
+		final long[] planes = new long[paths.length], bytes = new long[paths.length], screen = new long[paths.length];
 		lookUp(paths.length, i -> {
 			if (gone[i]) return;
 			long[] image = imageSize(i);
 			planes[i] = image[0];
 			bytes[i] = image[1];
+			screen[i] = image[2];
 		});
-		long room = HeapFit.room(), images = 0, beside = 0;
+		// (held, not what is held by now: files opened by themselves, being read
+		// or read ahead are among those left)
+		long room = HeapFit.heap() - held, screens = HeapFit.screens(), images = 0, beside = 0;
+		boolean stacks = false;
 		for (int i = 0; i < paths.length; i++) {
 			if (planes[i] <= 0) continue;
+			stacks |= planes[i] > 1;
 			images += HeapFit.needed(planes[i], bytes[i]);
+			screens += screen[i];
 			beside = Math.max(beside, HeapFit.headroom(planes[i], bytes[i]));
 		}
-		if (images + beside <= room) return;
+		if (!stacks || images + screens + beside <= room + HeapFit.mayGrow()) return;
 		// Blocks as long as leave a quarter of the room to images in memory
-		long young = HeapFit.young();
-		room -= beside + young;
+		// (beside what HeapFit does not count: those copies, for which a plane
+		// each is kept, as ImageJ's windows take some heap too)
+		long uncounted = HeapFit.young() + HeapFit.screens();
+		for (int i = 0; i < paths.length; i++) uncounted += HeapFit.needed(Math.min(1, planes[i]), bytes[i]);
+		room -= beside + uncounted;
 		long[] each = new long[paths.length];
 		int n = HeapFit.VIEW_PLANES;
 		for (;; n /= 2) {
@@ -677,7 +713,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			viewPlanes = n;
 			views = each;
 			kept = HeapFit.keep();
-			keeps = young;
+			keeps = uncounted;
 			for (int i = 0; i < paths.length; i++)
 				if (ours[i] && !isOpen[i]) keeps += each[i];
 			kept.hold(keeps);
@@ -700,6 +736,28 @@ public final class FolderPrefetch implements AutoCloseable {
 		synchronized (isOpen) {
 			return views != null;
 		}
+	}
+
+	/**
+	 * Notes that there was no memory for the file at index i at all, with
+	 * nothing read ahead (unless other images were being opened).
+	 */
+	private void full(int i) {
+		roomy = false;
+		synchronized (isOpen) {
+			if (HeapFit.claimed() != (kept == null ? 0 : keeps)) return;
+		}
+		fullHeld = HeapFit.held();
+		fullPlane = imageSize(i)[1];
+	}
+
+	/**
+	 * Whether there is no memory for the file at index i, as there was none
+	 * for one with planes as big and no image was closed since. Each try has
+	 * the full heap collected several times, and Fiji stands still meanwhile.
+	 */
+	private boolean isFull(int i) {
+		return fullPlane < Long.MAX_VALUE && HeapFit.held() >= fullHeld && imageSize(i)[1] >= fullPlane;
 	}
 
 	/**
@@ -1017,6 +1075,7 @@ public final class FolderPrefetch implements AutoCloseable {
 		if (!dropped) return PRT.isTiff(paths[i]) ? new PRT(paths[i], false, described).getImp() : new PRZ(paths[i], false).getImp();
 		HeapFit.BLOCK_PLANES.set(viewPlanes);
 		try {
+			if (isFull(i)) throw new HeapFit.DoesNotFit("The heap is full: no plane of the image fits");
 			if (!PRT.isTiff(paths[i])) return new PRZ(paths[i], false).getImp();
 			// A compressed file's size does not tell how big its image is: a reader
 			// opens one much bigger than those before it with every core, as if it
