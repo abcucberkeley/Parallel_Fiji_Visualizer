@@ -82,6 +82,24 @@ public class PRT {
 		return new PRT(fileName, false);
 	}
 
+	/**
+	 * Opens a folder's file; described is what TiffImage.open said of the one by
+	 * which the folder was looked at (null, or another file's: it is asked
+	 * here). All the others may have been described since, which takes long on
+	 * a network drive: if the file is another once it is read, it is opened anew.
+	 */
+	public static PRT openDescribed(String fileName, TiffImage described) {
+		boolean known = described != null && described.path.equals(fileName);
+		try {
+			PRT prt = new PRT(fileName, false, described);
+			if(!known || !described.isAnother()) return prt;
+		}
+		catch(RuntimeException e) {
+			if(!known || !described.isAnother()) throw e;
+		}
+		return new PRT(fileName, false);
+	}
+
 	/** Opens and shows a file dropped on the plugin's window: a large one with its first plane at once, if the user has set that. */
 	static PRT dropped(String fileName) {
 		return new PRT(fileName, true, null, null, null, Opening.isWanted());

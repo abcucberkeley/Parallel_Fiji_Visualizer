@@ -1145,7 +1145,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			if (!PRT.isTiff(paths[i])) return new PRZ(paths[i], false).getImp();
 			FolderPlanes folder = known;
 			TiffImage tiff = folder != null ? folder.tiff(i, paths[i]) : null;
-			return (tiff != null ? PRT.open(paths[i], tiff) : new PRT(paths[i], false, described)).getImp();
+			return (tiff != null ? PRT.open(paths[i], tiff) : PRT.openDescribed(paths[i], described)).getImp();
 		}
 		HeapFit.BLOCK_PLANES.set(viewPlanes);
 		DROPPED.set(true);

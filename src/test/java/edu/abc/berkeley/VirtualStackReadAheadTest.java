@@ -686,6 +686,30 @@ public class VirtualStackReadAheadTest {
 		}
 	}
 
+	/** Taking back a limit of the block's size takes back none that the heap has set since. */
+	@Test
+	public void aLimitOfTheHeapStays() throws Exception {
+		Boxes b = new Boxes(1, 1, 128, 1, 1L << 30);
+		b.stack.setReadAhead(false);
+		b.stack.setMaxBlockPlanes(4);
+		assertEquals(4, planesAt(b, 16));
+		b.stack.liftMaxBlockPlanes();
+		assertEquals(16, planesAt(b, 32));
+		b.most = 8;
+		assertEquals(8, planesAt(b, 64));
+		b.most = 128;
+		b.stack.liftMaxBlockPlanes();
+		assertEquals(8, planesAt(b, 96));
+	}
+
+	/** How many planes are read at once for the one at z. */
+	private static int planesAt(Boxes b, int z) {
+		b.boxes.clear();
+		b.ask(0, z, 0);
+		int[] box = b.boxes.get(b.boxes.size() - 1);
+		return box[3] - box[2];
+	}
+
 	private static void settled() throws InterruptedException {
 		assertTrue("read-ahead threads still running", readersEnd());
 	}

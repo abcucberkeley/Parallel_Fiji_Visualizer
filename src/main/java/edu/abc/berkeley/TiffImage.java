@@ -184,7 +184,12 @@ public final class TiffImage {
 	 * file is opened. A file that is gone has been read.
 	 */
 	boolean wasAnother() {
-		List<Object> now = isKnown ? state() : null;
+		return isKnown && isAnother();
+	}
+
+	/** Whether the file's state is another by now than when it was opened; a file that is gone is as it was. */
+	boolean isAnother() {
+		List<Object> now = opened != null ? state() : null;
 		return now != null && !opened.equals(now);
 	}
 

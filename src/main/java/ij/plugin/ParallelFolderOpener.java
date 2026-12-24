@@ -666,7 +666,7 @@ public class ParallelFolderOpener implements PlugIn {
 						imp = prefetch.take(i);
 					}
 					else if(PRT.isTiff(cFile)) {
-						PRT prt = new PRT(cFile, false, described); // PFV: described once
+						PRT prt = PRT.openDescribed(cFile, described); // PFV: described once
 						imp = prt.getImp();
 					}
 					else if(ZarrMetadata.isZarr(new File(cFile))) {

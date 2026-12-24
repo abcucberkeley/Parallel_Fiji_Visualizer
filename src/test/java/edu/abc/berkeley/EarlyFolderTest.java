@@ -545,9 +545,11 @@ public class EarlyFolderTest {
 		TiffImage.pastMillis = -past; // (files just written count as told by their times)
 		try {
 			for (int bits : new int[] { 16, 32, 0 }) {
-				File dir = folder("seems" + bits, 12, EarlyFolderTest::name, i -> image(16, i, 2)), changed = new File(dir, name(7));
+				// (files of one plane are read as another type without an error: only the look after the read tells)
+				int planes = bits == 32 ? 1 : 2;
+				File dir = folder("seems" + bits, 12, EarlyFolderTest::name, i -> image(16, i, planes)), changed = new File(dir, name(7));
 				// (its pixels begin elsewhere, or are of another type; or it is shorter, and cannot be read as it was)
-				ImagePlus other = bits > 0 ? image(bits, 30, 2) : new ImagePlus("odd", IJ.createImage("odd", "16-bit ramp", 5, 5, 2).getStack());
+				ImagePlus other = bits > 0 ? image(bits, 30, planes) : new ImagePlus("odd", IJ.createImage("odd", "16-bit ramp", 5, 5, 2).getStack());
 				if (bits > 0) other.setProperty("Info", String.join("", Collections.nCopies(500, "longer ")));
 				AtomicInteger stale = new AtomicInteger();
 				Work change = () -> {
@@ -1098,6 +1100,66 @@ public class EarlyFolderTest {
 	private static boolean isCommanded(String command) {
 		for (Thread t : Thread.getAllStackTraces().keySet()) if (t.getName().contains(command)) return true;
 		return false;
+	}
+
+	/** The file by which the folder is looked at becomes one of another type after it was described: it is read as what it is and converted to the folder's type, or the folder says that it has changed, with first planes shown early or not, read ahead or not. */
+	@Test
+	public void theFirstFileChangesOnceDescribed() throws Exception {
+		for (boolean wanted : new boolean[] { true, false }) for (String readers : new String[] { "1", "3" }) {
+			// (without the setting and readers nothing is between the two looks)
+			if (!wanted && readers.equals("1")) continue;
+			System.setProperty(FolderPrefetch.READERS_PROPERTY, readers);
+			// (some file systems list the newest first: that is the folder's last file, or its first if they are made backwards)
+			for (int planes : new int[] { 1, 3 }) for (boolean back : new boolean[] { true, false }) {
+				String what = "first planes early: " + wanted + ", " + readers + " readers, " + planes + " planes, made backwards: " + back;
+				File dir = folder("first" + wanted + readers + planes + back, 12, i -> name(back ? 11 - i : i), i -> image(16, i, planes));
+				// (it is the first the system lists)
+				String first = FolderListing.of(dir.getPath()).withoutSubfolders()[0];
+				int at = dir.list((d, n) -> n.compareTo(first) < 0).length;
+				AtomicInteger changed = new AtomicInteger();
+				Runnable change = () -> {
+					if (changed.getAndIncrement() == 0) save(new File(dir, first), image(32, 30, planes));
+				};
+				if (wanted) {
+					// (the first look at a file is before it is described; the next is at another file)
+					AtomicInteger looks = new AtomicInteger();
+					TiffImage.looked = s -> {
+						if (looks.incrementAndGet() == 2) change.run();
+						return s;
+					};
+				}
+				else FolderPrefetch.readsForTests = i -> {
+					if (i == at) change.run();
+				};
+				ImagePlus imp;
+				try {
+					imp = wanted ? early(dir, null, null) : ParallelFolderOpener.open(dir.getPath(), null);
+				}
+				catch (IllegalStateException e) {
+					// (the folder is on the screen by then, unless the file is its first)
+					assertTrue(what + ": " + e, wanted && at > 0 && e.getMessage().startsWith(first + " has changed"));
+					continue;
+				}
+				finally {
+					TiffImage.looked = null;
+					FolderPrefetch.readsForTests = null;
+				}
+				assertTrue(what, changed.get() > 0);
+				assertEquals(what, 12 * planes, imp.getStackSize());
+				for (int n = 1; n <= 12 * planes; n++) {
+					int file = (n - 1) / planes, z = (n - 1) % planes;
+					ImageProcessor is = imp.getStack().getProcessor(n), was = filled(file == at ? 32 : 16, file == at ? 30 : back ? 11 - file : file, z);
+					if (file == at) {
+						// (ImageJ scales 32-bit planes to 16 bits by the range the file is shown with, its first plane's)
+						ImageProcessor range = filled(32, 30, 0);
+						range.resetMinAndMax();
+						was.setMinAndMax(range.getMin(), range.getMax());
+						was = was.convertToShort(true);
+					}
+					for (int i = 0; i < W * H; i++) assertEquals(what + ", plane " + n, was.getf(i), is.getf(i), 0);
+				}
+			}
+		}
 	}
 
 	/** A file that has become another since the folder was opened. */
