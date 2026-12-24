@@ -47,6 +47,7 @@ public class FailedStepOnADesktopTest {
 		String out = new String(Files.readAllBytes(log.toPath()), StandardCharsets.UTF_8);
 		if (!ended) fail("not ended after 600 s; its output:\n" + out);
 		assertEquals("exit code; its output:\n" + out, 0, p.exitValue());
+		System.out.print(out);
 	}
 
 	/** That Java's program: exits with 0 only if every test ran and passed. */
@@ -55,7 +56,7 @@ public class FailedStepOnADesktopTest {
 			Result r = new JUnitCore().run(FailedStepTest.class, StepsTest.class, SlidersTest.class);
 			for (Failure f : r.getFailures()) System.out.println(f.getTestHeader() + ": " + f.getTrace());
 			System.out.println(r.getRunCount() + " run, " + r.getFailureCount() + " failed, " + r.getAssumptionFailureCount() + " skipped");
-			System.exit(r.wasSuccessful() && r.getRunCount() >= 35 && r.getAssumptionFailureCount() == 0 ? 0 : 1);
+			System.exit(r.wasSuccessful() && r.getRunCount() >= 39 && r.getAssumptionFailureCount() == 0 ? 0 : 1);
 		}
 	}
 }

@@ -607,6 +607,88 @@ public class StepsTest {
 		}
 	}
 
+	/** A command that comes after two movements waits for the second one's step too. */
+	@Test
+	public void aCommandAfterTwoMovements() throws Exception {
+		open(1);
+		Semaphore pass = holdEach(WINDOW);
+		move('z', 9);
+		isAsked();
+		move('z', 12);
+		assertTrue("the second is noted", FailedStepTest.until(() -> sliders.getState() == Thread.State.WAITING && !FailedStepTest.steps(sliders)));
+		FutureTask<String> command = new FutureTask<String>(this::at);
+		Thread t = start(command, "a command");
+		assertTrue("it waits", FailedStepTest.until(() -> awaits(t)));
+		pass.release();
+		isAsked();
+		assertEquals("the first step is made", HeldOpening.WAITS, HeldOpening.within(command, 200));
+		free.countDown();
+		assertEquals(at(12), command.get(20, TimeUnit.SECONDS));
+	}
+
+	/** A command waits for a script's step under way, but not for the script's next one. */
+	@Test
+	public void aCommandBesideAScriptThatGoesOn() throws Exception {
+		// (a few times: the command could look just between the two steps)
+		for (int k = 0; k < 5; k++) {
+			open(1);
+			Semaphore pass = holdEach(SCRIPT);
+			Future<?> script = HeldOpening.later(() -> {
+				imp.setSlice(9);
+				imp.setSlice(12);
+				return null;
+			});
+			isAsked();
+			FutureTask<Integer> command = new FutureTask<Integer>(() -> imp.getCurrentSlice());
+			start(command, "a command");
+			assertEquals("the first step", HeldOpening.WAITS, HeldOpening.within(command, 100));
+			pass.release();
+			isAsked();
+			assertEquals("the next one's plane is not there", 9, HeldOpening.within(command, 10000));
+			free.countDown();
+			script.get(20, TimeUnit.SECONDS);
+		}
+	}
+
+	/** Who asks where the image is while the thread for a movement is being started, which can take milliseconds, waits for its step. */
+	@Test
+	public void askedWhileTheThreadStarts() throws Exception {
+		open(1);
+		CountDownLatch starts = new CountDownLatch(1);
+		FutureTask<Integer> command = new FutureTask<Integer>(() -> {
+			OpeningWindowTest.InWindows.await(starts);
+			return imp.getCurrentSlice();
+		});
+		start(command, "a command");
+		List<Object> meanwhile = new CopyOnWriteArrayList<Object>();
+		// (Java asks for this where a thread makes another)
+		InheritableThreadLocal<Object> hook = new InheritableThreadLocal<Object>() {
+			@Override
+			protected Object childValue(Object value) {
+				starts.countDown();
+				try {
+					meanwhile.add(HeldOpening.within(command, 200));
+				}
+				catch (Exception e) {
+					throw new RuntimeException(e);
+				}
+				return value;
+			}
+		};
+		onEventThread(() -> {
+			hook.set("set");
+			try {
+				((Opening.Shown) imp).wheel(window, new MouseWheelEvent(new Canvas(), MouseEvent.MOUSE_WHEEL, 0, 0, 1, 1, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 1, 1));
+			}
+			finally {
+				hook.remove();
+			}
+			return null;
+		});
+		assertEquals("[" + HeldOpening.WAITS + "]", meanwhile.toString());
+		assertEquals(2, (int) command.get(20, TimeUnit.SECONDS));
+	}
+
 	/** Steps that lead nowhere do not take the slider's back. */
 	@Test
 	public void aStepThatChangesNothing() throws Exception {
@@ -734,6 +816,24 @@ public class StepsTest {
 		window.setAnimate(false);
 	}
 
+	/** A script's step while ImageJ plays the image takes the slider's back, as at other times: only the player's own does not. */
+	@Test
+	public void aScriptWhileImageJPlays() throws Exception {
+		open(3);
+		window.setAnimate(true);
+		hold(WINDOW);
+		move('z', 9);
+		isAsked();
+		HeldOpening.later(() -> {
+			imp.setSlice(slice(20));
+			return null;
+		}).get(20, TimeUnit.SECONDS);
+		free.countDown();
+		rests();
+		assertEquals(at(slice(20)), at());
+		window.setAnimate(false);
+	}
+
 	/** Whether the thread waits for steps to come before it asks where the image is. */
 	private static boolean awaits(Thread t) {
 		for (StackTraceElement e : t.getStackTrace()) if (e.getMethodName().equals("await") && e.getClassName().endsWith("$Steps")) return true;
@@ -768,36 +868,33 @@ public class StepsTest {
 	@Test
 	public void aScriptKeepsItsSlice() throws Exception {
 		for (boolean pauses : new boolean[] { false, true }) {
-			boolean busy = true;
-			// (again where this machine took too long for a short pause)
-			for (int k = 0; busy && k < 20; k++) {
-				open(1);
-				hold(WINDOW);
-				CountDownLatch made = new CountDownLatch(1), moved = new CountDownLatch(1);
-				Future<String> script = HeldOpening.later(() -> {
-					imp.setSlice(5);
-					made.countDown();
-					if (pauses) OpeningWindowTest.InWindows.await(moved);
-					else while (moved.getCount() > 0) Thread.yield();
-					return at();
-				});
-				long begun = System.nanoTime();
-				OpeningWindowTest.InWindows.await(made);
-				if (!pauses) Thread.sleep(600);
-				move('z', 9);
-				isAsked();
-				busy = pauses && System.nanoTime() - begun > 400_000_000L;
-				moved.countDown();
-				if (!busy) assertEquals("the script", at(5), HeldOpening.within(script, 5000));
-				// (not of HeldOpening's threads, which could be the script's again)
-				FutureTask<String> other = new FutureTask<String>(this::at);
-				start(other, "another");
-				assertEquals("another", HeldOpening.WAITS, HeldOpening.within(other, 100));
-				free.countDown();
-				assertEquals("another", at(9), other.get(20, TimeUnit.SECONDS));
-				script.get(20, TimeUnit.SECONDS);
-				restsAt("the slider", 9);
+			open(1);
+			hold(WINDOW);
+			CountDownLatch made = new CountDownLatch(1), moved = new CountDownLatch(1);
+			Future<String> script = HeldOpening.later(() -> {
+				imp.setSlice(5);
+				made.countDown();
+				if (pauses) OpeningWindowTest.InWindows.await(moved);
+				else while (moved.getCount() > 0) Thread.yield();
+				return at();
+			});
+			OpeningWindowTest.InWindows.await(made);
+			if (pauses) synchronized (imp) {
+				// (its step was just now, however long this machine takes)
+				FailedStepTest.set(Opening.Steps.class, FailedStepTest.field(imp.getClass(), "steps").get(imp), "over", System.nanoTime() + TimeUnit.HOURS.toNanos(1));
 			}
+			else Thread.sleep(600);
+			move('z', 9);
+			isAsked();
+			moved.countDown();
+			assertEquals("the script", at(5), HeldOpening.within(script, 5000));
+			// (not of HeldOpening's threads, which could be the script's again)
+			FutureTask<String> other = new FutureTask<String>(this::at);
+			start(other, "another");
+			assertEquals("another", HeldOpening.WAITS, HeldOpening.within(other, 100));
+			free.countDown();
+			assertEquals("another", at(9), other.get(20, TimeUnit.SECONDS));
+			restsAt("the slider", 9);
 		}
 	}
 

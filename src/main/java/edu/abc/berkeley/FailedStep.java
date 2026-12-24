@@ -60,7 +60,7 @@ public final class FailedStep {
 		return window;
 	}
 
-	/** Whether the step is one of an image that was shown while it was read, by a thread of ours, which outlives the exception. */
+	/** Whether the step is one of an image that was shown while it was read, by a thread of ours: the next movement starts another. */
 	private static boolean isOpenings() {
 		for (StackTraceElement f : new Throwable().getStackTrace())
 			if (f.getClassName().equals(OPENING + "$Steps")) return true;

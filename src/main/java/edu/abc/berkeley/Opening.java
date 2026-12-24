@@ -1101,9 +1101,9 @@ final class Opening implements ProgressEstimator.Follower {
 	 * come by then, unless a command has the image, for whose end they wait
 	 * themselves; and but for who made the last step, and goes on with its slice.
 	 * <p>
-	 * What is left: as ImageJ plays the image, a few in a thousand single movements of
-	 * a slider are lost, when the player's step comes just then; in ImageJ alone too,
-	 * but more rarely.
+	 * What is left: as ImageJ plays the image, single movements of a slider are lost
+	 * when the player's step comes just then. Of a thousand about 2 at 24 steps a
+	 * second, and 4 to 8 at 100; in ImageJ alone about 1.
 	 */
 	static final class Steps implements Runnable {
 		private final ImagePlus imp;
@@ -1217,7 +1217,7 @@ final class Opening implements ProgressEstimator.Follower {
 			return w instanceof StackWindow && ((StackWindow) w).getAnimate();
 		}
 
-		/** Whether the calling thread plays the image (not a script's "Next Slice", which comes through the same class). */
+		/** Whether the calling thread plays the image. (A script's or the user's "Next Slice" comes through the same class, and counts as that while the image is played.) */
 		private boolean plays() {
 			if (!animates()) return false;
 			for (StackTraceElement e : new Throwable().getStackTrace())
@@ -1251,15 +1251,20 @@ final class Opening implements ProgressEstimator.Follower {
 		private void goTo(int n) {
 			synchronized (imp) {
 				if (!isIn(n) || isClosed()) return;
-				if (goes == null) {
-					// (it waits for the lock held here. If it cannot be started, nobody is to wait for it)
-					Thread t = new Thread(this, "PFV wheel");
-					t.start();
-					goes = t;
-				}
 				if (leads == 0 && stepper != null && System.nanoTime() - over > 500_000_000L && pauses(stepper)) stepper = null;
+				// (before the thread, which can take milliseconds to start: who asks where the image is meanwhile would not wait)
 				target = n;
 				asked++;
+				if (goes != null) return;
+				try {
+					Thread t = new Thread(this, "PFV wheel");
+					t.start(); // (it waits for the lock held here)
+					goes = t;
+				}
+				finally {
+					// (it could not be started: nobody is to wait for it)
+					if (goes == null) takeBack();
+				}
 			}
 		}
 
@@ -1292,7 +1297,7 @@ final class Opening implements ProgressEstimator.Follower {
 						make(n, hasPosition());
 						// (not before: who asks meanwhile would not wait)
 						if (target == n) target = 0;
-						settled = at;
+						settled = Math.max(settled, at);
 						imp.notifyAll();
 						// (each step has the event thread set a plain stack's slider, later: that of the
 						// step before may have come since the user moved it back here, where no step is made)
@@ -1310,7 +1315,7 @@ final class Opening implements ProgressEstimator.Follower {
 					// (the step failed: the slider may have been moved on meanwhile)
 					if (goes == Thread.currentThread()) {
 						int on = target;
-						settled = at;
+						settled = Math.max(settled, at);
 						rests();
 						if (on != n) goTo(on);
 					}
