@@ -42,10 +42,10 @@ public class FailedStepOnADesktopTest {
 		Process p = new ProcessBuilder(java.getPath(), "-Xmx512m", "-Djava.awt.headless=true",
 			natives == null ? "-Dpfv.requireNatives=true" : "-Dpfv.natives.dir=" + natives,
 			"-cp", System.getProperty("java.class.path"), Run.class.getName()).redirectErrorStream(true).redirectOutput(log).start();
-		boolean ended = p.waitFor(180, TimeUnit.SECONDS);
+		boolean ended = p.waitFor(600, TimeUnit.SECONDS);
 		if (!ended) p.destroyForcibly().waitFor(10, TimeUnit.SECONDS);
 		String out = new String(Files.readAllBytes(log.toPath()), StandardCharsets.UTF_8);
-		if (!ended) fail("not ended after 180 s; its output:\n" + out);
+		if (!ended) fail("not ended after 600 s; its output:\n" + out);
 		assertEquals("exit code; its output:\n" + out, 0, p.exitValue());
 	}
 

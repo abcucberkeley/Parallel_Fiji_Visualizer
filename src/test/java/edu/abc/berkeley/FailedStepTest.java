@@ -59,7 +59,7 @@ import ij.plugin.ZProjector;
  * wheel and keys run ImageJ's code.
  */
 public class FailedStepTest {
-	private static final String FORCE_VIRTUAL = "pfv.forceVirtual", TELLS = "\n \nThe window may still show the plane before, under the new slice number: do not measure in it.\nIts slider may not move the image any more. Open the file again.";
+	private static final String FORCE_VIRTUAL = "pfv.forceVirtual", TELLS = "\n \nThe window may still show the plane before, under the new slice number: do not measure in it.\n";
 	private static final int W = 16, H = 12;
 
 	@Rule
@@ -349,7 +349,10 @@ public class FailedStepTest {
 
 	private void assertTold(String what, int messages, String text, int exceptions) {
 		assertEquals(what + ", messages: " + said, messages, messages());
-		assertTrue(what + ": " + said, said.toString().contains(text + TELLS));
+		// (only the thread of ImageJ's slider ends with the exception)
+		String then = window.getImagePlus() instanceof Opening.Shown ? "The slider still goes to other planes. If they fail too, open the file again."
+			: "Its slider may not move the image any more. Open the file again.";
+		assertTrue(what + ": " + said, said.toString().contains(text + TELLS + then));
 		assertEquals(what + ", exceptions: " + ended, exceptions, ended.size());
 	}
 

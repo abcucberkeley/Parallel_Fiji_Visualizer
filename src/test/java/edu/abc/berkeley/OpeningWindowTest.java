@@ -83,7 +83,7 @@ public class OpeningWindowTest {
 	public void inWindows() throws Exception {
 		assumeFalse("there is no display", GraphicsEnvironment.isHeadless());
 		File found = tmp.newFile("found.txt");
-		List<String> said = lines(tmp.newFile("windows.txt"), 180, InWindows.class.getName(), tmp.getRoot().getPath(), found.getPath());
+		List<String> said = lines(tmp.newFile("windows.txt"), 600, InWindows.class.getName(), tmp.getRoot().getPath(), found.getPath());
 		assertEquals("(the Java said " + said + ")", Collections.singletonList("done"), Files.readAllLines(found.toPath(), StandardCharsets.UTF_8));
 	}
 

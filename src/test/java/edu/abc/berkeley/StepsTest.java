@@ -4,8 +4,13 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
+import java.awt.Canvas;
 import java.awt.EventQueue;
 import java.awt.GraphicsEnvironment;
+import java.awt.event.AdjustmentEvent;
+import java.awt.event.MouseEvent;
+import java.awt.event.MouseWheelEvent;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -26,11 +31,15 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import ij.CompositeImage;
 import ij.IJ;
 import ij.ImagePlus;
+import ij.WindowManager;
+import ij.gui.ImageWindow;
 import ij.gui.Roi;
 import ij.gui.ScrollbarWithLabel;
 import ij.gui.StackWindow;
+import ij.plugin.Animator;
 
 /**
  * The steps through an image while it is read (Opening.Steps), one meeting at a
@@ -115,6 +124,35 @@ public class StepsTest {
 			a.release();
 			OpeningWindowTest.InWindows.await(f);
 		};
+	}
+
+	/** The same, but each plane has a way on of its own, which this gives. */
+	private Semaphore holdEach(String thread) {
+		hold(thread);
+		Semaphore a = asked, pass = new Semaphore(0);
+		CountDownLatch f = free;
+		Opening.beforePlane = () -> {
+			if (!Thread.currentThread().getName().equals(thread)) return;
+			a.release();
+			try {
+				while (f.getCount() > 0 && !pass.tryAcquire(20, TimeUnit.MILLISECONDS));
+			}
+			catch (InterruptedException e) {
+				throw new RuntimeException(e);
+			}
+		};
+		return pass;
+	}
+
+	private static Thread start(Runnable work, String name) {
+		Thread t = new Thread(work, name);
+		t.setDaemon(true);
+		t.start();
+		return t;
+	}
+
+	private static boolean waits(Thread t) throws Exception {
+		return FailedStepTest.until(() -> t.getState() == Thread.State.WAITING || t.getState() == Thread.State.TIMED_WAITING);
 	}
 
 	private void isAsked() throws Exception {
@@ -393,6 +431,12 @@ public class StepsTest {
 		}
 	}
 
+	/** What lets Steps.told look at who asks, on the event thread, only where the window's lock is held. */
+	@Test
+	public void theWindowsLock() throws Exception {
+		assertTrue(Modifier.isSynchronized(StackWindow.class.getMethod("adjustmentValueChanged", AdjustmentEvent.class).getModifiers()));
+	}
+
 	// --- Beside a command ---
 
 	/** A command on the event thread goes through slices and back, as the ROI Manager's Measure does, while the plane of a script or of the slider is on its way. */
@@ -478,6 +522,91 @@ public class StepsTest {
 		}
 	}
 
+	/** The window is closed while a command has the image, which ImageJ then does not flush: the slider's step is not made under the command. */
+	@Test
+	public void closedUnderACommand() throws Exception {
+		for (int c : new int[] { 1, 3 }) {
+			open(c);
+			hold(WINDOW);
+			move('z', 9);
+			isAsked();
+			onEventThread(() -> imp.lockSilently());
+			FailedStepTest.set(ImageWindow.class, window, "closed", true);
+			free.countDown();
+			assertTrue("its thread ends", FailedStepTest.until(() -> !FailedStepTest.goes()));
+			assertEquals(c + " channel(s)", 1, shown());
+		}
+	}
+
+	/** One channel shown at a time: a step reads its plane, not the first channel's too. */
+	@Test
+	public void oneChannelAtATime() throws Exception {
+		for (int mode : new int[] { IJ.COLOR, IJ.GRAYSCALE }) {
+			open(3);
+			onEventThread(() -> {
+				((CompositeImage) imp).setMode(mode);
+				imp.setPosition(3, 1, 1);
+				return null;
+			});
+			rests();
+			List<String> read = new CopyOnWriteArrayList<String>();
+			Opening.beforePlane = () -> read.add(Thread.currentThread().getName() + (Thread.holdsLock(imp) ? ", with the image's lock" : ""));
+			move('z', 9);
+			rests();
+			assertEquals("mode " + mode, "[" + WINDOW + "]", read.toString());
+			assertEquals("mode " + mode, position(slice(9) + 2), position());
+		}
+	}
+
+	/**
+	 * A command waits for the steps asked for before it, not for the next ones of a
+	 * hand that goes on; also when the step it waits for is not made, as a script
+	 * takes it back, it fails, or the window is closed.
+	 */
+	@Test
+	public void aCommandBesideAHandThatGoesOn() throws Exception {
+		Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
+		try {
+			Thread.setDefaultUncaughtExceptionHandler((t, e) -> { });
+			for (String how : new String[] { "made", "taken back", "failed", "closed" }) {
+				open(1);
+				Semaphore pass = holdEach(WINDOW);
+				Runnable held = Opening.beforePlane;
+				AtomicBoolean fails = new AtomicBoolean(how.equals("failed"));
+				Opening.beforePlane = () -> {
+					held.run();
+					if (Thread.currentThread().getName().equals(WINDOW) && fails.getAndSet(false)) throw new RuntimeException("cannot be read");
+				};
+				move('z', 9);
+				isAsked();
+				FutureTask<Boolean> command = new FutureTask<Boolean>(() -> imp.lockSilently());
+				Thread t = start(command, "a command");
+				assertTrue(how + ", it waits for the slider's step", FailedStepTest.until(() -> awaits(t)));
+				if (how.equals("closed")) FailedStepTest.set(ImageWindow.class, window, "closed", true);
+				else if (how.equals("taken back")) onEventThread(() -> {
+					// (by a step to 20, after which the wheel goes on before the command can look)
+					synchronized (imp) {
+						imp.setSlice(20);
+						((Opening.Shown) imp).wheel(window, new MouseWheelEvent(new Canvas(), MouseEvent.MOUSE_WHEEL, 0, 0, 1, 1, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 1, 1));
+					}
+					return null;
+				});
+				else {
+					move('z', 12);
+					assertTrue(how, FailedStepTest.until(() -> sliders.getState() == Thread.State.WAITING && !FailedStepTest.steps(sliders)));
+					pass.release();
+				}
+				assertEquals(how + ", the next one's plane is not there", true, HeldOpening.within(command, 10000));
+				imp.unlock();
+				free.countDown();
+				if (!how.equals("closed")) restsAt(how, how.equals("taken back") ? 21 : 12);
+			}
+		}
+		finally {
+			Thread.setDefaultUncaughtExceptionHandler(before);
+		}
+	}
+
 	/** Steps that lead nowhere do not take the slider's back. */
 	@Test
 	public void aStepThatChangesNothing() throws Exception {
@@ -529,6 +658,88 @@ public class StepsTest {
 		}
 	}
 
+	/** A macro has made its step and waits for the user, in a dialog, for longer than any script pauses: then it goes on where the user goes, whose plane is not there yet. */
+	@Test
+	public void aScriptThatWaitsForTheUser() throws Exception {
+		open(1);
+		hold(WINDOW);
+		CountDownLatch made = new CountDownLatch(1), ok = new CountDownLatch(1);
+		FutureTask<String> script = new FutureTask<String>(() -> {
+			imp.setSlice(5);
+			made.countDown();
+			OpeningWindowTest.InWindows.await(ok);
+			return at();
+		});
+		Thread t = start(script, "a macro");
+		OpeningWindowTest.InWindows.await(made);
+		Thread.sleep(600);
+		assertTrue("it waits", waits(t));
+		move('z', 9);
+		isAsked();
+		ok.countDown();
+		assertEquals("the user's plane is not there", HeldOpening.WAITS, HeldOpening.within(script, 200));
+		free.countDown();
+		assertEquals("the macro", at(9), script.get(20, TimeUnit.SECONDS));
+		restsAt("the slider", 9);
+	}
+
+	/** ImageJ plays the time points: a movement of another slider while its step is under way is not lost, and its next step waits for it. */
+	@Test
+	public void movedWhileImageJPlays() throws Exception {
+		open(3);
+		imp.getCalibration().fps = 50;
+		hold("plays");
+		Semaphore theirs = asked;
+		CountDownLatch play = free;
+		Thread player = start(() -> {
+			WindowManager.setTempCurrentImage(imp);
+			new Animator().run("start");
+		}, "plays");
+		isAsked();
+		Runnable held = Opening.beforePlane;
+		hold(WINDOW);
+		Runnable ours = Opening.beforePlane;
+		Opening.beforePlane = () -> {
+			held.run();
+			ours.run();
+		};
+		move('z', 9);
+		assertTrue("the slider's step is noted", FailedStepTest.until(FailedStepTest::goes));
+		isAsked();
+		assertEquals("only the first plane", 0, theirs.availablePermits());
+		play.countDown();
+		assertTrue("its next step waits for the slider's", FailedStepTest.until(() -> player.getState() == Thread.State.TIMED_WAITING && awaits(player)));
+		free.countDown();
+		assertTrue("the slider's step is made", FailedStepTest.until(() -> imp.getSlice() == 9));
+		window.setAnimate(false);
+		player.join(20000);
+		rests();
+		assertEquals("z", "9, slider 9", imp.getSlice() + ", slider " + slider('z').getValue());
+		assertEquals("the image agrees", position(imp.getCurrentSlice()), position());
+	}
+
+	/** The player's next step begins just after the user's movement, and sets the window's z back to where it goes itself (StackWindow.setPosition), before the slider's thread has looked. */
+	@Test
+	public void movedAsThePlayerSteps() throws Exception {
+		open(3);
+		window.setAnimate(true);
+		onEventThread(() -> {
+			synchronized (window) {
+				FailedStepTest.moved(window, slider('z'), 9);
+				FailedStepTest.set(StackWindow.class, window, "z", 1);
+			}
+			return null;
+		});
+		restsAt("where the user went", 9);
+		window.setAnimate(false);
+	}
+
+	/** Whether the thread waits for steps to come before it asks where the image is. */
+	private static boolean awaits(Thread t) {
+		for (StackTraceElement e : t.getStackTrace()) if (e.getMethodName().equals("await") && e.getClassName().endsWith("$Steps")) return true;
+		return false;
+	}
+
 	/** Two scripts at once: one step at a time, in the order they were asked for. */
 	@Test
 	public void twoScripts() throws Exception {
@@ -553,30 +764,41 @@ public class StepsTest {
 		assertEquals(at(9), at());
 	}
 
-	/** A script that has made its step does not wait for where the user goes next: it would get that plane. Others do. */
+	/** A script that has made its step does not wait for where the user goes next: it would get that plane. Others do. It may compute for long before it looks, or pause for less than half a second. */
 	@Test
 	public void aScriptKeepsItsSlice() throws Exception {
-		open(1);
-		hold(WINDOW);
-		CountDownLatch made = new CountDownLatch(1), moved = new CountDownLatch(1);
-		Future<String> script = HeldOpening.later(() -> {
-			imp.setSlice(5);
-			made.countDown();
-			OpeningWindowTest.InWindows.await(moved);
-			return at();
-		});
-		OpeningWindowTest.InWindows.await(made);
-		move('z', 9);
-		isAsked();
-		moved.countDown();
-		assertEquals("the script", at(5), HeldOpening.within(script, 5000));
-		// (not of HeldOpening's threads, which could be the script's again)
-		FutureTask<String> other = new FutureTask<String>(this::at);
-		new Thread(other, "another").start();
-		assertEquals("another", HeldOpening.WAITS, HeldOpening.within(other, 100));
-		free.countDown();
-		assertEquals("another", at(9), other.get(20, TimeUnit.SECONDS));
-		restsAt("the slider", 9);
+		for (boolean pauses : new boolean[] { false, true }) {
+			boolean busy = true;
+			// (again where this machine took too long for a short pause)
+			for (int k = 0; busy && k < 20; k++) {
+				open(1);
+				hold(WINDOW);
+				CountDownLatch made = new CountDownLatch(1), moved = new CountDownLatch(1);
+				Future<String> script = HeldOpening.later(() -> {
+					imp.setSlice(5);
+					made.countDown();
+					if (pauses) OpeningWindowTest.InWindows.await(moved);
+					else while (moved.getCount() > 0) Thread.yield();
+					return at();
+				});
+				long begun = System.nanoTime();
+				OpeningWindowTest.InWindows.await(made);
+				if (!pauses) Thread.sleep(600);
+				move('z', 9);
+				isAsked();
+				busy = pauses && System.nanoTime() - begun > 400_000_000L;
+				moved.countDown();
+				if (!busy) assertEquals("the script", at(5), HeldOpening.within(script, 5000));
+				// (not of HeldOpening's threads, which could be the script's again)
+				FutureTask<String> other = new FutureTask<String>(this::at);
+				start(other, "another");
+				assertEquals("another", HeldOpening.WAITS, HeldOpening.within(other, 100));
+				free.countDown();
+				assertEquals("another", at(9), other.get(20, TimeUnit.SECONDS));
+				script.get(20, TimeUnit.SECONDS);
+				restsAt("the slider", 9);
+			}
+		}
 	}
 
 	/** A script asks for the position the slider is on its way to: ImageJ's window would leave that step out, and the script go on without it. */

@@ -1063,12 +1063,13 @@ final class Opening implements ProgressEstimator.Follower {
 	 * command has the image. Everybody else's setSlice returns when its step is made,
 	 * one at a time; it takes the target back, as a script goes on with its slice.
 	 * (Not so a step of a command that has the image: those come before the steps
-	 * that wait.) Who cannot wait makes its step as ImageJ does, holding the image's
+	 * that wait. Nor ImageJ's own as it plays the image, which go on from where the
+	 * user goes.) Who cannot wait makes its step as ImageJ does, holding the image's
 	 * lock.
 	 * <p>
 	 * Whoever locks the image or asks where it is waits for the steps that are to
-	 * come, unless a command has the image, for whose end they wait themselves; and
-	 * but for who made the last step, and goes on with its slice.
+	 * come by then, unless a command has the image, for whose end they wait
+	 * themselves; and but for who made the last step, and goes on with its slice.
 	 */
 	static final class Steps implements Runnable {
 		private final ImagePlus imp;
@@ -1080,9 +1081,13 @@ final class Opening implements ProgressEstimator.Follower {
 		/** The slice the window's steps are to go to, or 0, and the thread that goes there, or null. */
 		private volatile int target;
 		private volatile Thread goes;
+		/** How many steps the window has asked for; at which of them the thread is, and up to which none is to come any more. */
+		private long asked, at, settled;
 		/** The slice that another's step under way leads to, or 0, and whose is or was the last. */
 		private volatile int leads;
 		private volatile Thread stepper;
+		/** When that was over (System.nanoTime). */
+		private long over;
 		/** The thread of the window's sliders, once it has asked for a step. */
 		private volatile Thread sliders;
 		/** The slice that thread has noted for the step it asks for next (its own). */
@@ -1121,7 +1126,8 @@ final class Opening implements ProgressEstimator.Follower {
 			// (the window's: channel, slice and frame come with the step)
 			boolean position = hasPosition() && window() != null, slider = isSliders() && (position || window() != null);
 			if (slider || inWheel && EventQueue.isDispatchThread()) {
-				goTo(slider ? noted : n);
+				// (as ImageJ plays the image, what the window notes is overwritten by its next step)
+				goTo(slider && !animates() ? noted : n);
 				if (slider) {
 					// (it goes straight back to its wait, and would miss a movement that came since)
 					sliders = Thread.currentThread();
@@ -1133,19 +1139,19 @@ final class Opening implements ProgressEstimator.Follower {
 				if (!canWait() || !isIn(n)) {
 					synchronized (imp) {
 						// (one that goes back to where the image is may not know of the target)
-						if (isIn(n) && n != ((Shown) imp).shown() && !imp.isLocked() && Thread.currentThread() != goes) target = 0;
+						if (isIn(n) && n != ((Shown) imp).shown() && !imp.isLocked() && Thread.currentThread() != goes) takeBack();
 						fetch(n);
 						make(n, position);
 					}
 					return;
 				}
-				boolean under, interrupted = false;
+				boolean under, interrupted = false, plays = plays();
 				synchronized (imp) {
 					while (leads > 0 && !imp.isLocked()) interrupted |= pause(imp);
 					under = imp.isLocked();
 					if (!under) {
 						leads = n;
-						stepper = Thread.currentThread();
+						stepper = plays ? null : Thread.currentThread();
 					}
 				}
 				try {
@@ -1154,13 +1160,14 @@ final class Opening implements ProgressEstimator.Follower {
 						while (!under && imp.isLocked() && !isClosed()) interrupted |= pause(imp);
 						// (what the window asked for before, and meanwhile: made now, it would come
 						// between this step and what the script does with its slice)
-						if (!under && isIn(n)) target = 0;
+						if (!under && isIn(n) && !plays) takeBack();
 						if (under || !isClosed()) make(n, position);
 					}
 				}
 				finally {
 					if (!under) synchronized (imp) {
 						leads = 0;
+						over = System.nanoTime();
 						imp.notifyAll();
 					}
 					if (interrupted) Thread.currentThread().interrupt();
@@ -1169,6 +1176,25 @@ final class Opening implements ProgressEstimator.Follower {
 			catch (RuntimeException e) {
 				if (!isCancelled(e)) throw e;
 			}
+		}
+
+		private boolean animates() {
+			ImageWindow w = imp.getWindow();
+			return w instanceof StackWindow && ((StackWindow) w).getAnimate();
+		}
+
+		/** Whether the calling thread plays the image (not a script's "Next Slice", which comes through the same class). */
+		private boolean plays() {
+			if (!animates()) return false;
+			for (StackTraceElement e : new Throwable().getStackTrace())
+				if (e.getClassName().equals("ij.plugin.Animator")) return true;
+			return false;
+		}
+
+		/** The window's steps asked for until now are not made any more. The image's lock is held. */
+		private void takeBack() {
+			target = 0;
+			settled = asked;
 		}
 
 		/** The step, with its planes there. The image's lock is held. */
@@ -1197,8 +1223,22 @@ final class Opening implements ProgressEstimator.Follower {
 					t.start();
 					goes = t;
 				}
+				if (leads == 0 && stepper != null && System.nanoTime() - over > 500_000_000L && pauses(stepper)) stepper = null;
 				target = n;
+				asked++;
 			}
+		}
+
+		/**
+		 * Whether who made the last step waits, half a second later (see goTo): for
+		 * the user, who goes elsewhere now, in a macro's waitForUser or its loop until
+		 * a key is pressed, or for its next work. It then goes on where the user goes,
+		 * as in ImageJ. One that pauses that long for another reason cannot be told
+		 * from these, and gets the user's slice too; one that computes keeps its own.
+		 */
+		private static boolean pauses(Thread t) {
+			Thread.State s = t.getState();
+			return s == Thread.State.WAITING || s == Thread.State.TIMED_WAITING;
 		}
 
 		@Override
@@ -1213,11 +1253,13 @@ final class Opening implements ProgressEstimator.Follower {
 							pause(imp);
 							continue;
 						}
-						if (target == 0) continue;
+						if (target == 0 || isClosed()) continue;
 						boolean there = n == ((Shown) imp).shown();
 						make(n, hasPosition());
 						// (not before: who asks meanwhile would not wait)
 						if (target == n) target = 0;
+						settled = at;
+						imp.notifyAll();
 						// (each step has the event thread set a plain stack's slider, later: that of the
 						// step before may have come since the user moved it back here, where no step is made)
 						ImageWindow w = imp.getWindow();
@@ -1234,6 +1276,7 @@ final class Opening implements ProgressEstimator.Follower {
 					// (the step failed: the slider may have been moved on meanwhile)
 					if (goes == Thread.currentThread()) {
 						int on = target;
+						settled = at;
 						rests();
 						if (on != n) goTo(on);
 					}
@@ -1244,6 +1287,7 @@ final class Opening implements ProgressEstimator.Follower {
 		private int next() {
 			synchronized (imp) {
 				if (target == 0 || isClosed()) rests();
+				at = asked;
 				return target;
 			}
 		}
@@ -1290,7 +1334,8 @@ final class Opening implements ProgressEstimator.Follower {
 			boolean events = EventQueue.isDispatchThread();
 			int to = s.where();
 			if (events && s.inWheel) return to > 0 ? to : -1;
-			if (events || to > 0 || isSliders()) {
+			// (of the window's code on the event thread, what matters while no step is to come has its lock)
+			if (to > 0 || isSliders() || events && s.holdsWindow()) {
 				String by = window();
 				if (by != null) {
 					// (a slider was moved, and its thread may be on its way to its wait, where nobody tells it)
@@ -1353,16 +1398,23 @@ final class Opening implements ProgressEstimator.Follower {
 		/** Whether the calling thread may wait for others: not the event thread, nor who has the image's or the window's lock, without which a command may not come to its end, nor who reads the image. */
 		private boolean canWait() {
 			Thread t = Thread.currentThread();
-			ImageWindow w = imp.getWindow();
 			Opening o = opening;
-			return !EventQueue.isDispatchThread() && !Thread.holdsLock(imp) && !(w != null && Thread.holdsLock(w)) && t != goes && (o == null || t != o.opener);
+			return !EventQueue.isDispatchThread() && !Thread.holdsLock(imp) && !holdsWindow() && t != goes && (o == null || t != o.opener);
 		}
 
+		private boolean holdsWindow() {
+			ImageWindow w = imp.getWindow();
+			return w != null && Thread.holdsLock(w);
+		}
+
+		/** Waits for the steps to come, but not for those asked for meanwhile: a hand that drags a slider on and on would hold a command up. */
 		static void await(Steps s) {
 			if (s == null || !s.isToCome() || Thread.currentThread() == s.stepper || !s.canWait()) return;
 			boolean interrupted = false;
 			synchronized (s.imp) {
-				while (s.isToCome() && !s.imp.isLocked() && !s.isClosed()) interrupted |= pause(s.imp);
+				boolean led = s.leads > 0;
+				long over = s.over, asked = s.asked;
+				while ((led && s.over == over || s.target > 0 && s.settled < asked) && !s.imp.isLocked() && !s.isClosed()) interrupted |= pause(s.imp);
 			}
 			if (interrupted) Thread.currentThread().interrupt();
 		}
@@ -1395,6 +1447,8 @@ final class Opening implements ProgressEstimator.Follower {
 
 		/** Whether a composite may be drawn now, after waiting for its planes. */
 		boolean draws() {
+			// (else the plane of its one channel is there, as the step has fetched it)
+			if (channels() == 1) return true;
 			try {
 				fetch(imp.getStackIndex(1, imp.getZ(), imp.getT()));
 				return true;
