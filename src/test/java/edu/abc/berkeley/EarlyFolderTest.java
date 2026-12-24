@@ -681,9 +681,13 @@ public class EarlyFolderTest {
 	}
 
 	private void move(int n) throws Exception {
+		move("zSelector", n);
+	}
+
+	private void move(String slider, int n) throws Exception {
 		EventQueue.invokeAndWait(() -> {
 			try {
-				FailedStepTest.moved(window, (ScrollbarWithLabel) FailedStepTest.field(StackWindow.class, "zSelector").get(window), n);
+				FailedStepTest.moved(window, (ScrollbarWithLabel) FailedStepTest.field(StackWindow.class, slider).get(window), n);
 			}
 			catch (Exception e) {
 				throw new RuntimeException(e);
@@ -836,6 +840,98 @@ public class EarlyFolderTest {
 			free.countDown();
 			HeapFit.allocatedForTests = null;
 			Thread.setDefaultUncaughtExceptionHandler(was);
+		}
+	}
+
+	/** The image turned virtual at a slice whose file is gone, and so keeps its first stack for now: that one gives empty slices too, of a composite as well, and to the wheel. */
+	@Test
+	public void beforeItHasItsVirtualStack() throws Exception {
+		Hashtable<?, ?> commands = FailedStepTest.keys();
+		try {
+			for (String how : new String[] { "a stack's slider", "a stack's wheel", "a composite's slider", "a composite's wheel" }) {
+				boolean cameras = how.contains("composite"), wheel = how.contains("wheel");
+				File dir = folder(how, 10, cameras ? EarlyFolderTest::camera : EarlyFolderTest::name, i -> image(16, i, cameras ? 1 : 3));
+				ImagePlus imp = early(dir, null, () -> {
+					showInAWindow();
+					assertEquals("(a plane that the first file brought, and the virtual stack does not have)", 1, at());
+					// (the first two files are read, the others held back)
+					java.lang.reflect.Method there = Opening.Planes.class.getDeclaredMethod("at", int.class);
+					there.setAccessible(true);
+					assertTrue(FailedStepTest.until(() -> there.invoke(((Opening.Shown) shown).raw(), cameras ? 2 : 4) != null));
+					for (int i = 0; i < (cameras ? 2 : 1); i++) assertTrue(new File(dir, cameras ? camera(i) : name(i)).delete());
+					HeapFit.allocatedForTests = new ArrayList<WeakReference<Object>>() {
+						private static final long serialVersionUID = 1L;
+
+						@Override
+						public boolean add(WeakReference<Object> plane) {
+							if (Opening.isRead(shown)) throw new HeapFit.DoesNotFit("test");
+							return true;
+						}
+					};
+				});
+				HeapFit.allocatedForTests = null;
+				assertTrue(((Opening.Shown) imp).raw() instanceof Opening.Planes);
+				log();
+				if (wheel) FailedStepTest.tick(window, 1);
+				else move(cameras ? "cSelector" : "zSelector", 2);
+				assertTrue(how + ", at " + at() + ": " + said, FailedStepTest.until(() -> at() == 2));
+				HeldOpening.settle();
+				assertEquals(cameras, imp.isComposite());
+				assertEquals(how, 0, imp.getProcessor().get(3, H - 1));
+				String log = log();
+				assertTrue(log, log.contains("The window shows an empty plane") && !log.contains("Exception") && !log.contains("The window may still show"));
+				try {
+					imp.getStack().getProcessor(2);
+					fail("a script gets the error");
+				}
+				catch (RuntimeException e) {
+					assertTrue(e.getMessage(), e.getMessage().contains("cannot be read any more"));
+				}
+				assertTrue(((Opening.Shown) imp).raw() instanceof Opening.Planes);
+				if (wheel && !cameras) for (int n = 3; n <= 4; n++) { // (the wheel goes through the channels of a hyperstack)
+					int next = n;
+					FailedStepTest.tick(window, 1);
+					assertTrue(how + ", at " + at(), FailedStepTest.until(() -> at() == next));
+				}
+				else move(cameras ? "tSelector" : "zSelector", cameras ? 2 : 4);
+				assertTrue(how + ", at " + at(), FailedStepTest.until(() -> at() == 4));
+				assertEquals(sum(filled(16, cameras ? 3 : 1, 0)), sum(imp.getProcessor()));
+				assertTrue("it has its virtual stack", FailedStepTest.until(() -> ((Opening.Shown) imp).raw() instanceof ParallelVirtualStack));
+				FailedStepTest.end(window);
+				window = null;
+			}
+		}
+		finally {
+			FailedStepTest.set(Menus.class, null, "pluginsTable", commands);
+		}
+	}
+
+	/** Every channel of an 8-bit folder has the first file's range, as without this, also if memory runs short. */
+	@Test
+	public void theRangeOf8BitChannels() throws Exception {
+		File dir = folder("8 bits", 8, EarlyFolderTest::camera, i -> {
+			ImagePlus imp = image(8, i, 2);
+			imp.setDisplayRange(i == 0 ? 5 : 20 + i, i == 0 ? 99 : 200);
+			return imp;
+		});
+		assertSameAsWithout("in memory", dir, null, true);
+		ImagePlus imp = early(dir, null, () -> HeapFit.allocatedForTests = new ArrayList<WeakReference<Object>>() {
+			private static final long serialVersionUID = 1L;
+
+			@Override
+			public boolean add(WeakReference<Object> plane) {
+				if (Opening.isRead(shown)) throw new HeapFit.DoesNotFit("test");
+				return true;
+			}
+		});
+		HeapFit.allocatedForTests = null;
+		assertTrue(((Opening.Shown) imp).raw() instanceof ParallelVirtualStack);
+		assertTrue(imp.isComposite());
+		for (int n = 1; n <= imp.getStackSize(); n++) {
+			imp.setSlice(n);
+			for (LUT l : ((CompositeImage) imp).getLuts()) assertEquals("slice " + n, "5.0 99.0", l.min + " " + l.max);
+			assertEquals(5, imp.getDisplayRangeMin(), 0);
+			assertEquals(99, imp.getDisplayRangeMax(), 0);
 		}
 	}
 
