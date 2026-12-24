@@ -16,8 +16,9 @@ import org.junit.rules.TemporaryFolder;
 
 /**
  * Zarrs whose planes are stored column by column (MATLAB's order), which the
- * natives turn a block of 8 x 8 or 4 x 4 elements at a time: every type, in
- * planes of every width and height around the blocks and the tiles they lie in.
+ * natives turn a block of 8 x 8 elements at a time for some types and one by
+ * one for the others: every type, in planes of every width and height around
+ * the blocks and the tiles they lie in.
  */
 public class TurnedPlanesTest {
 

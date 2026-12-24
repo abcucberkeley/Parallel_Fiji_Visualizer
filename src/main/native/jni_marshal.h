@@ -601,58 +601,79 @@ struct HalfToFloat {
 template <typename Conv, typename S, typename D> struct PlainCopy { static const bool value = false; };
 template <typename T> struct PlainCopy<Cast<T, T>, T, T> { static const bool value = true; };
 
-// The side of the blocks that turnBlock turns, for elements of so many bytes: 0
-// for those it is not for
-constexpr int turnedSide(size_t bytes) { return bytes <= 2 ? 8 : bytes == 4 ? 4 : 0; }
+// Whether fillPlanes turns S elements that conv makes D a block at a time:
+// bytes, and 16-bit elements copied as they are. For the others blocks are
+// slower than one by one on some computers or for some sizes of plane.
+template <typename S, typename D, typename Conv> struct Turned {
+	static const bool value = sizeof(S) == 1 || (sizeof(S) == 2 && PlainCopy<Conv, S, D>::value);
+};
 
-// Turns K x K elements (K = turnedSide(sizeof(U))): the columns at s, ss apart,
-// into rows at d, ds apart. Element i of the block, counted down the columns,
-// goes to place i / K + i % K * K: its index's bits rotated by half their
-// number, which is log2(K) times a perfect shuffle of the whole block (its
-// first half and its second half, an element of each in turn). One vector
-// instruction does that for two registers. (PFV_NO_TURN_VECTORS: for tests)
+// Turns 8 x 8 elements of one or two bytes: the columns at s, ss apart, into
+// rows at d, ds apart. Element i of the block, counted down the columns, goes
+// to place i / 8 + i % 8 * 8: its index's 6 bits rotated by 3, which is three
+// times a perfect shuffle of the whole block (its first half and its second
+// half, an element of each in turn). One vector instruction does that for two
+// registers. The columns go straight into the registers and the rows out of
+// them: by way of an array GCC copies them in halves on Windows, and to load
+// at once what was just stored in halves takes longer than all the rest.
+// (PFV_NO_TURN_VECTORS: for tests)
 #if defined(__GNUC__) && !defined(__clang__) && !defined(PFV_NO_TURN_VECTORS)
 template <typename U> inline void turnBlock(const U* s, uint64_t ss, U* d, uint64_t ds) {
 	typedef U V __attribute__((vector_size(16)));
-	const int K = turnedSide(sizeof(U)), inOne = 16 / (int)sizeof(U), n = K * K / inOne;
-	const size_t side = K * sizeof(U); // 16 bytes, or 8 for bytes
+	typedef U Anywhere __attribute__((vector_size(16), aligned(1), may_alias));
+	typedef long long Two __attribute__((vector_size(16)));
+	const int inOne = 16 / (int)sizeof(U), n = 64 / inOne;
 	V a[8], b[8], low, high;
 	for (int i = 0; i < inOne; i++) {
 		low[i] = (U)(i / 2 + i % 2 * inOne);
 		high[i] = (U)(inOne / 2 + i / 2 + i % 2 * inOne);
 	}
-	for (int i = 0; i < K; i++) memcpy((char*)a + i * side, s + i * ss, side);
-	for (int shuffled = 1; shuffled < K; shuffled *= 2) {
+	for (int i = 0; i < n; i++) {
+		if (sizeof(U) == 1) { // two columns of 8 bytes
+			long long one, other;
+			memcpy(&one, s + 2 * i * ss, 8);
+			memcpy(&other, s + (2 * i + 1) * ss, 8);
+			const Two both = { one, other };
+			a[i] = (V)both;
+		}
+		else a[i] = (V)*(const Anywhere*)(s + i * ss);
+	}
+	for (int shuffled = 0; shuffled < 3; shuffled++) {
 		for (int i = 0; i < n / 2; i++) {
 			b[2 * i] = __builtin_shuffle(a[i], a[i + n / 2], low);
 			b[2 * i + 1] = __builtin_shuffle(a[i], a[i + n / 2], high);
 		}
 		for (int i = 0; i < n; i++) a[i] = b[i];
 	}
-	for (int i = 0; i < K; i++) memcpy(d + i * ds, (const char*)a + i * side, side);
+	for (int i = 0; i < n; i++) {
+		if (sizeof(U) == 1) {
+			const Two both = (Two)a[i];
+			const long long one = both[0], other = both[1];
+			memcpy(d + 2 * i * ds, &one, 8);
+			memcpy(d + (2 * i + 1) * ds, &other, 8);
+		}
+		else *(Anywhere*)(d + i * ds) = (Anywhere)a[i];
+	}
 }
 #else
 template <typename U> inline void turnBlock(const U* s, uint64_t ss, U* d, uint64_t ds) {
-	const int K = turnedSide(sizeof(U));
-	for (int y = 0; y < K; y++)
-		for (int x = 0; x < K; x++) memcpy(d + y * ds + x, s + y + x * ss, sizeof(U));
+	for (int y = 0; y < 8; y++)
+		for (int x = 0; x < 8; x++) memcpy(d + y * ds + x, s + y + x * ss, sizeof(U));
 }
 #endif
 
-template <size_t bytes> struct UnsignedOf { typedef uint64_t type; };
-template <> struct UnsignedOf<1> { typedef uint8_t type; };
+template <size_t bytes> struct UnsignedOf { typedef uint8_t type; };
 template <> struct UnsignedOf<2> { typedef uint16_t type; };
-template <> struct UnsignedOf<4> { typedef uint32_t type; };
 
-// r[x + y * row] = conv(s[y + x * sx]) for the w x h elements of a tile: a block
-// at a time (see turnBlock), what is left over at its edges one by one.
-// Elements that are converted are turned first.
+// r[x + y * row] = conv(s[y + x * sx]) for the w x h elements of a tile, for
+// what is Turned: a block at a time (see turnBlock), what is left over at its
+// edges one by one. Elements that are converted are turned first.
 template <typename S, typename D, typename Conv>
 inline void turnTile(const S* s, uint64_t sx, D* d, uint64_t row, uint64_t w, uint64_t h, Conv conv) {
 	typedef typename UnsignedOf<sizeof(S)>::type U;
-	const uint64_t K = turnedSide(sizeof(S)), wide = K > 0 ? w / K * K : 0, high = K > 0 ? h / K * K : 0;
-	for (uint64_t y = 0; y < high; y += K)
-		for (uint64_t x = 0; x < wide; x += K) {
+	const uint64_t wide = w / 8 * 8, high = h / 8 * 8;
+	for (uint64_t y = 0; y < high; y += 8)
+		for (uint64_t x = 0; x < wide; x += 8) {
 			const U* from = (const U*)(s + y + x * sx);
 			D* to = d + y * row + x;
 			if (PlainCopy<Conv, S, D>::value) {
@@ -660,9 +681,9 @@ inline void turnTile(const S* s, uint64_t sx, D* d, uint64_t row, uint64_t w, ui
 				continue;
 			}
 			S turned[64];
-			turnBlock<U>(from, sx, (U*)turned, K);
-			for (uint64_t j = 0; j < K; j++)
-				for (uint64_t i = 0; i < K; i++) to[j * row + i] = conv(turned[j * K + i]);
+			turnBlock<U>(from, sx, (U*)turned, 8);
+			for (uint64_t j = 0; j < 8; j++)
+				for (uint64_t i = 0; i < 8; i++) to[j * row + i] = conv(turned[j * 8 + i]);
 		}
 	for (uint64_t y = 0; y < h; y++)
 		for (uint64_t x = y < high ? wide : 0; x < w; x++) d[y * row + x] = conv(s[y + x * sx]);
@@ -673,8 +694,9 @@ inline void turnTile(const S* s, uint64_t sx, D* d, uint64_t row, uint64_t w, ui
 // with no intermediate copy of the image. Contiguous planes go in blocks;
 // rectangles whose rows are contiguous in src row by row; the others in 64x64
 // tiles, which keep the reads of transposed planes (MATLAB's (y, x) layout,
-// sx = h) in cache, and those planes in blocks of 8x8 or 4x4 elements within
-// the tiles (turnTile). Fills of up to 1 MB stay on one thread (see copyPlanes).
+// sx = h) in cache, and some types of those planes in blocks of 8x8 elements
+// within the tiles (Turned). Fills of up to 1 MB stay on one thread (see
+// copyPlanes).
 // Planes left out (null) are dropped first, so that the threads share the rest.
 template <typename S, typename D, typename Conv>
 void fillPlanes(D* const* all, uint64_t first, uint64_t planes, const S* src, const PlaneLayout& L, Conv conv) {
@@ -737,7 +759,8 @@ void fillPlanes(D* const* all, uint64_t first, uint64_t planes, const S* src, co
 		D* d = dst[p] + at;
 		for (uint64_t x0 = 0; x0 < L.w; x0 += B) {
 			const uint64_t x1 = x0 + B < L.w ? x0 + B : L.w;
-			if (L.sy == 1 && turnedSide(sizeof(S)) > 0) {
+			// (A tile without a whole block is quicker the other way)
+			if (Turned<S, D, Conv>::value && L.sy == 1 && x1 - x0 >= 8 && y1 - y0 >= 8) {
 				turnTile(s + y0 + x0 * L.sx, L.sx, d + y0 * row + x0, row, x1 - x0, y1 - y0, conv);
 				continue;
 			}
