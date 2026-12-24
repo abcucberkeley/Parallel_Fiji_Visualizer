@@ -137,7 +137,7 @@ public class FreedAsideTest {
 		long heap = Runtime.getRuntime().maxMemory() - Runtime.getRuntime().totalMemory();
 		for (Read read : reads()) {
 			long before = count();
-			for (long room : new long[] { 0, 512L << 20, Math.max(0, heap - (64L << 20)) }) {
+			for (long room : new long[] { 0, 511L << 20, Math.max(0, heap - (64L << 20)) }) {
 				ParallelReadNative.freedAsideForTests(1, PLENTY, room, 0);
 				read.run();
 			}
