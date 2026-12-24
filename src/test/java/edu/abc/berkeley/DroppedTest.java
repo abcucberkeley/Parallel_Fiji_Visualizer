@@ -326,9 +326,10 @@ public class DroppedTest {
 			HeapFit.heapForTests += HeapFit.heapForTests / 7; // (the planes shown early)
 			opener.start();
 			assertTrue(reads.await(60, TimeUnit.SECONDS));
-			HeldOpening.settle();
 			long left = HeapFit.heap() - HeapFit.needed(80, MB);
-			assertEquals("the folder counts whole", left, HeapFit.room() + HeapFit.claimed());
+			// (with six cores or more the readers are at that file before the opener shows the first one, from when on the
+			// whole folder counts; and until they are done with the others, claims come and go between the two sums)
+			assertTrue("the folder counts whole: " + left + ", at first " + (HeapFit.room() + HeapFit.claimed()), FailedStepTest.until(() -> HeapFit.room() + HeapFit.claimed() == left));
 			Dropped.open(files);
 			for (long end = System.nanoTime() + 60_000_000_000L; WindowManager.getImageCount() < 13 || threads().contains("PFV open"); Thread.sleep(5))
 				assertTrue("shown: " + WindowManager.getImageCount(), System.nanoTime() < end);
