@@ -190,10 +190,14 @@ you come to them.
   shown is gone when that slice is next read from its file; until then a save
   holds it. ImageJ's menus refuse to filter all slices, except of a composite,
   where they, like **a macro or script that runs a filter with the option
-  `stack`, change at most the slice shown, and no message says so.** Duplicate
-  the stack first; the copy is in memory. `is("Virtual Stack")` in a macro, or
-  `imp.getStack().isVirtual()` in a script, tells whether a stack is virtual.
-- **The files must stay where they are, and as they are,** while it is open.
+  `stack`, change only some of the slices, or none, and not always the one
+  shown, and no message says so.** What you then measure, project or save can mix
+  filtered and unfiltered slices. Duplicate the stack first; the copy is in
+  memory. `is("Virtual Stack")` in a macro, or `imp.getStack().isVirtual()` in a
+  script, tells whether a stack is virtual.
+- **The files must stay where they are, and as they are,** while it is open. A
+  file of a folder that is rewritten meanwhile can go on showing its old pixels:
+  open the folder again.
   The plugin's saves refuse to write over a file or into a Zarr of the stack.
   ImageJ's own Save As does not check that for a folder's files and would
   destroy the file: choose another name there.
@@ -210,7 +214,10 @@ you come to them.
   another slice and back.
 - If the first file cannot be read, the folder does not open. A TIFF that is empty
   or was cut short, or a Zarr without valid metadata, can keep the folder from
-  opening wherever it is: move it away.
+  opening wherever it is: move it away. Two such TIFFs can also show wrong data
+  without a message: with an empty one the folder may open as ImageJ's own virtual
+  stack, whose white slice macros measure as data, and one that was cut short and
+  has another size or type than the first is filled up with zeros.
 - A folder has the display range and the pixel size of its first file. (In
   memory the range covers all its files, so that a conversion to 8-bit gives
   other values.) Its slices are labelled with the files' names, without the text
