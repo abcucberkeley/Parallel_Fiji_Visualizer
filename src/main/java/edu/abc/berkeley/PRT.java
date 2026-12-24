@@ -65,9 +65,21 @@ public class PRT {
 		return new PRT(fileName, false, null, null, about, false);
 	}
 
-	/** Opens the file by known, what was said of it when its folder was looked at: it may have changed since, and is described again then. */
+	/**
+	 * Opens the file by known, what was said of it when its folder was looked
+	 * at: it may have changed since, and is described again then, also if that
+	 * shows only once it has been read.
+	 */
 	static PRT open(String fileName, TiffImage known) {
-		return new PRT(fileName, false, null, known, null, false);
+		TiffImage[] by = new TiffImage[1];
+		try {
+			PRT prt = new PRT(fileName, false, null, known, tiff -> by[0] = tiff, false);
+			if(by[0] == null || !by[0].wasAnother()) return prt;
+		}
+		catch(RuntimeException e) {
+			if(by[0] == null || !by[0].wasAnother()) throw e;
+		}
+		return new PRT(fileName, false);
 	}
 
 	/** Opens and shows a file dropped on the plugin's window: a large one with its first plane at once, if the user has set that. */

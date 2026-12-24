@@ -528,6 +528,7 @@ public class ParallelFolderOpener implements PlugIn {
 				IJ.redirectErrorMessages(false);
 			}
 		} finally {
+			IJ.redirectErrorMessages(false); // PFV: also after a file that cannot be described
 			FolderPrefetch.endVirtual(true);
 		}
 		if (planes!=null) {

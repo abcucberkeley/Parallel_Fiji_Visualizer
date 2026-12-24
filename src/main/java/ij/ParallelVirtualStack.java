@@ -194,6 +194,17 @@ public class ParallelVirtualStack extends VirtualStack {
 	/** Upper limit on planes of a channel fetched per block read (default 16); free memory may lower it. */
 	public void setMaxBlockPlanes(int planes) {
 		maxBlockPlanes = maxChunkPlanes = Math.max(1, planes);
+		limited = true;
+	}
+
+	private boolean limited;
+
+	/** Takes back setMaxBlockPlanes. Called again it does nothing: a limit that the heap has set since stays. */
+	public void liftMaxBlockPlanes() {
+		if (!limited) return;
+		limited = false;
+		maxBlockPlanes = BLOCK_PLANES;
+		maxChunkPlanes = Integer.MAX_VALUE;
 	}
 
 	private volatile boolean claimed;

@@ -289,13 +289,16 @@ final class Opening implements ProgressEstimator.Follower {
 	 * Plane n (1-based) of an image begun in turn has been read, by any thread:
 	 * it enters the stack, unless the user has seen the plane already, whose
 	 * changes stay. Each plane is given once, an array of the image's type and
-	 * size. Throws once the image was closed, or has become a virtual stack.
+	 * size. Gives whether the plane was there already. Throws once the image was
+	 * closed, or has become a virtual stack.
 	 */
-	synchronized void arrive(int n, Object pixels, String label) {
+	synchronized boolean arrive(int n, Object pixels, String label) {
 		if (state != State.MADE && state != State.READ) throw cancelled();
-		if (stack.at(n) == null) stack.put(pixels, n);
+		boolean there = stack.at(n) != null;
+		if (!there) stack.put(pixels, n);
 		stack.setSliceLabel(label, n);
 		arrived++;
+		return there;
 	}
 
 	/** The part of the planes that have arrived. */
@@ -368,7 +371,7 @@ final class Opening implements ProgressEstimator.Follower {
 			if (state != State.READ) return false;
 			early.setColorModel(stack.getColorModel());
 			early.setClaimed(false);
-			early.setMaxBlockPlanes(ParallelVirtualStack.BLOCK_PLANES);
+			early.liftMaxBlockPlanes();
 			state = State.VIRTUAL;
 			// (those that have arrived fill the heap: the virtual stack would have no room for its planes)
 			if (inTurn)
@@ -503,7 +506,7 @@ final class Opening implements ProgressEstimator.Follower {
 	/** The same, or null if leaves (or null) said, while the caller waited for the whole read, that it has something else to do. */
 	private Object plane(int n, BooleanSupplier leaves) {
 		ParallelVirtualStack source;
-		int block;
+		int block; // (0: as many as a virtual stack reads)
 		boolean alone; // no read of the whole image to wait for
 		synchronized (this) {
 			Object p = stack.at(n);
@@ -511,14 +514,15 @@ final class Opening implements ProgressEstimator.Follower {
 			if (state == State.ENDED) throw cancelled();
 			source = early;
 			alone = state != State.READ;
-			block = state == State.VIRTUAL ? ParallelVirtualStack.BLOCK_PLANES : block(n);
+			block = state == State.VIRTUAL ? 0 : block(n);
 		}
 		Runnable test = beforePlane;
 		if (test != null) test.run();
 		Object p;
 		try {
 			synchronized (source) {
-				source.setMaxBlockPlanes(block);
+				if (block == 0) source.liftMaxBlockPlanes(); // (a step that began before may have set it since)
+				else source.setMaxBlockPlanes(block);
 				// (the progress bar is the whole read's)
 				p = ProgressEstimator.quietly(() -> alone ? source.getPixels(n) : HeapFit.promptly(() -> source.getPixels(n)));
 			}

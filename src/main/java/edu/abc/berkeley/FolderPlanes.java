@@ -2,6 +2,7 @@ package edu.abc.berkeley;
 
 import java.io.File;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntConsumer;
 import java.util.function.Supplier;
@@ -46,6 +47,12 @@ public final class FolderPlanes {
 
 		/** A line for the Log if it holds less than it claims, or null. */
 		String isShort();
+
+		/** From now on changed() is to tell of a change. */
+		void watch();
+
+		/** What has changed of the file (for {@link TiffImage#logChanged}), or null. */
+		String changed();
 	}
 
 	private static final class Tiff implements Source {
@@ -104,11 +111,22 @@ public final class FolderPlanes {
 		public String isShort() {
 			return tiff.slices < tiff.claimedSlices ? PRT.endsEarly(tiff.title, tiff.slices, tiff.claimedSlices) : null;
 		}
+
+		@Override
+		public void watch() {
+			// (its description knows the file's times)
+		}
+
+		@Override
+		public String changed() {
+			return tiff.hasChanged() ? TiffImage.CHANGED : null;
+		}
 	}
 
 	private static final class Zarr implements Source {
 		private final File folder;
 		private final ZarrImage zarr;
+		private volatile List<Object> watched;
 
 		Zarr(File folder) {
 			this.folder = folder;
@@ -163,6 +181,16 @@ public final class FolderPlanes {
 		@Override
 		public String isShort() {
 			return null;
+		}
+
+		@Override
+		public void watch() {
+			watched = zarr.state();
+		}
+
+		@Override
+		public String changed() {
+			return ZarrImage.differ(watched, zarr.state()) ? ZarrImage.CHANGED : null;
 		}
 	}
 
@@ -432,6 +460,20 @@ public final class FolderPlanes {
 		return f >= 0 ? f : -f - 2; // (every file holds a plane: no two begin at the same)
 	}
 
+	/** Throws if file i, as it was opened, is not the one described. (Of another size, it was left out, and the next has another name.) */
+	void check(int i, String name, int planes, int bits) {
+		if (!isFile(i, name, planes) || bits != this.bits) throw hasChanged(i < names.length ? names[i] : name);
+	}
+
+	private static IllegalStateException hasChanged(String name) {
+		return new IllegalStateException(name + " has changed since the folder was opened (it has another size or type now): open it again");
+	}
+
+	/** Throws if fewer files than these were given: the next is not as it was described. */
+	void checkAll(int given) {
+		if (given < files.length) throw hasChanged(names[given]);
+	}
+
 	/** The name of the file that ImageJ's plane i (0-based) is in. */
 	public String fileName(int i) {
 		return names[fileOf(inOrder(i))];
@@ -541,6 +583,17 @@ public final class FolderPlanes {
 			if (progress != null) progress.abort();
 		}
 		return planes;
+	}
+
+	/** The files are read as a whole from now on, beside the planes read here (see EarlyFolder). */
+	void besideWhole() {
+		inTurns(files.length, DESCRIBED_AT_ONCE, 1, i -> files[i].watch());
+	}
+
+	/** Says in the Log that file i, some of whose planes were read here and the others with the whole file, has changed since it was described, if it has. */
+	void sayIfChanged(int i) {
+		String what = files[i].changed();
+		if (what != null) TiffImage.logChanged(names[i], what);
 	}
 
 	/** For tests: told the file of every read that begins, by its number. */

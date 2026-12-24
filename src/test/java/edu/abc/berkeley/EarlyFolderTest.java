@@ -16,6 +16,7 @@ import java.io.PrintStream;
 import java.io.RandomAccessFile;
 import java.lang.ref.WeakReference;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -24,7 +25,9 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.junit.After;
 import org.junit.Before;
@@ -97,6 +100,8 @@ public class EarlyFolderTest {
 	public void asOutsideTests() throws Exception {
 		System.setOut(out);
 		HeapFit.allocatedForTests = null;
+		TiffImage.looked = null;
+		FolderPlanes.readsForTests = null;
 		HeldOpening.settle();
 		HeldOpening.asOutsideTests();
 		FolderPrefetch.readsForTests = null;
@@ -529,6 +534,151 @@ public class EarlyFolderTest {
 		}
 	}
 
+	/**
+	 * A network client tells the times of a file from what it remembers, and gives
+	 * the file as it is now: one that became another since it was described is
+	 * opened anew, though it seemed the same just before it was read.
+	 */
+	@Test
+	public void aFileThatOnlySeemsUnchanged() throws Exception {
+		long past = TiffImage.pastMillis;
+		TiffImage.pastMillis = -past; // (files just written count as told by their times)
+		try {
+			for (int bits : new int[] { 16, 32, 0 }) {
+				File dir = folder("seems" + bits, 12, EarlyFolderTest::name, i -> image(16, i, 2)), changed = new File(dir, name(7));
+				// (its pixels begin elsewhere, or are of another type; or it is shorter, and cannot be read as it was)
+				ImagePlus other = bits > 0 ? image(bits, 30, 2) : new ImagePlus("odd", IJ.createImage("odd", "16-bit ramp", 5, 5, 2).getStack());
+				if (bits > 0) other.setProperty("Info", String.join("", Collections.nCopies(500, "longer ")));
+				AtomicInteger stale = new AtomicInteger();
+				Work change = () -> {
+					List<Object> was = TiffImage.state(changed.getPath());
+					save(changed, other);
+					List<Object> is = TiffImage.state(changed.getPath());
+					TiffImage.looked = s -> is.equals(s) && stale.getAndIncrement() == 0 ? was : s;
+				};
+				if (bits == 16) {
+					ImagePlus imp = early(dir, null, change);
+					assertEquals(all(ParallelFolderOpener.open(dir.getPath(), null)), all(imp));
+				}
+				else assertSaysChanged(dir, 7, change);
+				assertTrue("it was looked at again: " + stale, stale.get() > 1);
+				TiffImage.looked = null;
+			}
+		}
+		finally {
+			TiffImage.pastMillis = past;
+		}
+	}
+
+	private void assertSaysChanged(File dir, int file, Work change) throws Exception {
+		try {
+			early(dir, null, change);
+			fail();
+		}
+		catch (IllegalStateException e) {
+			assertTrue(e.getMessage(), e.getMessage().startsWith(name(file) + " has changed"));
+		}
+	}
+
+	/** A file saved over once the user has seen a plane of it: that plane stays, the others are the new file's, and the Log says so. */
+	@Test
+	public void aFileSavedOverBesideAStep() throws Exception {
+		for (boolean zarrs : new boolean[] { false, true }) for (boolean steps : new boolean[] { true, false }) for (boolean saves : new boolean[] { true, false }) {
+			String what = (zarrs ? "Zarrs" : "TIFFs") + (steps ? ", a step" : "") + (saves ? ", saved over" : "");
+			File dir = tmp.newFolder("over" + zarrs + steps + saves);
+			String[] names = new String[8];
+			for (int i = 0; i < 8; i++) {
+				names[i] = zarrs ? "z" + i : name(i);
+				if (zarrs) ZarrFixture.writeV2(new File(dir, names[i]), new long[] { H, W, 4 }, new long[] { 16, 16, 4 }, 'F', null);
+				else save(new File(dir, names[i]), image(16, i, 4));
+			}
+			long[] seen = { 0 };
+			log();
+			ImagePlus imp = early(dir, null, () -> {
+				// (the second plane of file 5)
+				if (steps) seen[0] = sum(((Opening.Shown) shown).raw().getProcessor(22));
+				if (!saves) return;
+				File f = new File(dir, names[5]);
+				if (zarrs) {
+					// (each chunk in its own file, with other values)
+					try (Stream<Path> files = Files.walk(f.toPath())) {
+						for (Path chunk : files.filter(p -> p.toFile().isFile() && !p.endsWith(".zarray")).collect(Collectors.toList())) {
+							byte[] b = Files.readAllBytes(chunk);
+							for (int k = 0; k < b.length; k += 2) b[k] ^= 5;
+							Files.write(chunk, b);
+						}
+					}
+					f = new File(f, ".zarray");
+				}
+				else save(f, image(16, 30, 4));
+				// (also where a file system notes times in steps)
+				assertTrue(f.setLastModified(System.currentTimeMillis() + 10000));
+			});
+			String said = log();
+			if (steps && saves) assertTrue(what + ": " + said, said.startsWith(names[5] + ": " + (zarrs ? ZarrImage.CHANGED : TiffImage.CHANGED) + " while it was read") && said.trim().split("\\R").length == 1);
+			else assertEquals(what, "", said);
+			ImagePlus now = ParallelFolderOpener.open(dir.getPath(), null);
+			for (int n = 1; n <= 32; n++) {
+				long is = sum(now.getStack().getProcessor(n)), found = sum(imp.getStack().getProcessor(n));
+				if (n == 22 && steps) {
+					assertEquals(what, seen[0], found);
+					assertEquals(what, saves, is != found);
+				}
+				else assertEquals(what + ", plane " + n, is, found);
+			}
+		}
+	}
+
+	/** Its first file is not kept beside the image, nor the planes read of it for its description. */
+	@Test
+	public void theFirstFileIsNotKept() throws Exception {
+		File dir = folder("first", 3, EarlyFolderTest::name, i -> image(16, i, 2));
+		String[] names = { name(0), name(1), name(2) };
+		FolderPlanes planes = FolderPlanes.of(dir.getPath(), names, names, null, null, 16, true);
+		assertNotNull(EarlyFolder.begin(TiffImage.describe(new File(dir, name(0)).getPath()), null, 3, () -> planes, null));
+		assertNull(planes.takeFirst());
+	}
+
+	/** Whether the image shown is being read, and has not begun to turn virtual (for which the plane shown is read). */
+	private boolean isStillRead() {
+		try {
+			ImageStack s = ((Opening.Shown) shown).raw();
+			Object o = s instanceof Opening.Planes ? FailedStepTest.field(Opening.Planes.class, "opening").get(s) : null;
+			return o != null && FailedStepTest.field(Opening.class, "state").get(o).toString().equals("READ");
+		}
+		catch (Exception e) {
+			throw new RuntimeException(e);
+		}
+	}
+
+	/** Once memory has run short, chunks of many planes are read whole, as of a folder that is virtual from the start. */
+	@Test
+	public void wholeChunksOnceItIsVirtual() throws Exception {
+		File dir = tmp.newFolder("deep");
+		for (int i = 0; i < 4; i++) ZarrFixture.writeV2(new File(dir, "z" + i), new long[] { H, W, 32 }, new long[] { 16, 16, 32 }, 'F', null);
+		ImagePlus expected = ParallelFolderOpener.open(dir.getPath(), null);
+		ImagePlus imp = early(dir, null, () -> {
+			((Opening.Shown) shown).raw().getPixels(70); // (such a step reads few)
+			HeapFit.allocatedForTests = new ArrayList<WeakReference<Object>>() {
+				private static final long serialVersionUID = 1L;
+
+				@Override
+				public boolean add(WeakReference<Object> plane) {
+					if (isStillRead()) throw new HeapFit.DoesNotFit("test");
+					return true;
+				}
+			};
+		});
+		HeapFit.allocatedForTests = null;
+		assertTrue(((Opening.Shown) imp).raw() instanceof ParallelVirtualStack);
+		AtomicInteger reads = new AtomicInteger();
+		FolderPlanes.readsForTests = i -> {
+			if (i == 2) reads.incrementAndGet();
+		};
+		for (int n = 1; n <= 128; n++) assertEquals("plane " + n, sum(expected.getStack().getProcessor(n)), sum(imp.getStack().getProcessor(n)));
+		assertEquals("reads of the third Zarr", 1, reads.get());
+	}
+
 	/** Small, plain files go on being read through one open of each, which tells what they are now, whatever was said of them before. */
 	@Test
 	public void smallFilesByOneOpen() throws Exception {
@@ -878,6 +1028,8 @@ public class EarlyFolderTest {
 				HeldOpening.settle();
 				assertEquals(cameras, imp.isComposite());
 				assertEquals(how, 0, imp.getProcessor().get(3, H - 1));
+				// (it waited for the step, whose message comes on the event thread after that)
+				HeldOpening.settle();
 				String log = log();
 				assertTrue(log, log.contains("The window shows an empty plane") && !log.contains("Exception") && !log.contains("The window may still show"));
 				try {
@@ -959,6 +1111,15 @@ public class EarlyFolderTest {
 			catch (IllegalStateException e) {
 				assertTrue(e.getMessage(), e.getMessage().startsWith(name(6) + " has changed"));
 			}
+		}
+		// Another type; and another size, for which it is left out, also the last one
+		for (int planes : new int[] { 1, 3 }) {
+			File dir = folder("type" + planes, 8, EarlyFolderTest::name, i -> image(16, i, planes));
+			assertSaysChanged(dir, 6, () -> save(new File(dir, name(6)), image(32, 6, planes)));
+		}
+		for (int file : new int[] { 6, 7 }) {
+			File dir = folder("size" + file, 8, EarlyFolderTest::name, i -> image(16, i, 3));
+			assertSaysChanged(dir, file, () -> save(new File(dir, name(file)), new ImagePlus("odd", new ShortProcessor(W + 1, H))));
 		}
 	}
 }

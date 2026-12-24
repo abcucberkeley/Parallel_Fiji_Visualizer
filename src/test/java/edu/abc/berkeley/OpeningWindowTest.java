@@ -61,6 +61,7 @@ import ij.ImagePlus;
 import ij.ImageStack;
 import ij.Prefs;
 import ij.WindowManager;
+import ij.gui.GenericDialog;
 import ij.gui.ImageWindow;
 import ij.gui.StackWindow;
 import ij.io.FileSaver;
@@ -143,6 +144,7 @@ public class OpeningWindowTest {
 			run("a wait on the event thread", stack, InWindows::waitOnTheEventThread);
 			run("closing a changed image", stack, InWindows::savedOnClosing);
 			run("a folder", dir.getPath(), InWindows::folder);
+			run("a folder dropped", dir.getPath(), InWindows::folderDropped);
 			// (the last: the two threads never let go of each other if it fails)
 			run("the wheel beside a command", deep, InWindows::wheelBesideACommand);
 			FOUND.add("done");
@@ -245,6 +247,32 @@ public class OpeningWindowTest {
 				HeldOpening.asOutsideTests();
 				closed(today);
 				closed(imp);
+			}
+		}
+
+		/** A folder dropped on the plugin's window, its dialog answered with OK, is shown while it is read if the user has set that. */
+		private static void folderDropped() throws Exception {
+			File dir = new File(path, "dropped");
+			dir.mkdir();
+			for (int i = 0; i < 6; i++) new FileSaver(HeldOpening.made(3, 300, 200)).saveAsTiffStack(new File(dir, "f" + i + ".tif").getPath());
+			for (boolean wanted : new boolean[] { false, true }) {
+				Prefs.set(Opening.KEY, wanted);
+				Opening.least = 1;
+				AtomicInteger early = new AtomicInteger();
+				Opening.beforeRead = early::incrementAndGet;
+				Dropped.open(Arrays.asList(dir));
+				Dialog d = dialog(20000);
+				if (!(d instanceof GenericDialog)) throw new IllegalStateException("no dialog of the folder's, but " + d);
+				inItsLoop(() -> {
+					Button ok = ((GenericDialog) d).getButtons()[0];
+					((GenericDialog) d).actionPerformed(new ActionEvent(ok, ActionEvent.ACTION_PERFORMED, ok.getLabel()));
+				});
+				ImagePlus[] imp = { null };
+				check("the folder is there, " + wanted, true, FailedStepTest.until(() -> (imp[0] = WindowManager.getImage("dropped")) != null && !Opening.isRead(imp[0])));
+				check("shown while it was read, " + wanted, wanted ? 1 : 0, early.get());
+				check("its planes, " + wanted, 18, imp[0].getStackSize());
+				closed(imp[0]);
+				HeldOpening.asOutsideTests();
 			}
 		}
 

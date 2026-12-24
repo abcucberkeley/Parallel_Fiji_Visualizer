@@ -38,6 +38,9 @@ public final class EarlyFolder {
 	 */
 	private final List<Object> firsts = new ArrayList<Object>();
 	private boolean isFirst;
+	/** The planes of the file that are still to be given, and whether one that was given had been read before, for a step. */
+	private int left;
+	private boolean seen;
 	private ImagePlus imp;
 	/** The image's calibration and its channels' display ranges as it was shown (null: they do not go by the files' ranges). */
 	private Calibration calibration;
@@ -67,7 +70,10 @@ public final class EarlyFolder {
 		// (ImageJ has no RGB hyperstacks, and inverts every plane of the others before it shows one)
 		if (planes == null || planes.bits == 24 && planes.isHyperstack || planes.bits == 8 && Prefs.useInvertingLut) return null;
 		Opening opening = Opening.beginInTurn(planes.width, planes.height, planes.planes, planes.bytesPerPlane(), () -> new ParallelVirtualStack(planes));
-		return opening != null ? new EarlyFolder(planes, opening) : null;
+		if (opening == null) return null;
+		planes.takeFirst(); // (it has planes in memory, and the opener opens the first file itself)
+		planes.besideWhole();
+		return new EarlyFolder(planes, opening);
 	}
 
 	/** The image's stack, with these colors. */
@@ -79,9 +85,10 @@ public final class EarlyFolder {
 
 	/** The next file, whose slices follow. Throws if it is not as it was described. */
 	public void file(String name, int slices, int bits) {
-		if (!planes.isFile(files++, name, slices) || bits != planes.bits)
-			throw new IllegalStateException(name + " has changed since the folder was opened (it has another size or type now): open it again");
+		planes.check(files++, name, slices, bits);
 		isFirst = slices > 1;
+		left = slices;
+		seen = false;
 	}
 
 	/** The next plane, in the files' order. Throws once the user has closed the image. */
@@ -89,7 +96,8 @@ public final class EarlyFolder {
 		if (given == 0) opening.stack.update(ip); // (the range of the stack's processors, as of one that is added first)
 		if (isFirst) firsts.add(ip.getPixels());
 		isFirst = false;
-		opening.arrive(planes.place(given++) + 1, ip.getPixels(), label);
+		seen |= opening.arrive(planes.place(given++) + 1, ip.getPixels(), label);
+		if (--left == 0 && seen) planes.sayIfChanged(files - 1);
 	}
 
 	/** The image with the stack; the caller gives it what the first file tells. */
@@ -144,6 +152,7 @@ public final class EarlyFolder {
 	 * and takes the first file's calibration away if not all have the same.
 	 */
 	public void finish(double min, double max, boolean sameCalibration) {
+		planes.checkAll(files); // (the last ones may have been left out, for another size)
 		boolean ranged = shown != null && !(min == 0 && max == 0);
 		if (ranged) setRange(min, max);
 		if (!sameCalibration && imp.getLocalCalibration().equals(calibration)) imp.setCalibration(null);

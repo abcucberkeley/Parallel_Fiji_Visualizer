@@ -55,7 +55,7 @@ public class PRZ {
 			if(opening != null && opening.open(() -> this.imp = image(f, zarr, x0, y0, z0, w, h, d, null, opening.stack),
 				() -> {
 					Object[] planes = zarr.read(new long[] { x0, y0, z0, 0, 0 }, new long[] { x1, y1, z1, c, t }, "Reading "+f.getName());
-					if(ZarrImage.differ(found, zarr.state())) TiffImage.logChanged(zarr.title, "its files changed, or something was put into its folder,");
+					if(ZarrImage.differ(found, zarr.state())) TiffImage.logChanged(zarr.title, ZarrImage.CHANGED);
 					return planes;
 				}, zarr.title)) return;
 		}

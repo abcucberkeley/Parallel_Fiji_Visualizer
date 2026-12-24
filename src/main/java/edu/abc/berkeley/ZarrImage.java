@@ -280,6 +280,9 @@ public final class ZarrImage {
 		return all;
 	}
 
+	/** What they tell of then, for {@link TiffImage#logChanged}. */
+	static final String CHANGED = "its files changed, or something was put into its folder,";
+
 	/** Whether two of these states tell of a change: what could not be looked at does not. */
 	static boolean differ(List<Object> before, List<Object> now) {
 		for (int i = 0; i < before.size(); i++)

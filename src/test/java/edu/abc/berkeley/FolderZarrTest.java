@@ -24,6 +24,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
 import ij.ParallelVirtualStack;
@@ -483,5 +484,24 @@ public class FolderZarrTest {
 			assertTrue(e.getMessage(), e.getMessage().startsWith("tile_x002.zarr cannot be read any more"));
 		}
 		assertNotNull(stack.getPixels(1));
+	}
+
+	/** A folder whose first Zarr cannot be described fails, and ImageJ's errors go to dialogs again. */
+	@Test
+	public void errorsGoToDialogsAgain() throws Exception {
+		File dir = folder("unreadable", 2, f -> ZarrFixture.writeV2(f, new long[] { H, W, 3 }, new long[] { 5, 6, 2 }, 'F', null));
+		for (File zarr : dir.listFiles()) ZarrFixture.write(new File(zarr, ".zarray"), "{");
+		for (String options : new String[] { "", "virtual" }) {
+			try {
+				open(dir, options);
+				fail();
+			}
+			catch (RuntimeException e) {
+				assertFalse(options + ": ImageJ's errors still go to the Log, after " + e, IJ.redirectingErrorMessages());
+			}
+			finally {
+				IJ.redirectErrorMessages(false);
+			}
+		}
 	}
 }

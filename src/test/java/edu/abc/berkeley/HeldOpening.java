@@ -16,6 +16,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 
 import ij.ImagePlus;
@@ -99,6 +100,21 @@ final class HeldOpening {
 		Opening.showsForTests = null;
 		Prefs.set(Opening.KEY, (String) null);
 		HeapFit.heapForTests = -1;
+		// (after jumps a thread waits a while and then reads ahead, also of an image that was closed: the next test would count its planes)
+		long end = System.nanoTime() + 20_000_000_000L;
+		while (reads()) {
+			assertTrue("the images' threads have ended", System.nanoTime() < end);
+			LockSupport.parkNanos(2_000_000);
+		}
+	}
+
+	/** Whether a thread still reads planes for a step, or ahead. */
+	private static boolean reads() {
+		// (not by getAllStackTraces: see DroppedTest)
+		ThreadGroup all = Thread.currentThread().getThreadGroup();
+		while (all.getParent() != null) all = all.getParent();
+		Thread[] threads = new Thread[all.activeCount() + 1000];
+		return Arrays.stream(threads, 0, all.enumerate(threads)).anyMatch(t -> t.getName().equals("PFV wheel") || t.getName().equals("PFV block read-ahead"));
 	}
 
 	/** Lets the whole read begin, and waits for the opening's end: what it gives, or its error. */

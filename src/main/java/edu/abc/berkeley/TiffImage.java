@@ -102,6 +102,8 @@ public final class TiffImage {
 	private final List<Object> opened;
 	/** Whether any change of the file since then shows in its state. */
 	private final boolean settled;
+	/** Whether it was described by what was known of the file. */
+	private final boolean isKnown;
 
 	/** For tests: how many files have been described. */
 	static final AtomicInteger described = new AtomicInteger();
@@ -120,6 +122,7 @@ public final class TiffImage {
 
 	/** By plain, what {@link SmallTiff} found, or by what cpp-tiff finds if it is null. */
 	private TiffImage(String path, long[] plain) {
+		isKnown = false;
 		described.incrementAndGet();
 		ParallelReadNative natives = new ParallelReadNative(); // (fails where they cannot be loaded, whatever the file)
 		this.path = path;
@@ -154,6 +157,7 @@ public final class TiffImage {
 
 	/** The file as is describes it, for a read of its own. */
 	private TiffImage(TiffImage is) {
+		isKnown = true;
 		path = is.path;
 		title = is.title;
 		opened = is.opened;
@@ -172,6 +176,16 @@ public final class TiffImage {
 	/** Whether the file is the one described. */
 	private boolean isUnchanged() {
 		return settled && opened.equals(state());
+	}
+
+	/**
+	 * Whether the file, just read by what was known of it, is another by now:
+	 * a network client can answer for a file from what it remembers, until the
+	 * file is opened. A file that is gone has been read.
+	 */
+	boolean wasAnother() {
+		List<Object> now = isKnown ? state() : null;
+		return now != null && !opened.equals(now);
 	}
 
 	/**
@@ -515,12 +529,19 @@ public final class TiffImage {
 	 */
 	Object[] readAll(String what) {
 		Object[] planes = read(0, planes(), what);
-		if (!sameTimes(opened, state())) {
+		if (hasChanged()) {
 			if (info[TIFF_IMAGEJ] != 0) checkUnchanged();
-			logChanged(title, "its file changed");
+			logChanged(title, CHANGED);
 		}
 		return planes;
 	}
+
+	/** Whether the file has another size or time than when it was described. */
+	boolean hasChanged() {
+		return !sameTimes(opened, state());
+	}
+
+	static final String CHANGED = "its file changed";
 
 	/** The Log's line for an image whose file changed (as what says) while it was read. The image is there: a Log that fails does not take it away. */
 	static void logChanged(String name, String what) {
