@@ -93,7 +93,7 @@ jobs:
         if: ${{ !cancelled() && runner.os != 'Linux' }}
         shell: bash
         run: |
-          mvn -B -ntp test -Dpfv.requireNatives=true -DargLine=-Djava.awt.headless=true \
+          mvn -B -ntp test -Dpfv.requireNatives=true -Dscijava.surefire.args=-Djava.awt.headless=true \
             -Dtest=StepsTest,FailedStepTest,SlidersTest | tee "$RUNNER_TEMP/steps.log"
           grep -q "Skipped: 0 *$" "$RUNNER_TEMP/steps.log" || { echo "Some of them were skipped"; exit 1; }
 
