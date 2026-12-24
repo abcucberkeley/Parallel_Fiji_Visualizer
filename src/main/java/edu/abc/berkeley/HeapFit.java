@@ -81,6 +81,14 @@ public final class HeapFit {
 	 */
 	private static final boolean SIZES_ONLY = REGION > 0 && System.getProperty("java.specification.version", "").startsWith("1.");
 
+	static {
+		// Java loads its text formatter at its first use. The plugin's may be the
+		// line that says memory ran short: where the heap is too full to load the
+		// formatter, Java gives it up for good, and every String.format after that
+		// fails with a NoClassDefFoundError. So it is loaded here, before an image is read
+		size(1500000000L);
+	}
+
 	// For tests: the heap to decide by (negative: the JVM's maximum); the
 	// plane allocation that fails, counted from 0 in the order they start,
 	// once (negative: none); a list that is given every plane allocated; the
