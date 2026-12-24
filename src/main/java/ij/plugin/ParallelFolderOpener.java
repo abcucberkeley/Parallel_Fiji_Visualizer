@@ -8,6 +8,7 @@ import java.awt.image.ColorModel;
 import java.util.*;
 
 import edu.abc.berkeley.FastPlanes;
+import edu.abc.berkeley.FolderListing;
 import edu.abc.berkeley.FolderPrefetch;
 import edu.abc.berkeley.PRT;
 import edu.abc.berkeley.PRZ;
@@ -159,12 +160,13 @@ public class ParallelFolderOpener implements PlugIn {
 			if (!showDialog()) return;
 		}
 		File file = new File(directory);
-		String[] list = file.list();
-		if (list==null) {
+		// PFV: the names, with the sizes and kinds where the system tells them too
+		FolderListing listing = FolderListing.of(directory);
+		if (listing==null) {
 			String parent = file.getParent();
 			file = new File(parent);
-			list = file.list();
-			if (list!=null)
+			listing = FolderListing.of(parent);
+			if (listing!=null)
 				directory = parent;
 			else {
 				IJ.error("File>Import>Image Sequence", "Directory not found: "+directory);
@@ -172,7 +174,7 @@ public class ParallelFolderOpener implements PlugIn {
 			}
 		}
 		//remove subdirectories from list (Matt: but Zarr images)
-		list = FolderPrefetch.withoutSubfolders(directory, list);
+		String[] list = listing.withoutSubfolders();
 
 		String title = directory;
 		if (title.endsWith(File.separator) || title.endsWith("/"))
@@ -423,7 +425,7 @@ public class ParallelFolderOpener implements PlugIn {
 			String[] labels = SeriesLayout.distinguishingNames(files);
 			// Matt: small TIFFs and Zarrs are read several at a time, ahead of
 			// this loop, which still takes them one by one in order
-			FolderPrefetch prefetch = openAsVirtualStack ? null : FolderPrefetch.start(directory, files, described);
+			FolderPrefetch prefetch = openAsVirtualStack ? null : FolderPrefetch.start(directory, files, described, listing);
 			ProgressEstimator.beginBatch(files.length);
 			try {
 			// open images as stack

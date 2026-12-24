@@ -315,6 +315,11 @@ public final class HeapFit {
 		return decide(planes, planeBytes, true, true);
 	}
 
+	/** {@link #claim}, but null too where only a collection could tell: for who asks again with one. */
+	static Claim claimAtOnce(long planes, long planeBytes) {
+		return decide(planes, planeBytes, true, false);
+	}
+
 	/** A claim (an empty one unless claim) when the planes fit; with collect, a collection may tell. */
 	private static Claim decide(long planes, long planeBytes, boolean claim, boolean collect) {
 		long need = needed(planes, planeBytes), room = need + headroom(planes, planeBytes);

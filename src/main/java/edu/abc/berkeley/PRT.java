@@ -56,11 +56,68 @@ public class PRT {
 	 * ago (null, or another file's: it is asked here).
 	 */
 	public PRT(String fileName, boolean showImage, TiffImage described){
+		this(fileName, showImage, described, null);
+	}
+
+	/** Opens the file; before cpp-tiff reads its pixels, about (if not null) is told what the file is. */
+	PRT(String fileName, boolean showImage, TiffImage described, Consumer<TiffImage> about){
 		File f = new File(fileName);
 		// Metadata (ImageJ's IFD scan and cpp-tiff's) can take seconds on a
 		// many-slice tiff; show life before the size is known
 		ProgressEstimator.starting("Reading " + f.getName());
-		TiffImage tiff = described != null && described.path.equals(fileName) ? described : TiffImage.open(fileName);
+		boolean known = described != null && described.path.equals(fileName);
+		try(SmallTiff file = known ? null : SmallTiff.open(fileName)) {
+			boolean plain = file != null && file.isPlain();
+			if(plain) {
+				if(openPlain(f, fileName, showImage, file)) return;
+				file.close();
+				closed(file);
+			}
+			TiffImage tiff = known ? described : TiffImage.open(fileName);
+			if(about != null) about.accept(tiff);
+			open(f, fileName, showImage, tiff, plain ? null : file);
+		}
+	}
+
+	/**
+	 * Opens a small, plain file through its one open, file. False if that
+	 * fails or it does not fit in the heap: then it is opened as any other,
+	 * which says what is wrong with it if anything is.
+	 */
+	private boolean openPlain(File f, String fileName, boolean showImage, SmallTiff file) {
+		// (what ImageJ's debug mode logs is not to be there twice)
+		if(IJ.debugMode || Boolean.getBoolean("pfv.forceVirtual")) return false;
+		TiffImage tiff = TiffImage.of(fileName, file);
+		// (where only a collection can tell, open has it run: not twice for a file)
+		HeapFit.Claim heap = HeapFit.claimAtOnce(1, tiff.bytesPerPlane());
+		if(heap == null) return false;
+		try {
+			// (the first description beside the pixels, as in open)
+			FutureTask<FileInfo[]> imageJInfo = new FutureTask<FileInfo[]>(() -> scan(fileName, tiff, file));
+			Thread metadata = ImageJDescription.asked.get() == 0 ? startReading(imageJInfo) : null;
+			ImagePlus imp;
+			try {
+				Object[] pixels = tiff.read(file, "Reading "+f.getName());
+				FileInfo[] info = metadata != null ? read(imageJInfo, metadata, fileName, tiff, file) : read(fileName, tiff, file);
+				imp = image(f, tiff, info != null && info.length > 0 ? info[0] : null, pixels);
+			}
+			catch(IOException | OutOfMemoryError e) {
+				return false;
+			}
+			// (whoever is told of the image may delete its file)
+			file.close();
+			closed(file);
+			this.imp = imp;
+			if(showImage) imp.show();
+			return true;
+		}
+		finally {
+			heap.release();
+		}
+	}
+
+	/** Opens the file that tiff describes; ImageJ's description is read through file (null: an open of its own). */
+	private void open(File f, String fileName, boolean showImage, TiffImage tiff, SmallTiff file) {
 		// An ImageJ stack whose file ends early opens the slices it holds
 		if(tiff.slices < tiff.claimedSlices) FolderPrefetch.log(endsEarly(f.getName(), tiff.slices, tiff.claimedSlices));
 		// ImageJ's description of the file (cpp-tiff's sizes are the ones the
@@ -68,7 +125,7 @@ public class PRT {
 		// (~3 ms per 1000 slices), so for a deep one, and for the first file, it does on
 		// its own thread while cpp-tiff reads the pixels; for others a thread costs
 		// more, and it does after them: a file they cannot be read of fails at once
-		FutureTask<FileInfo[]> imageJInfo = new FutureTask<FileInfo[]>(() -> scan(fileName, tiff));
+		FutureTask<FileInfo[]> imageJInfo = new FutureTask<FileInfo[]>(() -> scan(fileName, tiff, file));
 		boolean beside = tiff.directories() > DIRECTORIES_AT_ONCE || ImageJDescription.asked.get() == 0;
 		Thread metadata = beside ? startReading(imageJInfo) : null;
 
@@ -111,7 +168,7 @@ public class PRT {
 						if(dropped) pixels = readAgain(tiff, planes, "Reading "+f.getName());
 					}
 					else if(!isRead) {
-						info = attempt == 0 && metadata != null ? read(imageJInfo, metadata, fileName, tiff) : read(fileName, tiff);
+						info = attempt == 0 && metadata != null ? read(imageJInfo, metadata, fileName, tiff, file) : read(fileName, tiff, file);
 						isRead = true;
 					}
 					imp = image(f, tiff, info != null && info.length > 0 ? info[0] : null, pixels);
@@ -123,6 +180,10 @@ public class PRT {
 			}
 			if(dropped && pixels == null) FolderPrefetch.log(HeapFit.virtualMessage(f.getName(), planes, tiff.bytesPerPlane(), true));
 			this.imp = imp;
+			if(file != null) {
+				file.close();
+				closed(file);
+			}
 			if(showImage) imp.show();
 		}
 		finally {
@@ -251,10 +312,18 @@ public class PRT {
 	/** For tests: called with the file each time its description is about to be read. */
 	static volatile Consumer<String> readsForTests = null;
 
+	/** For tests: told of each file that must be closed now, before cpp-tiff opens it or its image is shown. */
+	static volatile Consumer<SmallTiff> closedForTests = null;
+
+	private static void closed(SmallTiff file) {
+		Consumer<SmallTiff> test = closedForTests;
+		if(test != null) test.accept(file);
+	}
+
 	/** ImageJ's description of the file, or null of one it cannot read. OutOfMemoryError if the heap was too full to tell. */
-	private static FileInfo[] read(String fileName, TiffImage tiff) {
+	private static FileInfo[] read(String fileName, TiffImage tiff, SmallTiff file) {
 		try {
-			return scan(fileName, tiff);
+			return scan(fileName, tiff, file);
 		}
 		catch(RuntimeException | LinkageError e) {
 			return null;
@@ -270,10 +339,10 @@ public class PRT {
 		throw e;
 	}
 
-	private static FileInfo[] scan(String fileName, TiffImage tiff) {
+	private static FileInfo[] scan(String fileName, TiffImage tiff, SmallTiff file) {
 		Consumer<String> test = readsForTests;
 		if(test != null) test.accept(fileName);
-		return ImageJDescription.read(fileName, tiff.directories());
+		return ImageJDescription.read(fileName, tiff.directories(), file != null ? file.file : null);
 	}
 
 	/**
@@ -281,14 +350,14 @@ public class PRT {
 	 * while the heap is full (see FolderPrefetch's Reading) and then never
 	 * says that it is done: the file is read here.
 	 */
-	private static FileInfo[] read(FutureTask<FileInfo[]> scan, Thread thread, String fileName, TiffImage tiff) {
+	private static FileInfo[] read(FutureTask<FileInfo[]> scan, Thread thread, String fileName, TiffImage tiff, SmallTiff file) {
 		while(true) {
 			try {
 				return scan.get(lookEvery, TimeUnit.MILLISECONDS);
 			}
 			catch(TimeoutException e) {
 				// (a thread that has ended has done the scan before)
-				if(!thread.isAlive() && !scan.isDone()) return read(fileName, tiff);
+				if(!thread.isAlive() && !scan.isDone()) return read(fileName, tiff, file);
 			}
 			catch(InterruptedException e) {
 				Thread.currentThread().interrupt();

@@ -38,7 +38,9 @@ import ij.Prefs;
  * be opened throws when the opener takes it, as it would have then.
  * <p>
  * The files of a text list ({@link #startList}) are read the same way. Their
- * images stay open, each by itself, and may be of any size.
+ * images stay open, each by itself, and may be of any size. So are files
+ * dropped on the window together ({@link #startDropped}), whose opener takes
+ * them as they are read ({@link #next}).
  * <p>
  * Where memory runs short, reading ahead takes none from the next image: a
  * file that did not fit beside those read ahead is opened again without them
@@ -74,13 +76,18 @@ public final class FolderPrefetch implements AutoCloseable {
 	private static final int FILES_EACH = 8;
 	private static final long SMALL = 16L << 20;
 
+	/** Pixels of a plane from which a reader draws it for the window of a dropped image: smaller ones are drawn in no time. */
+	private static final long DRAWN = 1L << 20;
+
 	/** The files, in the order they are taken. */
 	private final String[] paths;
 	private final boolean[] ours;
 	/** A TIFF of them that the opener has described, or null. */
 	private final TiffImage described;
-	/** The files of a text list, not of a folder. */
+	/** The files of a text list, or dropped ones, not of a folder. */
 	private final boolean list;
+	/** Files dropped together: they may be taken in any order (see {@link #next}). */
+	private final boolean dropped;
 	/** The files are read, but no image is made of them (see {@link #rehearse}). */
 	private final boolean rehearsal;
 	/** The Log's lines from opening each file, until it is taken. */
@@ -107,7 +114,7 @@ public final class FolderPrefetch implements AutoCloseable {
 	/** The heap of the images ImageJ has open and of those taken. */
 	private long held;
 	/** The most heap an image of this folder takes, as far as known (0: none known yet). */
-	private long imageHeap;
+	private volatile long imageHeap;
 	/** Files read at once, and how many of them at first and once the heap is nearly full. */
 	final int readers, few;
 	private final boolean macDisk;
@@ -117,8 +124,21 @@ public final class FolderPrefetch implements AutoCloseable {
 	int submitted = 0;
 	/** The files taken. */
 	private int taken = 0;
+	/** Of dropped files: which are taken, the first that is not, and since when (ns) the opener has been waiting for it (0: it has not). */
+	private final boolean[] gone;
+	private int first = 0;
+	private long since = 0;
+	/** Notified as a file is done. */
+	private final Object arrival = new Object();
 	/** The files whose reader was lost (see {@link Reading}). */
 	int lost = 0;
+
+	/**
+	 * How long, in ms, the opener of dropped files waits for the next one in
+	 * their order before it takes a later one that is done: readers finish
+	 * files begun together in any order.
+	 */
+	static volatile long patience = 50;
 
 	/** How often, in ms, the opener waiting for a file looks whether its reader was lost. */
 	static volatile long lookEvery = 1000;
@@ -133,22 +153,6 @@ public final class FolderPrefetch implements AutoCloseable {
 	static volatile Predicate<String> macDiskForTests = null;
 	/** For tests: no reader thread can be made any more. */
 	static volatile boolean noThreadsForTests = false;
-
-	/**
-	 * The entries of a folder that are not subfolders, in their order; Zarr
-	 * images are folders, told apart by their metadata.
-	 */
-	public static String[] withoutSubfolders(String directory, String[] names) {
-		final boolean[] keep = new boolean[names.length];
-		lookUp(names.length, i -> {
-			File f = new File(directory, names[i]);
-			keep[i] = !f.isDirectory() || ZarrMetadata.isImage(f);
-		});
-		List<String> kept = new ArrayList<String>(names.length);
-		for (int i = 0; i < names.length; i++)
-			if (keep[i]) kept.add(names[i]);
-		return kept.size() < names.length ? kept.toArray(new String[0]) : names;
-	}
 
 	/**
 	 * Asks for each of n entries, up to {@link #LOOKUPS} at a time on threads
@@ -217,23 +221,30 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * Reads ahead for the folder's files (in the order the opener takes them),
 	 * or returns null when one at a time is as fast: for big files, or fewer
 	 * than two the plugin opens itself. described is a TIFF of the folder the
-	 * opener has described (it tells what an image holds), or null.
+	 * opener has described (it tells what an image holds), or null; listing,
+	 * if not null, spares asking for the sizes of the files it knows.
 	 */
-	public static FolderPrefetch start(String directory, String[] files, TiffImage described) {
-		return start(directory, files, described, Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory());
+	public static FolderPrefetch start(String directory, String[] files, TiffImage described, FolderListing listing) {
+		return start(directory, files, described, listing, Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory());
 	}
 
-	static FolderPrefetch start(String directory, String[] files, TiffImage described, int cores, long maxHeap) {
+	static FolderPrefetch start(String directory, String[] files, TiffImage described, FolderListing listing, int cores, long maxHeap) {
 		final String[] paths = new String[files.length];
-		final boolean[] ours = new boolean[files.length];
+		final boolean[] ours = new boolean[files.length], folder = new boolean[files.length];
 		final long[] stored = new long[files.length];
 		lookUp(files.length, i -> {
 			paths[i] = directory + File.separator + files[i];
+			long listed = listing == null ? -1 : listing.size(files[i]);
+			if (listed >= 0) {
+				ours[i] = PRT.isTiff(files[i]); // (a Zarr is a folder)
+				stored[i] = listed;
+				return;
+			}
 			File f = new File(paths[i]);
 			ours[i] = !"RoiSet.zip".equals(files[i]) && (PRT.isTiff(files[i]) || ZarrMetadata.isZarr(f));
-			if (ours[i] && !f.isDirectory()) stored[i] = f.length();
+			if (ours[i] && !(folder[i] = f.isDirectory())) stored[i] = f.length();
 		});
-		return start(paths, ours, stored, null, described, described != null ? Arrays.asList(files).indexOf(described.title) : -1, false, false, cores, maxHeap);
+		return start(paths, ours, stored, folder, null, described, described != null ? Arrays.asList(files).indexOf(described.title) : -1, false, false, false, cores, maxHeap);
 	}
 
 	/**
@@ -244,11 +255,13 @@ public final class FolderPrefetch implements AutoCloseable {
 	static void rehearse(String directory, String[] files) {
 		String[] paths = new String[files.length];
 		boolean[] ours = new boolean[files.length];
+		long[] stored = new long[files.length];
 		for (int i = 0; i < files.length; i++) {
 			paths[i] = directory + File.separator + files[i];
 			ours[i] = true;
+			stored[i] = new File(paths[i]).length();
 		}
-		try (FolderPrefetch p = start(paths, ours, new long[files.length], null, null, -1, false, true, 4, Runtime.getRuntime().maxMemory())) {
+		try (FolderPrefetch p = start(paths, ours, stored, new boolean[files.length], null, null, -1, false, false, true, 4, Runtime.getRuntime().maxMemory())) {
 			for (int i = 0; p != null && i < files.length; i++) p.take(i);
 		}
 	}
@@ -268,37 +281,63 @@ public final class FolderPrefetch implements AutoCloseable {
 	}
 
 	static FolderPrefetch startList(String[] paths, int cores, long maxHeap) {
+		return start(paths, false, cores, maxHeap);
+	}
+
+	/**
+	 * Reads ahead for TIFFs and Zarr folders dropped on the window together,
+	 * whose opener asks {@link #next} for the file to take. Those it does not
+	 * {@link #handles handle} are to be opened on a thread of their own each:
+	 * big files, and ones much bigger than the others, which would keep a
+	 * reader's few cores for long (see {@link #biggest}), and Zarrs whose
+	 * metadata does not tell their size. Null when all are: also up to two
+	 * files, and as for a list while ImageJ has a global calibration.
+	 */
+	static FolderPrefetch startDropped(String[] paths) {
+		return startDropped(paths, Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory());
+	}
+
+	static FolderPrefetch startDropped(String[] paths, int cores, long maxHeap) {
+		return start(paths, true, cores, maxHeap);
+	}
+
+	/** For files each of which opens as an image of its own. */
+	private static FolderPrefetch start(String[] paths, boolean dropped, int cores, long maxHeap) {
 		if (paths.length < 3 || Prefs.useInvertingLut || ImagePlus.getStaticGlobalCalibration() != null) return null;
-		final boolean[] ours = new boolean[paths.length];
+		final boolean[] ours = new boolean[paths.length], folder = new boolean[paths.length];
 		final long[] stored = new long[paths.length];
 		final boolean[] mac = new boolean[paths.length];
 		lookUp(paths.length, i -> {
 			File f = new File(paths[i]);
 			ours[i] = true;
-			if (!f.isDirectory()) stored[i] = f.length();
+			if (!(folder[i] = f.isDirectory())) stored[i] = f.length();
+			else if (dropped) {
+				stored[i] = zarrBytes(f);
+				ours[i] = stored[i] > 0 && !PRT.isTiff(paths[i]); // (open goes by the name, and would take it for a TIFF)
+			}
 			mac[i] = onMacDisk(paths[i]);
 		});
-		return start(paths, ours, stored, mac, null, -1, true, false, cores, maxHeap);
+		return start(paths, ours, stored, folder, mac, null, -1, true, dropped, false, cores, maxHeap);
 	}
 
 	/**
+	 * stored are the files' sizes, of a folder (a Zarr) 0 or what its pixels take.
 	 * described is the file at index at (-1: of none, and it tells nothing).
 	 * mac tells which files are on a Mac's disk, where most of them must be
 	 * for the list to count as there; null: the first file's folder tells.
 	 */
-	private static FolderPrefetch start(String[] paths, boolean[] ours, long[] stored, boolean[] mac, TiffImage described, int at, boolean list,
-		boolean rehearsal, int cores, long maxHeap)
+	private static FolderPrefetch start(String[] paths, boolean[] ours, long[] stored, boolean[] folder, boolean[] mac, TiffImage described, int at,
+		boolean list, boolean dropped, boolean rehearsal, int cores, long maxHeap)
 	{
 		int count = 0;
 		for (boolean o : ours)
 			if (o) count++;
 		if (count < 2) return null;
-		long size = typicalSize(paths, ours);
+		long size = typicalSize(paths, ours, stored, folder);
 		// A TIFF much bigger than the typical file is read by the
 		// opener itself, with every core, rather than by a reader given a few
-		long biggest = Math.max(4 * size, 64L << 20);
 		for (int i = 0; i < paths.length; i++) {
-			if (ours[i] && stored[i] > biggest) {
+			if (ours[i] && stored[i] > biggest(size, dropped)) {
 				ours[i] = false;
 				count--;
 			}
@@ -339,7 +378,7 @@ public final class FolderPrefetch implements AutoCloseable {
 		catch (Throwable e) {
 			return null;
 		}
-		return new FolderPrefetch(paths, ours, stored, described, list, rehearsal, size, imageHeap, readers, few, maxHeap, cores, macDisk);
+		return new FolderPrefetch(paths, ours, stored, described, list, dropped, rehearsal, size, imageHeap, readers, few, maxHeap, cores, macDisk);
 	}
 
 	/**
@@ -420,22 +459,22 @@ public final class FolderPrefetch implements AutoCloseable {
 		return (int) Math.max(1, readers);
 	}
 
+	/**
+	 * The biggest file that a reader with its share of the cores opens, beside
+	 * files of this typical size. Of dropped files none above 256 MB: with a
+	 * thread for each, all with every core, the last of 8 files of 128 or 250 MB
+	 * came 4 to 10 % later, but that of 3 or 8 files of 512 MB no later.
+	 */
+	private static long biggest(long size, boolean dropped) {
+		return Math.max(dropped ? Math.min(4 * size, 256L << 20) : 4 * size, 64L << 20);
+	}
+
 	/** The median size of the first 16 files the plugin opens (a Zarr's from its metadata). */
-	static long typicalSize(String[] paths, boolean[] ours) {
+	private static long typicalSize(String[] paths, boolean[] ours, long[] stored, boolean[] folder) {
 		List<Long> sizes = new ArrayList<Long>();
 		for (int i = 0; i < paths.length && sizes.size() < 16; i++) {
 			if (!ours[i]) continue;
-			File f = new File(paths[i]);
-			if (f.isDirectory()) {
-				try {
-					ZarrMetadata m = ZarrMetadata.read(f);
-					sizes.add(m != null ? m.bytes() : 0L);
-				}
-				catch (IllegalArgumentException e) {
-					sizes.add(0L);
-				}
-			}
-			else sizes.add(f.length());
+			sizes.add(folder[i] ? zarrBytes(new File(paths[i])) : stored[i]);
 		}
 		if (sizes.isEmpty()) return 0;
 		Long[] s = sizes.toArray(new Long[0]);
@@ -443,13 +482,26 @@ public final class FolderPrefetch implements AutoCloseable {
 		return s[s.length / 2];
 	}
 
-	private FolderPrefetch(String[] paths, boolean[] ours, long[] stored, TiffImage described, boolean list, boolean rehearsal, long size, long imageHeap,
-		int readers, int few, long maxHeap, int cores, boolean macDisk)
+	/** What the pixels of the Zarr array in the folder f take, or 0 if its metadata does not tell. */
+	private static long zarrBytes(File f) {
+		try {
+			ZarrMetadata m = ZarrMetadata.read(f);
+			return m != null ? m.bytes() : 0;
+		}
+		catch (IllegalArgumentException e) {
+			return 0;
+		}
+	}
+
+	private FolderPrefetch(String[] paths, boolean[] ours, long[] stored, TiffImage described, boolean list, boolean dropped, boolean rehearsal, long size,
+		long imageHeap, int readers, int few, long maxHeap, int cores, boolean macDisk)
 	{
 		this.paths = paths;
 		this.ours = ours;
 		this.described = described;
 		this.list = list;
+		this.dropped = dropped;
+		this.gone = new boolean[paths.length];
 		this.rehearsal = rehearsal;
 		this.lines = new ArrayList<List<String>>(java.util.Collections.<List<String>>nCopies(paths.length, null));
 		this.stored = stored;
@@ -506,7 +558,8 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * @throws RuntimeException or Error what opening the file threw
 	 */
 	public ImagePlus take(int i) {
-		readAhead(i);
+		if (dropped) gone[i] = true;
+		else readAhead(i);
 		ImagePlus imp = taken(i);
 		taken++;
 		if (imp != null) {
@@ -515,6 +568,42 @@ public final class FolderPrefetch implements AutoCloseable {
 			held += heap;
 		}
 		return imp;
+	}
+
+	/**
+	 * Of files dropped together, the one to take now: the first in their order
+	 * that is left, or a later one that is done while that one is still being
+	 * read. Hands files to the readers as {@link #take} does for others, and
+	 * waits until there is a file to take. -1: none is left.
+	 */
+	int next() {
+		while (first < paths.length && (gone[first] || !ours[first])) {
+			first++;
+			since = 0;
+		}
+		if (first == paths.length) return -1;
+		readAhead(first);
+		Reading f = pending.get(first);
+		if (since == 0) since = System.nanoTime();
+		synchronized (arrival) {
+			while (f != null && !f.isDone() && !f.lost()) {
+				long left = patience - (System.nanoTime() - since) / 1_000_000;
+				if (left <= 0) {
+					for (int j = first + 1; j < submitted; j++) {
+						Reading later = pending.get(j);
+						if (later != null && later.isDone()) return j;
+					}
+				}
+				try {
+					arrival.wait(left > 0 ? Math.min(left, lookEvery) : lookEvery);
+				}
+				catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					return first;
+				}
+			}
+		}
+		return first; // (one that is not read ahead is opened as it is taken)
 	}
 
 	/** The file at index i, its Log lines shown now, in the files' order. */
@@ -565,23 +654,24 @@ public final class FolderPrefetch implements AutoCloseable {
 	/**
 	 * Drops the files read ahead of the one at index i, once those being read
 	 * are done, to be read again later; false if none held memory beside it.
+	 * (Of dropped files, some before it may still be read.)
 	 */
 	private boolean dropAhead(int i) {
-		boolean dropped = false;
-		for (int j = i + 1; j < submitted; j++) {
+		boolean any = false;
+		for (int j = dropped ? first : i + 1; j < submitted; j++) {
 			Reading f = pending.set(j, null);
 			if (f == null) continue;
-			dropped = true;
+			any = true;
 			if (!pool.remove(f)) arrives(f);
 			lines.set(j, null);
 		}
 		submitted = Math.min(submitted, i + 1);
-		return dropped;
+		return any;
 	}
 
 	/** Hands the readers the files from i on, as many as may be read ahead. */
 	private void readAhead(int i) {
-		if (!roomy || i < alone || list && taken < ALONE && size <= SMALL) {
+		if (!roomy || i < alone || list && !dropped && taken < ALONE && size <= SMALL) {
 			submitted = Math.max(submitted, i + 1);
 			return;
 		}
@@ -589,17 +679,23 @@ public final class FolderPrefetch implements AutoCloseable {
 		else if (taken >= sure) resize(manyReaders());
 		int window = 2 * pool.getMaximumPoolSize();
 		long ahead = 0;
-		for (int j = i; j < submitted; j++)
-			if (pending.get(j) != null) ahead += Math.max(stored[j], imageHeap);
-		for (; submitted < paths.length && submitted <= i + window; submitted++) {
+		int waiting = 0;
+		for (int j = i; j < submitted; j++) {
+			if (pending.get(j) == null) continue;
+			ahead += Math.max(stored[j], imageHeap);
+			waiting++;
+		}
+		// (one dropped file that takes long does not hold up those after it)
+		for (; submitted < paths.length && (dropped ? waiting <= window : submitted <= i + window); submitted++) {
 			final int j = submitted;
-			if (!ours[j]) continue;
+			if (!ours[j] || gone[j]) continue;
 			ahead += Math.max(stored[j], imageHeap);
 			if (list && j > i && (ahead > budget || held + ahead > nearlyFull)) return;
 			if (j > i + sure && (imageHeap == 0 || ahead > budget || held + ahead > nearlyFull)) return;
 			Reading f = new Reading(j);
 			pending.set(j, f);
 			pool.execute(f);
+			waiting++;
 		}
 	}
 
@@ -674,6 +770,13 @@ public final class FolderPrefetch implements AutoCloseable {
 			reader = me;
 			IntPredicate loses = losesForTests;
 			if (loses == null || !loses.test(index)) super.run();
+		}
+
+		@Override
+		protected void done() {
+			synchronized (arrival) {
+				arrival.notifyAll();
+			}
 		}
 
 		/**
@@ -766,6 +869,10 @@ public final class FolderPrefetch implements AutoCloseable {
 		// makes that pass and the opener's one thread finds it done. The same
 		// call on the same image, so the folder's display range is unchanged
 		if (imp != null) imp.getStack();
+		// A dropped image's window is made next. Drawing a big plane for it takes
+		// longer than making it, so the reader does that too (ImageJ inverts the
+		// color tables of 8-bit images first, if it is set to)
+		if (dropped && imp.getWidth() * (long) imp.getHeight() >= DRAWN && !Prefs.useInvertingLut) imp.getImage();
 		return imp;
 	}
 
@@ -774,6 +881,14 @@ public final class FolderPrefetch implements AutoCloseable {
 		if (rehearsal) {
 			WarmUp.read(paths[i]);
 			return null;
+		}
+		if (dropped && PRT.isTiff(paths[i])) {
+			// A compressed file's size does not tell how big its image is: a reader
+			// opens one much bigger than those before it with every core, as if it
+			// had been dropped alone
+			return new PRT(paths[i], false, null, tiff -> {
+				if (Thread.currentThread() instanceof Reader && tiff.planeBytes() > Math.max(biggest(size, dropped), imageHeap)) ParallelReadNative.limitThreads(0);
+			}).getImp();
 		}
 		if (PRT.isTiff(paths[i])) return new PRT(paths[i], false, described).getImp();
 		return new PRZ(paths[i], false).getImp();

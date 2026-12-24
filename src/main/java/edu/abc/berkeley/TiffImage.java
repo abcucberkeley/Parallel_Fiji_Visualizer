@@ -90,17 +90,31 @@ public final class TiffImage {
 	static final AtomicInteger described = new AtomicInteger();
 
 	private TiffImage(String path) {
+		this(path, null);
+	}
+
+	/**
+	 * The image of a plain file, for {@link #read(SmallTiff, String)} only: the
+	 * file's state, by which a virtual stack's blocks are read, is not asked for.
+	 */
+	static TiffImage of(String path, SmallTiff plain) {
+		return new TiffImage(path, plain.info());
+	}
+
+	/** By plain, what {@link SmallTiff} found, or by what cpp-tiff finds if it is null. */
+	private TiffImage(String path, long[] plain) {
 		described.incrementAndGet();
+		ParallelReadNative natives = new ParallelReadNative(); // (fails where they cannot be loaded, whatever the file)
 		this.path = path;
 		this.title = new File(path).getName();
-		List<Object> before = state();
+		List<Object> before = plain != null ? null : state();
 		this.opened = before;
 		boolean settled = settled(before);
 		// (the places are not checked here, which would open every file of a
 		// folder twice: most images are read whole, without them. The first
 		// block read by them is, as each is, and if they do not hold, the
 		// description made for the next one checks them itself)
-		long[] file = new ParallelReadNative().getTiffInfoAndPlacesUnchecked(path);
+		long[] file = plain != null ? plain : natives.getTiffInfoAndPlacesUnchecked(path);
 		this.info = Arrays.copyOf(file, TIFF_FIELDS);
 		keep(before, file, settled);
 		long w = info[TIFF_WIDTH], h = info[TIFF_HEIGHT];
@@ -229,6 +243,33 @@ public final class TiffImage {
 		finally {
 			// The file has been read, or cannot be
 			if (ahead != null && readAhead.compareAndSet(ahead, null)) ahead.close();
+		}
+	}
+
+	/**
+	 * The one plane of a plain file ({@link #of}), read through file, with the
+	 * progress bar.
+	 *
+	 * @throws IOException if it cannot be read so
+	 */
+	Object[] read(SmallTiff file, String what) throws IOException {
+		ProgressEstimator progress = ProgressEstimator.begin("readTiff", planeBytes(), 1, what);
+		try {
+			long n = (long) width * height;
+			Object[] planes = bits == 8 ? HeapFit.bytePlanes(1, n) : HeapFit.shortPlanes(1, n);
+			boolean isRead = false;
+			try {
+				file.read(planes[0]);
+				isRead = true;
+			}
+			finally {
+				if (!isRead) HeapFit.forget(planes);
+			}
+			progress.finish();
+			return planes;
+		}
+		finally {
+			progress.abort();
 		}
 	}
 

@@ -117,7 +117,8 @@ public class StartUpTest {
 		}
 	}
 
-	private static final String READ = "read 4, changed {}, heap 0, file there false, draws true";
+	/** (its file four times, each time as a plain one and as any other) */
+	private static final String READ = "read 8, changed {}, heap 0, file there false, draws true";
 
 	/** A folder for a JVM's temporary files, and that nothing is left in it (on Windows the libraries are, until the next start: they are in use). */
 	private File temporary(String name) throws Exception {
@@ -175,7 +176,7 @@ public class StartUpTest {
 	@Test
 	public void fileThatCannotBeWritten() throws Exception {
 		File dir = temporary("tmp");
-		assertEquals(Arrays.asList(READ.replace("read 4", "read 0")), quiet("cannot write", dir));
+		assertEquals(Arrays.asList(READ.replace("read 8", "read 0")), quiet("cannot write", dir));
 		nothingLeft(dir);
 	}
 
@@ -193,7 +194,7 @@ public class StartUpTest {
 	@Test
 	public void readsNothing() throws Exception {
 		for (String when : new String[] { "debugging", "heap" })
-			assertEquals(when, Arrays.asList(READ.replace("read 4", "read 0")), quiet(when, temporary(when)));
+			assertEquals(when, Arrays.asList(READ.replace("read 8", "read 0")), quiet(when, temporary(when)));
 	}
 
 	/** Two Fijis started at once share the folder of temporary files, here of a user whose name is not ASCII. */

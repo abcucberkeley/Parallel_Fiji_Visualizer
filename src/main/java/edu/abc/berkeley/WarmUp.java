@@ -111,7 +111,8 @@ final class WarmUp {
 		Files.createFile(f.toPath());
 		try {
 			Files.write(f.toPath(), tiff(), StandardOpenOption.WRITE);
-			FolderPrefetch.withoutSubfolders(dir.getPath(), dir.list());
+			FolderListing listing = FolderListing.of(dir.getPath());
+			if (listing != null) listing.withoutSubfolders();
 			String[] files = new String[4];
 			Arrays.fill(files, FILE);
 			FolderPrefetch.rehearse(dir.getPath(), files);
@@ -121,12 +122,21 @@ final class WarmUp {
 		}
 	}
 
-	/** Reads the file as PRT does, up to the image. */
+	/** Reads the file as PRT does, up to the image: as the plain file it is, and before that as any other. */
 	static void read(String path) {
 		TiffImage tiff = TiffImage.open(path);
-		Object[] planes = tiff.read(0, tiff.planes());
-		HeapFit.forget(planes);
-		FileInfo fi = ImageJDescription.read(path, tiff.directories())[0];
+		HeapFit.forget(tiff.read(0, tiff.planes()));
+		Object[] planes;
+		FileInfo fi;
+		try (SmallTiff file = SmallTiff.open(path)) {
+			if (file == null) return; // (a name Java may take for another file)
+			planes = TiffImage.of(path, file).read(file, "");
+			HeapFit.forget(planes);
+			fi = ImageJDescription.read(path, tiff.directories(), file.file)[0];
+		}
+		catch (IOException e) {
+			throw new RuntimeException(e);
+		}
 		FileOpener fo = new FileOpener(null);
 		ImageStack stack = FastPlanes.stack(tiff.width, tiff.height, fo.createColorModel(fi));
 		stack.addSlice(null, planes[0]);
