@@ -11,7 +11,7 @@
 A Fiji/ImageJ plugin that reads and writes TIFF files and Zarr arrays with every CPU core, through native
 libraries (JNI) built on `cpp-tiff` and `cpp-zarr`, bundled in its jar.
 
-- Ships: the plugin jar `Parallel_Fiji_Visualizer-<version>.jar`, with the menu command Plugins › Parallel Fiji Visualizer.
+- Ships: the plugin jar `Parallel_Fiji_Visualizer-<version>.jar`.
 - Runs on: Fiji (its Java 8 or newer); Windows 10 or later x64, Linux x64 (Ubuntu 22.04 and most current
   distributions), macOS 13 or later on Apple silicon only.
 - Status: maintained. License: BSD-3-Clause (`LICENSE`). Docs: `README.md`.
@@ -51,8 +51,8 @@ Apple-silicon Java (the classic Fiji runs an Intel Java; the plugin then says so
 ### Run it
 
 ```text
-Plugins › Parallel Fiji Visualizer        # opens the window; needs a display
-run("Parallel Fiji Visualizer");          # the same from an ImageJ macro
+Plugins › Parallel Fiji Visualizer › Parallel Fiji Visualizer  # opens the window; needs a display
+run("Parallel Fiji Visualizer");  # the same from a macro
 ```
 
 - Close the window, or quit Fiji, to stop it. Only the window needs a display: under `--headless`, `run(...)`
@@ -153,6 +153,7 @@ src/main/java/           the plugin: PRT, PRZ (read), PWT, PWZ (save), DragDropF
 src/main/native/         CMake superbuild: pinned cpp-tiff and cpp-zarr sources, the JNI libraries ParallelReadC, ParallelWriteC
 src/main/resources/      plugins.config: the Plugins menu entry
 src/test/java/           JUnit 4 tests; their images are made by the tests (TiffFixture, ZarrFixture)
+src/test/desktop/        the check in a real Fiji (not in the Maven build)
 .github/scripts/         checks of the built natives, and this file's check
 ```
 
@@ -198,9 +199,8 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 
 | Tests | Need | Run |
 |---|---|---|
-| the plugin in Fiji: window, drag and drop, buttons, menu | a desktop, Fiji, a person | install the built jar; open (several at once too) and save a TIFF and a Zarr |
+| the plugin in a real Fiji, by mouse and keyboard and beside ImageJ's images | an unused desktop, Fiji, JDK 11+ | the workflow `desktop.yml`, or `src/test/desktop/run.sh <a fresh copy of Fiji> <jar> - <results> mouse` (groups: `Desk.java`) |
 | ImageJ TIFFs over 4 GB (two files of 4.6 GB at a time) | 10 GB in the temporary folder | `mvn -B -ntp package -Pnative -Dpfv.testBigFiles=true` |
-| Fiji's Java 8 at run time | Fiji with Java 8 (CI tests on Java 21) | `pfv_check.groovy` in it; `PackagingTest` checks only class file versions |
 | a release's jar (all three systems' natives) | the GitHub release asset or the update site's jar | `python3 .github/scripts/check_macho.py --max-minos 13.0 <jar>`, `python3 .github/scripts/check_natives_zstd.py <jar>` |
 
 ### CI
@@ -210,6 +210,8 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
   OpenMP symbol versions, Mach-O load commands), then tests macOS 15's on macos-26. Runs take 9 to 13 minutes
   (dependencies cached). It publishes nothing.
 - `.github/workflows/agents-md.yml`: every push, Markdown-only ones included, and by hand: this file's check.
+- `.github/workflows/desktop.yml`: by hand, before each release: tries the jar in Fiji on Windows (Java 21 and 8),
+  macOS 15 and 26 and Linux, beside the last release (`LAST` in it); read its summary.
 
 ### Conventions
 

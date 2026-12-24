@@ -1,0 +1,241 @@
+# Tries the plugin in the official Fiji downloads on real desktops, with the
+# mouse and the keyboard (src/test/desktop). By hand, before a release: it
+# takes some 30 machines for up to 40 minutes, too much for every push.
+name: Desktop
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read # (for the table: which jobs were stopped)
+
+env:
+  # The last release, to compare with: its tag (v...: the jar as published), or a commit, which is built here. This is 1.7.0.
+  LAST: 21593e2b4e319e448e62fa21b97c45bae0d9c44a
+
+jobs:
+  build:
+    name: jar ${{ matrix.jar }} ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+        jar: [now, last]
+    steps:
+      # A release's jar is taken as it was published; everything else is built
+      - name: The last release's jar
+        if: matrix.jar == 'last' && startsWith(env.LAST, 'v')
+        timeout-minutes: 5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          get() { rm -rf jar; gh release download "$LAST" -R "$GITHUB_REPOSITORY" --pattern 'Parallel_Fiji_Visualizer-*.jar' --dir jar; }
+          get || { sleep 10; get; }
+
+      - name: Whether to build
+        shell: bash
+        run: if [ -d jar ]; then echo "BUILD=no"; else echo "BUILD=yes"; fi >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v7
+        if: env.BUILD == 'yes'
+        with:
+          ref: ${{ matrix.jar == 'last' && env.LAST || '' }}
+
+      - uses: actions/setup-java@v6
+        if: env.BUILD == 'yes'
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      # Same compilers as the Jenkins agents, so the tests cover what ships:
+      # on Windows the MinGW-w64 build the agent uses (GCC 12.2, UCRT, POSIX
+      # threads, SEH), pinned by checksum; on macOS Homebrew GCC 13. Both
+      # are GCC for OpenMP (Apple clang has none).
+      - name: Install MinGW-w64 GCC 12.2 (Windows)
+        if: runner.os == 'Windows' && env.BUILD == 'yes'
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/niXman/mingw-builds-binaries/releases/download/12.2.0-rt_v10-rev2/x86_64-12.2.0-release-posix-seh-ucrt-rt_v10-rev2.7z'
+          $archive = Join-Path $env:RUNNER_TEMP 'mingw.7z'
+          curl.exe -sSfL --retry 3 --retry-all-errors --connect-timeout 30 --speed-limit 50000 --speed-time 30 --max-time 180 -o $archive $url
+          if ($LASTEXITCODE -ne 0) { throw "Downloading MinGW failed" }
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash
+          if ($hash -ne 'dc1f299e8450c96f59f4b8f7c1290ebb78ee00ddb71f9ed4ca0efaf5462f8c4e') { throw "MinGW archive checksum mismatch: $hash" }
+          7z x $archive "-o$env:RUNNER_TEMP" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Extracting MinGW failed" }
+          "$env:RUNNER_TEMP\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "CMAKE_GENERATOR=MinGW Makefiles" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Use Homebrew GCC 13 for the native build (macOS)
+        if: runner.os == 'macOS' && env.BUILD == 'yes'
+        timeout-minutes: 15
+        run: |
+          command -v gcc-13 > /dev/null || brew install gcc@13
+          echo "CC=$(command -v gcc-13)" >> "$GITHUB_ENV"
+          echo "CXX=$(command -v g++-13)" >> "$GITHUB_ENV"
+
+      # The dependency builds (libtiff, zstd, c-blosc, ...) take most of the
+      # time and only change with the CMake pins or the compiler, so they are
+      # cached on exactly those. Our own JNI sources are always recompiled.
+      - name: Record the compiler version
+        if: env.BUILD == 'yes'
+        shell: bash
+        run: |
+          mkdir -p target
+          "${CC:-gcc}" --version | tee target/compiler-version
+
+      - name: Cache the native dependency builds
+        if: env.BUILD == 'yes'
+        uses: actions/cache@v6
+        with:
+          path: target/native-build
+          key: native-build-${{ matrix.os }}-${{ hashFiles('src/main/native/CMakeLists.txt', 'target/compiler-version') }}
+
+      - name: Build the jar
+        if: env.BUILD == 'yes'
+        shell: bash
+        run: |
+          git log -1 --oneline
+          mvn -B -ntp -q package -Pnative -DskipTests
+          mkdir jar; cp "$(ls target/Parallel_Fiji_Visualizer-*.jar | grep -v -e -sources -e -tests)" jar/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: jar-${{ matrix.jar }}-${{ matrix.os }}
+          path: jar
+          retention-days: 7
+
+  desktop:
+    name: ${{ matrix.system.name }}, ${{ matrix.part.name }}
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.system.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Fiji of today runs Java 21, the stable one Java 8. On a Mac only the
+        # Apple-silicon one: Intel Macs are not supported.
+        system:
+          - { name: Windows, os: windows-2025, jar: windows-2025, zip: latest/fiji-latest-win64-jdk.zip }
+          - { name: Windows Java 8, os: windows-2025, jar: windows-2025, zip: stable/fiji-stable-win64-jdk.zip }
+          - { name: macOS 15, os: macos-15, jar: macos-15, zip: latest/fiji-latest-macos-arm64-jdk.zip }
+          - { name: macOS 26, os: macos-26, jar: macos-15, zip: latest/fiji-latest-macos-arm64-jdk.zip }
+          - { name: Linux, os: ubuntu-24.04, jar: ubuntu-24.04, zip: latest/fiji-latest-linux64-jdk.zip }
+        part:
+          - { name: by hand, groups: mouse quitnow replaced manager startmenu starttwice startnow }
+          - { name: drawing, groups: draw composites }
+          - { name: files, groups: virtual changed folder dup }
+          - { name: commands, groups: save commands other }
+          - { name: big, groups: firstplane together arrows boxed toobig }
+          - { name: times, groups: times }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: jar-now-${{ matrix.system.jar }}
+          path: jar
+
+      # What fails is tried with the last release too, which tells what is new
+      - uses: actions/download-artifact@v8
+        with:
+          name: jar-last-${{ matrix.system.jar }}
+          path: last
+
+      # (it takes up to 100 s, unpacked)
+      - name: Fiji
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          curl -sSfL --retry 2 --retry-all-errors --connect-timeout 30 --speed-limit 50000 --speed-time 30 --max-time 240 -o "$RUNNER_TEMP/fiji.zip" "https://downloads.imagej.net/fiji/${{ matrix.system.zip }}"
+          mkdir "$RUNNER_TEMP/f"; cd "$RUNNER_TEMP/f"
+          if [ "$RUNNER_OS" = Windows ]; then 7z x ../fiji.zip -y > /dev/null; else unzip -q ../fiji.zip; fi
+          rm ../fiji.zip
+
+      - name: A desktop (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 6
+        run: |
+          # (10 to 30 s, but it can hang: ended after two minutes and done once more, and what it said is shown if it fails)
+          packages() {
+            sudo timeout -k 10 120 bash -c '
+              o="-q -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o DPkg::Lock::Timeout=120"
+              export DEBIAN_FRONTEND=noninteractive
+              dpkg --configure -a && apt-get $o update && apt-get $o install -y xvfb xfwm4' > "$RUNNER_TEMP/apt.txt" 2>&1 < /dev/null && return
+            echo "apt-get failed, exit status $? (124 or 137: not done in two minutes)"; cat "$RUNNER_TEMP/apt.txt"; return 1
+          }
+          packages || packages
+          Xvfb :77 -screen 0 1280x960x24 -nolisten tcp > /dev/null 2>&1 &
+          for k in $(seq 50); do [ -e /tmp/.X11-unix/X77 ] && break; sleep 0.2; done
+          DISPLAY=:77 xfwm4 --compositor=off > /dev/null 2>&1 &
+          echo "DISPLAY=:77" >> "$GITHUB_ENV"
+          # (to ask Java where it drew a menu)
+          echo "DESK_JAVA_OPTIONS=--add-opens=java.desktop/java.awt=ALL-UNNAMED --add-opens=java.desktop/sun.awt.X11=ALL-UNNAMED" >> "$GITHUB_ENV"
+
+      - name: Try the plugin
+        shell: bash
+        run: src/test/desktop/run.sh "$RUNNER_TEMP/f" jar/*.jar last/*.jar "$RUNNER_TEMP/desk" ${{ matrix.part.groups }}
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: results-${{ matrix.system.name }}, ${{ matrix.part.name }}
+          path: |
+            ${{ runner.temp }}/desk
+            !${{ runner.temp }}/desk/files
+            !${{ runner.temp }}/desk/classes
+            !${{ runner.temp }}/desk/home
+            !${{ runner.temp }}/desk/tmp_*
+          retention-days: 14
+
+  table:
+    name: Table
+    needs: desktop
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: results-*
+          path: results
+
+      - name: Every system, and what failed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.status == "completed")
+            | [.name, .conclusion, ([.steps[]? | select(.name == "Try the plugin") | .conclusion][0] // ""),
+              (((.completed_at | fromdate) - (.started_at | fromdate)) / 60 | floor)] | @tsv' > jobs.tsv || rm -f jobs.tsv
+          mkdir -p results; cd results; shopt -s nullglob; for d in results-*; do mv "$d" "${d#results-}"; done; cd ..
+          x=0; python3 src/test/desktop/table.py results details.md jobs.tsv | tee table.md || x=$?
+          cat table.md >> "$GITHUB_STEP_SUMMARY"; exit "$x"
+
+      # (every step done by hand on every system, and every failure in full)
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: table
+          path: |
+            table.md
+            details.md
+          retention-days: 14

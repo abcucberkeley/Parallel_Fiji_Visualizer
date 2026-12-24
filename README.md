@@ -28,7 +28,7 @@ Install the plugin through Fiji's updater. Fiji then keeps it up to date along w
    - **URL:** `https://sites.imagej.net/Parallel-Fiji-Visualizer/`
 3. Click **Apply and Close**, then **Apply Changes**, and restart Fiji.
 
-The plugin is then in the **Plugins** menu as **Parallel Fiji Visualizer**.
+The plugin is then in the menu under **Plugins › Parallel Fiji Visualizer › Parallel Fiji Visualizer**.
 
 **Copied the plugin jar into Fiji by hand before?** Delete `Parallel_Fiji_Visualizer-<version>.jar` from Fiji's `plugins` folder first. Otherwise Fiji may keep your copy and never update it.
 
