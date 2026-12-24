@@ -269,6 +269,9 @@ public class FolderRangeTest {
 				ip.setColorModel(luts[i % 3]);
 				save(ip, own(bits).of(i), null, file(dir, i));
 			}
+			ImageProcessor other = plane(bits, W + 9, H - 7, 10); // (shown as ImageJ fits it to the first)
+			other.setColorModel(luts[1]);
+			save(other, own(bits).of(10), null, file(dir, 10));
 			assertAsImageJ("tables " + bits, dir);
 		}
 	}
@@ -471,6 +474,20 @@ public class FolderRangeTest {
 		assertEquals("described by cpp-tiff too", described, TiffImage.described.get());
 		imp.getStack().getProcessor(FILES);
 		assertEquals("a plane in memory was read again", before + opens, ImageJDescription.Blocks.opened.get());
+	}
+
+	/** What cpp-tiff reads is opened once more to be described, at its first read only. */
+	@Test
+	public void theRangeOfOtherFilesTakesOneOpen() throws Exception {
+		ParallelVirtualStack stack = (ParallelVirtualStack) ticked(folder("opens32", 32, W, H, own(32), null, null)).getStack();
+		stack.setReadAhead(false);
+		stack.setMaxBlockPlanes(1);
+		int before = ImageJDescription.Blocks.opened.get(), reads = stack.getBlockReads();
+		for (int n = 10; n <= 20; n++) stack.getProcessor(n);
+		assertEquals(11, ImageJDescription.Blocks.opened.get() - before);
+		for (int n = 10; n <= 20; n++) assertEquals(own(32).of(n - 1) == null ? 100 * (n - 1) + 7 * 310 : own(32).of(n - 1)[1], stack.getProcessor(n).getMax(), 0);
+		assertTrue("not read again", stack.getBlockReads() - reads >= 20);
+		assertEquals(11, ImageJDescription.Blocks.opened.get() - before);
 	}
 
 	/** Nothing of the ranges is read when the folder is opened, but of the first files shown. */
