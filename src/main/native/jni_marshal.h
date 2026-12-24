@@ -484,8 +484,11 @@ jobjectArray slicesToJavaWith(JNIEnv* env, uint64_t sliceElems, uint64_t nSlices
 // to dst[0..count). Pinned a batch at a time like slicesToJavaWith, the batch
 // from k0 holding batch(k0) planes (at least one, at most maxBatchPlanes; the
 // overload below pins about 256 MB at a time). Before each batch, stop (see
-// stop_flag.h) says whether the read is to end. Returns false, with a Java
-// exception pending, if it did, or a plane is missing or the wrong size.
+// stop_flag.h) says whether the read is to end, which it does with a Java
+// exception pending and false returned; so do a plane of the wrong size and one
+// that is missing (null). But if stop has planes left out, that is what null
+// means, and fill gets a null pointer for the plane. A batch asks for each
+// plane once: one that is taken away meanwhile is filled to the batch's end.
 template <typename T, typename Fill, typename Batch, typename Stop>
 bool fillJavaPlanes(JNIEnv* env, jobjectArray dest, uint64_t sliceElems, const uint64_t* idx, uint64_t n, const Stop& stop, Fill fill, Batch batch) {
 	using Traits = JniArrayTraits<T>;
@@ -501,6 +504,10 @@ bool fillJavaPlanes(JNIEnv* env, jobjectArray dest, uint64_t sliceElems, const u
 		if (env->EnsureLocalCapacity((jint)(k1 - k0) + 4) < 0) return false;
 		for (uint64_t k = k0; k < k1; k++) {
 			typename Traits::ArrayType slice = (typename Traits::ArrayType)env->GetObjectArrayElement(dest, (jsize)idx[k]);
+			if (slice == nullptr && stop.leavesOut()) {
+				arrays.push_back(nullptr);
+				continue;
+			}
 			if (slice == nullptr || (uint64_t)env->GetArrayLength(slice) != sliceElems) {
 				if (slice != nullptr) env->DeleteLocalRef(slice);
 				for (auto a : arrays) env->DeleteLocalRef(a);
@@ -510,16 +517,22 @@ bool fillJavaPlanes(JNIEnv* env, jobjectArray dest, uint64_t sliceElems, const u
 			arrays.push_back(slice);
 		}
 		for (size_t j = 0; j < arrays.size(); j++) {
+			if (arrays[j] == nullptr) {
+				dst.push_back(nullptr);
+				continue;
+			}
 			void* p = env->GetPrimitiveArrayCritical(arrays[j], nullptr);
 			if (p == nullptr) {
-				for (size_t i = 0; i < dst.size(); i++) env->ReleasePrimitiveArrayCritical(arrays[i], dst[i], 0);
+				for (size_t i = 0; i < dst.size(); i++)
+					if (dst[i] != nullptr) env->ReleasePrimitiveArrayCritical(arrays[i], dst[i], 0);
 				for (auto a : arrays) env->DeleteLocalRef(a);
 				return false;
 			}
 			dst.push_back((T*)p);
 		}
 		fill(dst.data(), k0, (uint64_t)dst.size());
-		for (size_t j = 0; j < dst.size(); j++) env->ReleasePrimitiveArrayCritical(arrays[j], dst[j], 0);
+		for (size_t j = 0; j < dst.size(); j++)
+			if (dst[j] != nullptr) env->ReleasePrimitiveArrayCritical(arrays[j], dst[j], 0);
 		for (auto a : arrays) env->DeleteLocalRef(a);
 	}
 	return true;
@@ -594,8 +607,18 @@ template <typename T> struct PlainCopy<Cast<T, T>, T, T> { static const bool val
 // rectangles whose rows are contiguous in src row by row; the others in 64x64
 // tiles, which keep the reads of transposed planes (MATLAB's (y, x) layout,
 // sx = h) in cache. Fills of up to 1 MB stay on one thread (see copyPlanes).
+// Planes left out (null) are dropped first, so that the threads share the rest.
 template <typename S, typename D, typename Conv>
-void fillPlanes(D* const* dst, uint64_t first, uint64_t count, const S* src, const PlaneLayout& L, Conv conv) {
+void fillPlanes(D* const* all, uint64_t first, uint64_t planes, const S* src, const PlaneLayout& L, Conv conv) {
+	std::vector<D*> dst;
+	std::vector<uint64_t> base;
+	for (uint64_t p = 0; p < planes; p++)
+		if (all[p] != nullptr) {
+			dst.push_back(all[p]);
+			base.push_back(L.base[first + p]);
+		}
+	const uint64_t count = dst.size();
+	if (count == 0) return;
 	const uint64_t n = L.w * L.h, row = L.row(), at = L.offset();
 	const bool parallel = count * n * sizeof(D) > (1u << 20);
 	const bool plain = PlainCopy<Conv, S, D>::value;
@@ -604,7 +627,7 @@ void fillPlanes(D* const* dst, uint64_t first, uint64_t count, const S* src, con
 		std::vector<const void*> from(count);
 		std::vector<void*> to(count);
 		for (uint64_t p = 0; p < count; p++) {
-			from[p] = src + L.base[first + p];
+			from[p] = src + base[p];
 			to[p] = dst[p] + at;
 		}
 		copyPlanes(to.data(), from.data(), (int64_t)count, n * sizeof(D));
@@ -616,7 +639,7 @@ void fillPlanes(D* const* dst, uint64_t first, uint64_t count, const S* src, con
 		#pragma omp parallel for schedule(static) if(parallel)
 		for (int64_t k = 0; k < total; k++) {
 			const uint64_t p = (uint64_t)k / per, i0 = ((uint64_t)k % per) * block, i1 = i0 + block < n ? i0 + block : n;
-			const S* s = src + L.base[first + p];
+			const S* s = src + base[p];
 			D* d = dst[p] + at;
 			for (uint64_t i = i0; i < i1; i++) d[i] = conv(s[i]);
 		}
@@ -628,7 +651,7 @@ void fillPlanes(D* const* dst, uint64_t first, uint64_t count, const S* src, con
 		#pragma omp parallel for schedule(static) if(parallel)
 		for (int64_t k = 0; k < total; k++) {
 			const uint64_t p = (uint64_t)k / rowTiles, y0 = ((uint64_t)k % rowTiles) * B, y1 = y0 + B < L.h ? y0 + B : L.h;
-			const S* s = src + L.base[first + p];
+			const S* s = src + base[p];
 			D* d = dst[p] + at;
 			for (uint64_t y = y0; y < y1; y++) {
 				D* r = d + y * row;
@@ -642,7 +665,7 @@ void fillPlanes(D* const* dst, uint64_t first, uint64_t count, const S* src, con
 	#pragma omp parallel for schedule(static) if(parallel)
 	for (int64_t k = 0; k < total; k++) {
 		const uint64_t p = (uint64_t)k / rowTiles, y0 = ((uint64_t)k % rowTiles) * B, y1 = y0 + B < L.h ? y0 + B : L.h;
-		const S* s = src + L.base[first + p];
+		const S* s = src + base[p];
 		D* d = dst[p] + at;
 		for (uint64_t x0 = 0; x0 < L.w; x0 += B) {
 			const uint64_t x1 = x0 + B < L.w ? x0 + B : L.w;

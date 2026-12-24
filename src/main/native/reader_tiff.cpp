@@ -421,7 +421,8 @@ const uint64_t laneAlign = 4096;
 // the kernel reads ahead. (With each batch cut afresh into runs, every thread
 // moved on to a new place in the file at each batch and its read-ahead started
 // over: the 40 GB stack read cold in 16-18 s instead of 10-12 s, the storage's
-// own rate on that day.)
+// own rate on that day.) The lanes jump over planes that are left out, whose
+// bytes do not count in the next batch's size.
 template <typename T>
 jobjectArray readIntoPlanes(JNIEnv* env, const Request& r, const ImageJStack& s, jobjectArray dest) {
 	if (!holdsRead(env, r, s)) return nullptr;
@@ -442,7 +443,7 @@ jobjectArray readIntoPlanes(JNIEnv* env, const Request& r, const ImageJStack& s,
 	Handles files(r.path);
 	std::atomic<bool> failed(false);
 	std::vector<uint64_t> idx; // the batch's planes, in file order
-	uint64_t batches = 0, largest = 0;
+	uint64_t batches = 0, largest = 0, allSkipped = 0;
 	for (;;) {
 		perLane = perLane < laneAlign ? laneAlign : perLane / laneAlign * laneAlign;
 		idx.clear();
@@ -460,6 +461,7 @@ jobjectArray readIntoPlanes(JNIEnv* env, const Request& r, const ImageJStack& s,
 		for (uint64_t l = 0; l < lanes; l++)
 			if (stop[l] > cur[l]) first[l] = (uint64_t)(std::lower_bound(idx.begin(), idx.end(), cur[l] / planeBytes) - idx.begin());
 		double t = 0;
+		std::atomic<uint64_t> skipped(0);
 		const bool pinned = pfv::fillJavaPlanes<T>(env, out, n, idx.data(), idx.size(), r.stop, [&](T* const* dst, uint64_t, uint64_t) {
 			const double a = now();
 			// Thread l reads lane l in every batch (and so through the same handle)
@@ -469,6 +471,12 @@ jobjectArray readIntoPlanes(JNIEnv* env, const Request& r, const ImageJStack& s,
 				for (uint64_t pos = cur[l]; pos < stop[l] && !failed.load(std::memory_order_relaxed);) {
 					const uint64_t in = pos % planeBytes;
 					while (idx[k] < pos / planeBytes) k++;
+					if (dst[k] == nullptr) {
+						const uint64_t to = std::min(stop[l], pos - in + planeBytes);
+						skipped += to - pos;
+						pos = to;
+						continue;
+					}
 					uint64_t m = planeBytes - in < pieceBytes ? planeBytes - in : pieceBytes;
 					if (m > stop[l] - pos) m = stop[l] - pos;
 					char* d = (char*)dst[k] + in;
@@ -484,13 +492,16 @@ jobjectArray readIntoPlanes(JNIEnv* env, const Request& r, const ImageJStack& s,
 		if (failed) break;
 		cur = stop;
 		batches++;
+		batchBytes -= skipped;
+		allSkipped += skipped;
+		if (batchBytes == 0) continue; // (nothing to tell the rate by)
 		if (batchBytes > largest) largest = batchBytes;
 		const double next = t > 0 ? batchBytes / lanes * batchSeconds / t : 8.0 * perLane;
 		perLane = next < 8.0 * perLane ? (uint64_t)next : 8 * perLane;
 	}
 	if (timing())
-		fprintf(stderr, "    [native tiff] ImageJ stack read into Java planes %.3f s (%.2f GB, %llu batches of up to %.2f GB, threads %d)\n",
-			now() - t0, bytes / 1e9, (unsigned long long)batches, largest / 1e9, omp_get_max_threads());
+		fprintf(stderr, "    [native tiff] ImageJ stack read into Java planes %.3f s (%.2f GB, %.2f GB of it left out, %llu batches of up to %.2f GB, threads %d)\n",
+			now() - t0, bytes / 1e9, allSkipped / 1e9, (unsigned long long)batches, largest / 1e9, omp_get_max_threads());
 	if (failed) {
 		if (!r.stop.ends(env)) pfv::throwRuntime(env, readFailed);
 		return nullptr;
@@ -566,12 +577,16 @@ bool rgbSlabToJava(JNIEnv* env, const Request& r, const void* buf, uint64_t s0, 
 	std::vector<uint64_t> idx(slices);
 	for (uint64_t k = 0; k < slices; k++) idx[k] = s0 + k;
 	const uint8_t* src = (const uint8_t*)buf;
-	return pfv::fillJavaPlanes<int32_t>(env, dest, n, idx.data(), slices, r.stop, [&](int32_t* const* dst, uint64_t first, uint64_t count) {
+	return pfv::fillJavaPlanes<int32_t>(env, dest, n, idx.data(), slices, r.stop, [&](int32_t* const* dst, uint64_t first, uint64_t planes) {
+		std::vector<uint64_t> there; // the planes not left out
+		for (uint64_t p = 0; p < planes; p++)
+			if (dst[p] != nullptr) there.push_back(p);
+		const uint64_t count = there.size();
 		const uint64_t block = 1u << 16, per = (n + block - 1) / block;
 		const int64_t total = (int64_t)(count * per);
 		#pragma omp parallel for schedule(static) if(count * n * 4 > (1u << 20))
 		for (int64_t k = 0; k < total; k++) {
-			const uint64_t p = (uint64_t)k / per, i0 = ((uint64_t)k % per) * block, i1 = i0 + block < n ? i0 + block : n;
+			const uint64_t p = there[(uint64_t)k / per], i0 = ((uint64_t)k % per) * block, i1 = i0 + block < n ? i0 + block : n;
 			const uint8_t* s = src + (first + p) * n * samples;
 			int32_t* d = dst[p];
 			for (uint64_t i = i0; i < i1; i++) {

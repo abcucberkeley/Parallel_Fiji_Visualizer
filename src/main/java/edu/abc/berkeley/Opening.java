@@ -28,11 +28,14 @@ import ij.process.ImageStatistics;
  * An image that is shown with its first plane while the rest is read behind it
  * (the ImageJ preference {@link #KEY}, off by default).
  * <p>
- * Two reads that know nothing of each other: the whole image, in one piece as
- * it is read without this, so as fast, by the thread that opens it; and the
- * planes the window shows meanwhile, by a virtual stack of the same file. A
- * plane enters the image's stack once, complete, and stays: with what the user
- * has changed in it.
+ * Two reads: the whole image, in one piece as it is read without this, so as
+ * fast, by the thread that opens it; and the planes the window shows meanwhile,
+ * by a virtual stack of the same file. A plane enters the image's stack once,
+ * complete, and stays: with what the user has changed in it. The whole read
+ * leaves out the planes that are there: under one lock a plane enters the stack
+ * and its place among the whole read's becomes null ({@link StopFlag.Taker}). A
+ * thread of that read which has the array of the place already fills it for
+ * nothing. So nearly no plane is in the heap twice.
  * <p>
  * Nothing may compute on an image that is not complete. Two gates see to it.
  * The stack ({@link Planes}) has nothing, not zeros, where a plane is not there
@@ -91,15 +94,26 @@ final class Opening implements ProgressEstimator.Follower {
 	/** Reads the planes shown before all are there. */
 	private ParallelVirtualStack early;
 	private final long planeBytes;
-	/** The planes that may be in the heap beside the whole read's, and those of them in the stack. */
+	/** The planes that may be in the heap beside the image's. */
 	private final int beside;
-	private int shown;
+	/** The planes the whole read fills, from their allocation to its end; null where the stack has the plane. */
+	private Object[] dest;
 	/** The image could not be shown while it was read: that is tried again afterwards. */
 	private boolean showAgain;
 	/** The image could not get its virtual stack, as its plane could not be read. */
 	private volatile boolean turnsLater;
 	/** Ends the whole read when the image is closed. */
-	private final StopFlag stop = new StopFlag();
+	private final StopFlag stop = new StopFlag(new StopFlag.Taker() {
+		@Override
+		public void planes(Object[] planes, boolean allocated) {
+			fills(planes, allocated);
+		}
+
+		@Override
+		public boolean has(int i) {
+			return leavesOut(i);
+		}
+	});
 	/** The plane asked for last, the step to it, and how many such steps there were in a row. */
 	private int last = 1, lastStep, travelled;
 	/** The image, once it is shown, and the name of its file. */
@@ -130,8 +144,8 @@ final class Opening implements ProgressEstimator.Follower {
 	static Opening begin(int width, int height, long planes, long planeBytes, Supplier<ParallelVirtualStack> source) {
 		if (planes < 2 || planes * planeBytes < least) return null;
 		long each = HeapFit.needed(1, planeBytes);
-		// (every plane, if there is room, and beside the last of them what the reader
-		// keeps at least: two blocks of up to 8 channels, and slice 1's)
+		// (what the reader keeps, at least two blocks of up to 8 channels and slice 1's,
+		// and arrays of the whole read's that were given up and are not collected yet)
 		int beside = (int) Math.min(planes + 17, HeapFit.eighth() / each);
 		HeapFit.Claim heap = HeapFit.claim(planes, planeBytes, beside * each);
 		if (heap == null) return null;
@@ -202,6 +216,9 @@ final class Opening implements ProgressEstimator.Follower {
 			return true;
 		}
 		finally {
+			synchronized (this) {
+				dest = null;
+			}
 			heap.release();
 		}
 	}
@@ -238,9 +255,26 @@ final class Opening implements ProgressEstimator.Follower {
 
 	// --- The end of the read ---
 
+	/** The whole read allocates its planes, or has: from now on it leaves out those the stack has. */
+	private synchronized void fills(Object[] planes, boolean allocated) {
+		if (state != State.READ || planes.length != stack.getSize()) return;
+		dest = planes;
+		if (!allocated) return;
+		// (made by a core that looked before the stack had the plane)
+		for (int n = 2; n <= planes.length; n++)
+			if (stack.at(n) != null) planes[n - 1] = null;
+	}
+
+	/** Whether the whole read leaves out plane i (0-based). Not the first, by which HeapFit knows its planes. */
+	synchronized boolean leavesOut(int i) {
+		return dest != null && i > 0 && stack.at(i + 1) != null;
+	}
+
 	/** Puts the planes read into the stack, but where one is already. */
 	private synchronized void whole(Object[] planes) {
 		if (state != State.READ) return;
+		for (int n = 1; n <= planes.length; n++)
+			if (stack.at(n) == null && planes[n - 1] == null) throw new IllegalStateException("Plane " + n + " of " + name + " was not read");
 		for (int n = 1; n <= planes.length; n++)
 			if (stack.at(n) == null) stack.put(planes[n - 1], n);
 		state = State.WHOLE;
@@ -378,11 +412,7 @@ final class Opening implements ProgressEstimator.Follower {
 			if (state == State.ENDED) throw cancelled();
 			source = early;
 			alone = state != State.READ;
-			block = state == State.VIRTUAL ? ParallelVirtualStack.BLOCK_PLANES : Math.max(alone ? 1 : 0, block(n));
-		}
-		if (block == 0) {
-			awaitWhole();
-			return plane(n);
+			block = state == State.VIRTUAL ? ParallelVirtualStack.BLOCK_PLANES : block(n);
 		}
 		Runnable test = beforePlane;
 		if (test != null) test.run();
@@ -407,7 +437,7 @@ final class Opening implements ProgressEstimator.Follower {
 			if (there != null) return there;
 			if (state == State.ENDED) throw cancelled();
 			stack.put(p, n);
-			shown++;
+			if (dest != null && n > 1) dest[n - 1] = null;
 			if (turnsLater) {
 				turnsLater = false;
 				EventQueue.invokeLater(turning(image));
@@ -420,8 +450,8 @@ final class Opening implements ProgressEstimator.Follower {
 	 * The planes to read at once for plane n: few after a jump, as they slow
 	 * the whole read, more while the user travels (a plane seen before is there,
 	 * and not asked for here: going back and forth is no travel), and fewer of
-	 * large planes, as the user waits for their bytes. 0 once the heap for them
-	 * is used up.
+	 * large planes, as the user waits for their bytes, or where the heap has room
+	 * for few.
 	 */
 	private int block(int n) {
 		int step = n - last;
@@ -430,7 +460,7 @@ final class Opening implements ProgressEstimator.Follower {
 		lastStep = step;
 		int grown = travelled < 8 ? 1 : travelled < 16 ? 2 : 4;
 		long planes = Math.max(1, Math.min(4 * grown, (64L << 20) * grown / planeBytes));
-		return (int) Math.min(planes, early.blockWithin(beside - shown - 1));
+		return (int) Math.max(1, Math.min(planes, early.blockWithin(beside - 2)));
 	}
 
 	/** Whether imp, whose steps these are, still needs its planes read: it has this stack, and not all of it yet. */
@@ -1070,6 +1100,10 @@ final class Opening implements ProgressEstimator.Follower {
 	 * Whoever locks the image or asks where it is waits for the steps that are to
 	 * come by then, unless a command has the image, for whose end they wait
 	 * themselves; and but for who made the last step, and goes on with its slice.
+	 * <p>
+	 * What is left: as ImageJ plays the image, a few in a thousand single movements of
+	 * a slider are lost, when the player's step comes just then; in ImageJ alone too,
+	 * but more rarely.
 	 */
 	static final class Steps implements Runnable {
 		private final ImagePlus imp;

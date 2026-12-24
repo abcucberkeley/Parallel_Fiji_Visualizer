@@ -10,7 +10,8 @@
 // closed (StopFlag.java): an int in a direct buffer that Java's thread has for
 // the reads it makes. A read asks for it once, when it begins, and looks at it
 // between its pieces. The reference to the buffer that asking gives lives until
-// the JNI function returns, and with it the int.
+// the JNI function returns, and with it the int. A second int says whether
+// planes of the read may be left out, as Java has them already.
 //
 // Header-only and free of upstream headers, like jni_marshal.h.
 
@@ -18,6 +19,7 @@ namespace pfv {
 
 class StopFlag {
 	int32_t* flag; // 0; 1 once it is raised; for tests -n: raised at the nth look
+	bool taker = false;
 
 	bool countsDown() const {
 		const int32_t before = __atomic_fetch_add(flag, 1, __ATOMIC_RELAXED);
@@ -38,8 +40,12 @@ public:
 		// (the heap may be full: the read then goes on to its end)
 		if (env->ExceptionCheck()) env->ExceptionClear();
 		else if (buffer != nullptr) flag = (int32_t*)env->GetDirectBufferAddress(buffer);
+		taker = flag != nullptr && flag[1] != 0;
 		if (cls != nullptr) env->DeleteLocalRef(cls);
 	}
+
+	// Whether a plane of Java's that is null is to be left out, not an error
+	bool leavesOut() const { return taker; }
 
 	// By any thread
 	bool isRaised() const {

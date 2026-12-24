@@ -19,6 +19,7 @@ import java.awt.Color;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.PrintStream;
+import java.lang.ref.WeakReference;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
@@ -87,7 +88,9 @@ public class OpeningTest {
 	}
 
 	@After
-	public void asOutsideTests() {
+	public void asOutsideTests() throws Exception {
+		// (an image of this test must not be shown by the next one's showsForTests)
+		HeldOpening.settle();
 		HeldOpening.asOutsideTests();
 	}
 
@@ -1136,7 +1139,7 @@ public class OpeningTest {
 		}));
 	}
 
-	/** Once the heap for the planes shown early is used up, a step waits for the whole read. */
+	/** With room for nine planes of twelve beside the image's: every one can be seen while the read is held. */
 	@Test
 	public void noMoreRoom() throws Exception {
 		TiffImage tiff = TiffImage.open(path);
@@ -1147,19 +1150,161 @@ public class OpeningTest {
 		Opening.beforePlane = early::incrementAndGet;
 		Opening o = Opening.begin(60, 50, 12, each, () -> new ParallelVirtualStack(tiff));
 		assertNotNull(o);
-		List<Future<?>> steps = new ArrayList<Future<?>>();
 		Opening.showsForTests = i -> { };
 		assertTrue(o.open(() -> Opening.image("full", o.stack), () -> {
-			for (int n = 2; n <= 12; n++) {
-				int at = n;
-				Future<?> step = later(() -> (int) ((short[]) o.stack.getPixels(at))[0]);
-				if (within(step, 1000) == WAITS) steps.add(step);
-			}
+			for (int n = 2; n <= 12; n++) assertEquals(n - 1, within(plane(o, n), 5000));
 			return tiff.read(0, 12);
 		}, "full"));
-		assertTrue("read early: " + early, early.get() >= 4 && early.get() <= 9);
-		assertEquals(12 - early.get(), steps.size());
-		for (int k = 0; k < steps.size(); k++) assertEquals(early.get() + k, within(steps.get(k), 5000));
+		assertEquals("read early", 12, early.get());
+		for (int n = 1; n <= 12; n++) assertEquals(n - 1, within(plane(o, n), 5000));
+	}
+
+	/** Plane n's first pixel, by a script. */
+	private static Future<Integer> plane(Opening o, int n) {
+		return later(() -> (int) ((short[]) o.stack.getPixels(n))[0]);
+	}
+
+	/** Two images opened at once count each other's heap. */
+	@Test
+	public void twoAtOnce() throws Exception {
+		TiffImage tiff = TiffImage.open(path);
+		long each = 8L << 20;
+		HeapFit.collect();
+		HeapFit.heapForTests = HeapFit.held() + HeapFit.tracked() + 80 * HeapFit.needed(1, each);
+		Opening.least = 1;
+		Opening.showsForTests = i -> { };
+		Opening first = Opening.begin(60, 50, PLANES, each, () -> new ParallelVirtualStack(tiff));
+		assertNotNull(first);
+		assertTrue(first.open(() -> Opening.image("first", first.stack), () -> {
+			assertNull("no room for a second", Opening.begin(60, 50, PLANES, each, () -> new ParallelVirtualStack(tiff)));
+			Object[] planes = tiff.read(0, PLANES);
+			assertNull("no room for a second", Opening.begin(60, 50, PLANES, each, () -> new ParallelVirtualStack(tiff)));
+			return planes;
+		}, "first"));
+		assertEquals(0, HeapFit.claimed());
+	}
+
+	/**
+	 * Planes seen before the whole read's are allocated, meanwhile, once they
+	 * are, and between two parts of the read: each is there once, never the
+	 * whole read's too, and none is missing; the whole read's first stays. What
+	 * a script changes in one stays.
+	 */
+	@Test
+	public void eachPlaneOnce() throws Exception {
+		TiffImage tiff = TiffImage.open(path);
+		ParallelReadNative r = new ParallelReadNative();
+		Opening.least = 1;
+		Opening.showsForTests = i -> { };
+		Opening o = Opening.begin(60, 50, PLANES, 6000, () -> new ParallelVirtualStack(tiff));
+		assertNotNull(o);
+		AtomicInteger made = new AtomicInteger();
+		short[][][] whole = { null };
+		assertTrue(o.open(() -> Opening.image("once", o.stack), () -> {
+			steps(o, 2, 7);
+			// While about the 18th plane is made, the 8th to 28th are seen, so that one too
+			// (the small reader's planes come here as well, from other threads)
+			HeapFit.allocatedForTests = new ArrayList<WeakReference<Object>>() {
+				private static final long serialVersionUID = 1L;
+
+				@Override
+				public boolean add(WeakReference<Object> plane) {
+					if (made.incrementAndGet() == 12) steps(o, 8, 28);
+					return true;
+				}
+			};
+			try {
+				whole[0] = HeapFit.shortPlanes(PLANES, 3000);
+			}
+			finally {
+				HeapFit.allocatedForTests = null;
+			}
+			once(o, whole[0], 28);
+			steps(o, 29, 30);
+			once(o, whole[0], 30);
+			r.parallelReadTiffUINT16(path, r.getTiffInfo(path), 0, 30, Arrays.copyOf(whole[0], 30));
+			steps(o, 31, 34);
+			once(o, whole[0], 34);
+			for (int n : new int[] { 3, 9, 20, 33 }) ((short[]) o.stack.getPixels(n))[5] = -7;
+			r.parallelReadTiffUINT16(path, r.getTiffInfo(path), 30, PLANES, Arrays.copyOfRange(whole[0], 30, PLANES));
+			once(o, whole[0], 34);
+			return whole[0];
+		}, "once"));
+		ImageStack expected = today(path).getStack();
+		for (int n : new int[] { 3, 9, 20, 33 }) ((short[]) expected.getPixels(n))[5] = -7;
+		for (int n = 1; n <= PLANES; n++) {
+			Object p = o.stack.getPixels(n);
+			assertTrue("plane " + n, Arrays.equals((short[]) expected.getPixels(n), (short[]) p));
+			if (n > 34) assertSame("the whole read's", whole[0][n - 1], p);
+			else if (n > 1) assertNull("plane " + n + " twice", whole[0][n - 1]);
+		}
+	}
+
+	private static void steps(Opening o, int first, int last) {
+		for (int n = first; n <= last; n++) assertEquals(n - 1, within(plane(o, n), 5000));
+	}
+
+	/** Planes up to seen are the stack's, the first beside the whole read's own, by which HeapFit knows the allocation; the others only the whole read's. */
+	private static void once(Opening o, Object[] whole, int seen) {
+		assertNotNull("the whole read's first plane", whole[0]);
+		for (int n = 2; n <= PLANES; n++) {
+			assertEquals("plane " + n, n <= seen, o.leavesOut(n - 1));
+			assertEquals("plane " + n + " of the whole read's", n <= seen, whole[n - 1] == null);
+		}
+	}
+
+	/** Who holds the opening's lock never sees a plane in both places or in none. */
+	@Test
+	public void inOnePlaceAtAnyTime() throws Exception {
+		int planes = 3000;
+		TiffImage tiff = TiffImage.open(HeldOpening.write(tmp.newFolder(), "ij", 1, planes, 8, 8));
+		Opening.least = 1;
+		Opening.showsForTests = i -> { };
+		Opening o = Opening.begin(8, 8, planes, 128, () -> new ParallelVirtualStack(tiff));
+		assertNotNull(o);
+		AtomicInteger at = new AtomicInteger(2), wrong = new AtomicInteger();
+		assertTrue(o.open(() -> Opening.image("places", o.stack), () -> {
+			Object[] whole = tiff.read(0, planes);
+			List<Future<?>> look = new ArrayList<Future<?>>();
+			for (int k = 0; k < 2; k++) look.add(later(() -> {
+				for (int n; (n = at.get()) <= planes;)
+					synchronized (o) {
+						if (o.leavesOut(n - 1) != (whole[n - 1] == null)) wrong.incrementAndGet();
+					}
+				return null;
+			}));
+			while (at.get() <= planes) {
+				o.stack.getPixels(at.get());
+				at.incrementAndGet();
+			}
+			for (Future<?> l : look) assertNull(within(l, 5000));
+			return whole;
+		}, "places"));
+		assertEquals(0, wrong.get());
+	}
+
+	/** A plane that neither read has is never shown: the opening fails, and says so. */
+	@Test
+	public void aPlaneThatIsMissing() throws Exception {
+		TiffImage tiff = TiffImage.open(path);
+		Opening.least = 1;
+		Opening.showsForTests = i -> { };
+		Opening o = Opening.begin(60, 50, PLANES, 6000, () -> new ParallelVirtualStack(tiff));
+		assertNotNull(o);
+		Object said = null;
+		try {
+			o.open(() -> Opening.image("missing", o.stack), () -> {
+				Object[] planes = tiff.read(0, PLANES);
+				planes[20] = null;
+				return planes;
+			}, "missing");
+		}
+		catch (IllegalStateException e) {
+			said = e.getMessage();
+		}
+		assertEquals("Plane 21 of missing was not read", said);
+		assertEquals(CANCELLED, within(plane(o, 30), 5000));
+		assertEquals(0, HeapFit.claimed());
 	}
 
 	/** In a JVM whose heap the image nearly fills: with planes shown early all the time it does not run dry. */

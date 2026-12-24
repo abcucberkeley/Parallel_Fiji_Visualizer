@@ -728,6 +728,9 @@ public final class HeapFit {
 	 * or the reserve gone (the JVM freed it for a thread whose allocation would
 	 * have failed), stops the others as well. When it stops, every plane made
 	 * is dropped, for the next collection to give back to the rest of Fiji.
+	 * <p>
+	 * Planes that the thread's StopFlag leaves out are not made: their places
+	 * are null (never the first's, by which the allocation is known).
 	 *
 	 * @throws DoesNotFit when the heap ran short, or the thread's StopFlag was
 	 * raised: no plane is held any more
@@ -758,6 +761,7 @@ public final class HeapFit {
 		final AtomicInteger lookAt = new AtomicInteger();
 		final AtomicBoolean ranShort = new AtomicBoolean();
 		final StopFlag stop = StopFlag.current();
+		if (stop != null) stop.planes(p, false);
 		final int[] collections = { 0 };
 		final Object wall = new Object();
 		Runnable work = () -> {
@@ -780,14 +784,14 @@ public final class HeapFit {
 							if (!ranShort.get()) {
 								at = Math.min(n, next.get());
 								room = room(unseenBefore[0] + unseenEach * at);
-								goOn = room >= how.margin + want;
+								goOn = room >= how.margin + want - leftOut(stop, at, Math.min(n, at + run)) * how.perPlane;
 								if (!goOn && collections[0] < 2) {
 									collections[0]++;
 									collect();
 									unseenBefore[0] = unseen();
 									at = Math.min(n, next.get());
 									room = room(unseenBefore[0] + unseenEach * at);
-									goOn = room >= how.margin + (n - at) * how.perPlane;
+									goOn = room >= how.margin + (n - at - leftOut(stop, at, n)) * how.perPlane;
 								}
 							}
 						}
@@ -811,6 +815,7 @@ public final class HeapFit {
 							ranShort(p, ranShort, canary);
 							break;
 						}
+						if (stop != null && stop.leavesOut(i)) continue;
 						if (failAt >= 0 && started.getAndIncrement() == failAt) {
 							failAtForTests = -1;
 							throw new OutOfMemoryError("failed for tests");
@@ -830,7 +835,7 @@ public final class HeapFit {
 			// With the heap full, Java can drop a core's work without running its
 			// catch ("failed reallocation of scalar replaced objects"): its planes are missing
 			for (int i = 0; i < n && !ranShort.get(); i++)
-				if (p[i] == null) ranShort(p, ranShort, canary);
+				if (p[i] == null && !(stop != null && stop.leavesOut(i))) ranShort(p, ranShort, canary);
 		}
 		catch (OutOfMemoryError e) {
 			ranShort(p, ranShort, canary);
@@ -850,7 +855,16 @@ public final class HeapFit {
 				if (c != null) c.bytes -= Math.min(c.bytes, need);
 			}
 		}
+		if (stop != null) stop.planes(p, true);
 		return p;
+	}
+
+	/** How many of the planes from (0-based) up to to the read leaves out. */
+	private static int leftOut(StopFlag stop, int from, int to) {
+		int left = 0;
+		for (int i = from; stop != null && i < to; i++)
+			if (stop.leavesOut(i)) left++;
+		return left;
 	}
 
 	/** Work given to a thread of the common pool, which need never begin it. */
