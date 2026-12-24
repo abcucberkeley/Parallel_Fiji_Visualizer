@@ -99,6 +99,7 @@ public class EarlyFolderTest {
 	@After
 	public void asOutsideTests() throws Exception {
 		System.setOut(out);
+		if (window != null) FailedStepTest.end(window);
 		HeapFit.allocatedForTests = null;
 		TiffImage.looked = null;
 		FolderPlanes.readsForTests = null;

@@ -5,10 +5,12 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.junit.Assume.assumeTrue;
 
+import java.awt.EventQueue;
 import java.awt.GraphicsEnvironment;
 import java.awt.datatransfer.DataFlavor;
 import java.awt.datatransfer.Transferable;
@@ -847,6 +849,51 @@ public class DroppedTest {
 		}
 		assertTrue("virtual: " + virtual[0], virtual[0] > n / 2);
 		assertEquals("virtual", virtual[0], virtual[1], 1);
+	}
+
+	/** Images shown while a macro runs in batch mode are held by nothing once they are closed: neither ImageJ nor the plugin keeps them for the threads that showed them. */
+	@Test
+	public void imagesShownInBatchModeCanBeCollected() throws Exception {
+		List<File> files = tiffs("kept", 5);
+		// (together, and one alone)
+		for (List<File> drop : Arrays.asList(files, files.subList(0, 1))) {
+			List<WeakReference<ImagePlus>> images = weakly(drop);
+			assertEquals(lines().toString(), drop.size(), images.size());
+			for (int k = 0; k < 200 && !areCollected(images); k++) {
+				System.gc();
+				Thread.sleep(10);
+			}
+			assertTrue("images still held, of the drop of " + drop, areCollected(images));
+		}
+	}
+
+	/** The images of a drop, closed as the macro ends. */
+	private static List<WeakReference<ImagePlus>> weakly(List<File> files) throws Exception {
+		List<WeakReference<ImagePlus>> images = new ArrayList<WeakReference<ImagePlus>>();
+		for (ImagePlus imp : dropped(files)) images.add(new WeakReference<ImagePlus>(imp));
+		WindowManager.setTempCurrentImage(null);
+		return images;
+	}
+
+	private static boolean areCollected(List<WeakReference<ImagePlus>> images) {
+		for (WeakReference<ImagePlus> imp : images) if (imp.get() != null) return false;
+		return true;
+	}
+
+	/** The event thread's current image, as of a command that waits for its dialog there, is the same after a task of the plugin has run in between. */
+	@Test
+	public void theEventThreadKeepsItsCurrentImage() throws Exception {
+		ImagePlus imp = IJ.createImage("a command's", "16-bit ramp", W, H, 1);
+		ImagePlus[] after = new ImagePlus[1];
+		AtomicBoolean ran = new AtomicBoolean();
+		EventQueue.invokeAndWait(() -> {
+			WindowManager.setTempCurrentImage(imp);
+			Background.reported(() -> ran.set(true)).run();
+			after[0] = WindowManager.getTempCurrentImage();
+			WindowManager.setTempCurrentImage(null);
+		});
+		assertTrue(ran.get());
+		assertSame(imp, after[0]);
 	}
 
 	/** What fails while the plugin opens something else does not keep the files after it from being tried, nor does a file whose size cannot be told. */

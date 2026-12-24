@@ -26,6 +26,7 @@ import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.util.Hashtable;
 import java.util.List;
+import java.util.Map;
 import java.util.Vector;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -189,9 +190,13 @@ public class FailedStepTest {
 		synchronized (window) {
 			window.notify();
 		}
-		((Thread) field(StackWindow.class, "thread").get(window)).join(5000);
+		Thread slider = (Thread) field(StackWindow.class, "thread").get(window);
+		slider.join(5000);
+		assertFalse("the window's thread goes on", slider.isAlive());
 		windows().clear();
 		WindowManager.setTempCurrentImage(null);
+		// (windowOf may have run on another thread, as the event thread, for which ImageJ would keep the image)
+		((Map<?, ?>) field(WindowManager.class, "tempImageTable").get(null)).values().removeIf(imp -> imp == window.getImagePlus());
 	}
 
 	/** The window's drawing, for which there is no display. */
