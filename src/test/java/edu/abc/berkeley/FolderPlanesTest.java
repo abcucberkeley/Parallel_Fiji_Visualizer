@@ -454,7 +454,7 @@ public class FolderPlanesTest {
 	private static ParallelVirtualStack noting(File dir, List<Integer> reads) {
 		String[] names = dir.list();
 		Arrays.sort(names);
-		FolderPlanes planes = FolderPlanes.of(dir.getPath(), names, names, null, null, 16);
+		FolderPlanes planes = FolderPlanes.of(dir.getPath(), names, names, null, null, 16, false);
 		assertNotNull(planes);
 		ParallelVirtualStack stack = new ParallelVirtualStack(planes) {
 			@Override
@@ -564,10 +564,10 @@ public class FolderPlanesTest {
 	public void nothingToShowIsNoFolderOfPlanes() throws Exception {
 		File dir = folder("none", 3, 1, true);
 		String[] names = { "f00.tif", "f01.tif", "f02.tif" };
-		assertNotNull(FolderPlanes.of(dir.getPath(), names, names, null, null, 16));
-		assertNull("no files", FolderPlanes.of(dir.getPath(), new String[0], names, null, null, 16));
-		assertNull("shown as another type", FolderPlanes.of(dir.getPath(), names, names, null, null, 32));
-		assertNull("no TIFF", FolderPlanes.of(dir.getPath(), new String[] { "f00.tif", "f01.png" }, names, null, null, 16));
-		assertNull("not there", FolderPlanes.of(dir.getPath(), new String[] { "f00.tif", "f07.tif" }, names, null, null, 16));
+		assertNotNull(FolderPlanes.of(dir.getPath(), names, names, null, null, 16, false));
+		assertNull("no files", FolderPlanes.of(dir.getPath(), new String[0], names, null, null, 16, false));
+		assertNull("shown as another type", FolderPlanes.of(dir.getPath(), names, names, null, null, 32, false));
+		assertNull("no TIFF", FolderPlanes.of(dir.getPath(), new String[] { "f00.tif", "f01.png" }, names, null, null, 16, false));
+		assertNull("not there", FolderPlanes.of(dir.getPath(), new String[] { "f00.tif", "f07.tif" }, names, null, null, 16, false));
 	}
 }

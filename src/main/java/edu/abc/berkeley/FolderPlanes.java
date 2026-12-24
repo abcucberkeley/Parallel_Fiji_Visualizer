@@ -3,8 +3,10 @@ package edu.abc.berkeley;
 import java.io.File;
 import java.util.Arrays;
 import java.util.function.IntConsumer;
+import java.util.function.Supplier;
 
 import ij.ImagePlus;
+import ij.ImageStack;
 import ij.io.FileInfo;
 
 /**
@@ -107,15 +109,18 @@ public final class FolderPlanes {
 	private final String[] labels;
 	/** The folder's plane (0-based) each file begins at, and at the end the number of planes. */
 	private final int[] from;
+	/** What the Log is to say of each file it was given, if anything. */
+	private final String[] lines;
 	private ImagePlus first;
 
-	private FolderPlanes(String directory, Source[] files, String[] names, String[] labels, int[] from, SeriesLayout layout, ImagePlus first) {
+	private FolderPlanes(String directory, Source[] files, String[] names, String[] labels, int[] from, String[] lines, SeriesLayout layout, ImagePlus first) {
 		this.title = new File(directory).getName();
 		this.directory = directory.endsWith(File.separator) || directory.endsWith("/") ? directory : directory + File.separator;
 		this.files = files;
 		this.names = names;
 		this.labels = labels;
 		this.from = from;
+		this.lines = lines;
 		this.first = first;
 		width = files[0].width();
 		height = files[0].height();
@@ -134,42 +139,62 @@ public final class FolderPlanes {
 	/**
 	 * The files of the folder, in this order, or null if they are not such as
 	 * can be shown so: not all TIFFs of one size whose planes ImageJ shows with
-	 * bits bits, one that cannot be opened as one, a DICOM series, which ImageJ
-	 * sorts by its tags, or a first file with an overlay (ImageJ's virtual
-	 * stack shows each file's). described is one of them that has been
-	 * described already, or null.
+	 * bits bits, one that cannot be opened as one, or a DICOM series, which
+	 * ImageJ sorts by its tags. described is one of them that has been
+	 * described already, or null. For a folder that would open into memory
+	 * otherwise (inMemory), files of another size than the first are left out,
+	 * with the line that the opener has for them (see say). Otherwise one whose
+	 * first file has an overlay is not shown so either: ImageJ's virtual stack
+	 * shows each file's.
 	 */
-	public static FolderPlanes of(String directory, String[] names, String[] labels, TiffImage described, SeriesLayout layout, int bits) {
+	public static FolderPlanes of(String directory, String[] names, String[] labels, TiffImage described, SeriesLayout layout, int bits, boolean inMemory) {
 		if (names.length == 0) return null;
 		for (String name : names)
 			if (!PRT.isTiff(name)) return null;
-		Source[] files = new Source[names.length];
-		int[] from = new int[names.length + 1];
+		final int count = names.length;
+		Source[] all = new Source[count];
+		boolean[] fits = new boolean[count];
+		int[] from = new int[count + 1];
 		ImagePlus first;
+		int n = 0;
 		try {
-			inTurns(names.length, DESCRIBED_AT_ONCE, 1, i -> {
+			inTurns(count, DESCRIBED_AT_ONCE, 1, i -> {
 				String path = directory + File.separator + names[i];
-				files[i] = new Tiff(described != null && described.path.equals(path) ? described : TiffImage.describe(path));
+				all[i] = new Tiff(described != null && described.path.equals(path) ? described : TiffImage.describe(path));
 			});
 			long planes = 0;
-			for (int i = 0; i < files.length; i++) {
-				if (files[i].width() != files[0].width() || files[i].height() != files[0].height() || files[i].bits() != bits) return null;
-				planes += files[i].planes();
+			for (int i = 0; i < count; i++) {
+				fits[i] = all[i].width() == all[0].width() && all[i].height() == all[0].height();
+				if (fits[i] ? all[i].bits() != bits : !inMemory) return null;
+				if (!fits[i]) continue;
+				planes += all[i].planes();
 				if (planes > Integer.MAX_VALUE - 8) return null;
-				from[i + 1] = (int) planes;
+				from[++n] = (int) planes;
 			}
-			first = files[0].virtual();
+			first = all[0].virtual();
 		}
 		catch (RuntimeException e) {
 			return null; // (opened as without this, which says what is wrong)
 		}
 		FileInfo info = first.getOriginalFileInfo();
-		if (String.valueOf(first.getProperty("Info")).contains("7FE0,0010") || info != null && info.overlay != null) return null;
-		for (Source f : files) {
-			String line = f.isShort();
-			if (line != null) FolderPrefetch.log(line);
+		if (String.valueOf(first.getProperty("Info")).contains("7FE0,0010")) return null;
+		if (!inMemory && info != null && info.overlay != null) return null;
+		Source[] files = new Source[n];
+		String[] named = new String[n], called = new String[n], lines = new String[count];
+		for (int i = 0, k = 0; i < count; i++) {
+			if (fits[i]) {
+				files[k] = all[i];
+				named[k] = names[i];
+				called[k++] = labels[i];
+			}
+			lines[i] = fits[i] ? all[i].isShort() : wrongSize(names[i], all[0].width(), all[0].height(), all[i].width(), all[i].height());
 		}
-		return new FolderPlanes(directory, files, names, labels, from, layout, first);
+		return new FolderPlanes(directory, files, named, called, Arrays.copyOf(from, n + 1), lines, layout, first);
+	}
+
+	/** The Log's line for a file of the folder that is left out. */
+	public static String wrongSize(String name, int width, int height, int itsWidth, int itsHeight) {
+		return name + ": wrong size; " + width + "x" + height + " expected, " + itsWidth + "x" + itsHeight + " found";
 	}
 
 	/** Does entry for each of n, on up to atOnce threads (this one is one of them) whose native reads use threads threads each. */
@@ -183,6 +208,52 @@ public final class FolderPlanes {
 		}
 		finally {
 			ParallelReadNative.limitThreads(before);
+		}
+	}
+
+	// --- Whether they fit in memory ---
+
+	/**
+	 * Whether that many files like the one described cannot be in memory
+	 * together, whatever is collected (see {@link HeapFit#exceeds}): a guess,
+	 * before all are described.
+	 */
+	public static boolean exceedMemory(TiffImage described, int files) {
+		return described != null && HeapFit.exceeds((long) files * described.planes(), described.bytesPerPlane());
+	}
+
+	/** Whether these planes cannot be in memory together, whatever is collected. */
+	public boolean exceedMemory() {
+		return HeapFit.exceeds(planes, files[0].bytesPerPlane());
+	}
+
+	/** Says in the Log which files, from this one on, end early or are left out. */
+	public void say(int file) {
+		for (int i = file; i < lines.length; i++)
+			if (lines[i] != null) FolderPrefetch.log(lines[i]);
+	}
+
+	/** Says in the Log that the folder opens as a virtual stack, and why: it does not fit, or memory ran short while it was read. */
+	public void sayVirtual(boolean ranShort) {
+		FolderPrefetch.log(HeapFit.virtualMessage(title, planes, files[0].bytesPerPlane(), ranShort));
+	}
+
+	/**
+	 * What describe gives once the heap has run short of the folder's planes,
+	 * which stack holds as far as they were read, or null if that is all there
+	 * is to show. The descriptions need a little memory too: if there is not
+	 * even that, the stack gives up its last planes.
+	 */
+	public static FolderPlanes afterShortage(ImageStack stack, Supplier<FolderPlanes> describe) {
+		for (int tries = 0; ; tries++) {
+			HeapFit.collect();
+			try {
+				return describe.get();
+			}
+			catch (OutOfMemoryError e) {
+				if (tries == 3 || stack == null) return null;
+				for (int n = stack.getSize() / 8; n >= 0; n--) stack.deleteLastSlice();
+			}
 		}
 	}
 

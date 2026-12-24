@@ -113,9 +113,9 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
 - So are 3 or more TIFFs and Zarrs dropped together (`Dropped`), from the first on; each is shown once read, in the
   order dropped unless one takes long. Those over 256 MB or 1/32 of the heap or much bigger than the others, and all
   under a global calibration, get a thread each.
-- An image that does not fit in Fiji's memory, or runs out of it while being read, opens as a virtual stack.
-- A folder opened with the dialog's virtual box is one too (`FolderPlanes`), if its files are TIFFs of one size and
-  type: 4, 8, then 16 planes a block. Else it is ImageJ's own `VirtualStack`.
+- An image that does not fit in Fiji's memory, or runs out of it then, opens as a virtual one.
+- So does a folder of TIFFs of one type (`FolderPlanes`: 4, 8, then 16 planes a block), always with the
+  virtual box. Other folders are cut short, with a Log line, and with the box are ImageJ's `VirtualStack`.
 - A virtual stack reads blocks along the axis its planes are asked for in (z, time, or channels shown together) and
   keeps the last ones: at most three of 16 planes (fewer for large planes), or, for channels shown together, two of
   up to 8 channels and slice 1's, within an eighth of the heap, if that is more.
@@ -189,7 +189,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 - A pass is `BUILD SUCCESS` (some tests skip elsewhere). Before a commit the suite passes with `-Pnative`.
   No linter or formatter: follow the surrounding code.
 - The suite needs no display; unset `DISPLAY` remotely (an unreachable X server fails tests).
-- Without `-Pnative` the tests that need the natives skip (on Linux 73 of 172); `-Dpfv.requireNatives=true` makes them fail instead.
+- Without `-Pnative` the tests that need the natives skip (on Linux 74 of 173); `-Dpfv.requireNatives=true` makes them fail instead.
 - CI checks the staged natives, zipped: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (the others: `tests.yml`).
 
