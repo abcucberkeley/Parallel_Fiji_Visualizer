@@ -47,6 +47,7 @@ import ij.WindowManager;
 import ij.gui.ImageWindow;
 import ij.gui.ScrollbarWithLabel;
 import ij.gui.StackWindow;
+import ij.macro.Interpreter;
 import ij.plugin.Duplicator;
 import ij.plugin.ZProjector;
 
@@ -110,6 +111,11 @@ public class FailedStepTest {
 		Hashtable<String, String> table = new Hashtable<String, String>();
 		table.put("Next Slice [>]", "ij.plugin.Animator(\"next\")");
 		table.put("Previous Slice [<]", "ij.plugin.Animator(\"previous\")");
+		table.put("Start Animation [\\]", "ij.plugin.Animator(\"start\")");
+		// (as ImageJ's commands of these names work, without their dialogs, which need a display)
+		table.put("Set Slice...", Goes.class.getName() + "(\"slice\")");
+		table.put("Wait", Goes.class.getName() + "(\"wait\")");
+		table.put("Z Project...", Goes.class.getName() + "(\"project\")");
 		set(Menus.class, null, "pluginsTable", table);
 		return before;
 	}
@@ -463,6 +469,274 @@ public class FailedStepTest {
 		assertArrayEquals((short[]) new PRT(new File(dir, "f32.tif").getPath(), false).getImp().getProcessor().getPixels(), (short[]) imp.getProcessor().getPixels());
 		// Everyone else gets the error
 		assertFails("a script", "f20.tif" + gone, () -> imp.getStack().getProcessor(21));
+	}
+
+	private static volatile boolean waits, under;
+
+	/** Commands that a macro runs: one that goes to slice 21, one that reads every slice, and one that waits. */
+	public static class Goes implements ij.plugin.PlugIn {
+		@Override
+		public void run(String how) {
+			if (how.equals("wait")) {
+				under = true;
+				while (waits) IJ.wait(5);
+				under = false;
+				return;
+			}
+			ImagePlus imp = IJ.getImage();
+			if (how.equals("slice")) imp.setSlice(21);
+			else {
+				ij.plugin.ZProjector z = new ij.plugin.ZProjector(imp);
+				z.setMethod(ij.plugin.ZProjector.MAX_METHOD);
+				z.doProjection();
+			}
+		}
+	}
+
+	private static final String GONE = " cannot be read any more: since it was opened it was moved, renamed or deleted, or its disk cannot be reached";
+
+	/** 40 files of one slice as a virtual stack in a window, f20.tif (slice 21) gone. */
+	private ImagePlus withoutTheTwentyFirst(String name) throws Exception {
+		File dir = tmp.newFolder(name);
+		for (int i = 0; i < 40; i++) TiffFixture.write(new File(dir, String.format("f%02d.tif", i)), W, H, 1, 1, true);
+		ImagePlus imp = ij.plugin.ParallelFolderOpener.open(dir.getPath(), "virtual", null);
+		((ParallelVirtualStack) imp.getStack()).setReadAhead(false);
+		show(imp);
+		assertTrue(new File(dir, "f20.tif").delete());
+		return imp;
+	}
+
+	private void assertEmpty(String what, ImagePlus imp) {
+		assertEquals(what, 21, imp.getCurrentSlice());
+		assertEquals(what, 0, ((short[]) imp.getProcessor().getPixels())[W * (H - 1)]);
+		assertTrue(what + ": " + said, said.toString().contains("f20.tif" + GONE + "\n \nThe window shows an empty plane"));
+		assertFalse(what + ": " + said, said.toString().contains("Exception"));
+		assertFalse("another file is named: " + said, said.toString().contains("f21.tif"));
+	}
+
+	/** The keys (the arrows run the same commands) and Play go on as the slider does. */
+	@Test
+	public void theKeysAndPlayOfAFolderGoOn() throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("keys");
+		drag('z', 20);
+		key(imp, true);
+		assertEmpty("the key >", imp);
+		key(imp, true);
+		assertEquals(22, imp.getCurrentSlice());
+		assertTrue(((short[]) imp.getProcessor().getPixels())[W * (H - 1)] != 0);
+		key(imp, false);
+		assertEmpty("the key <", imp);
+		drag('z', 17);
+		imp.getCalibration().fps = 200;
+		IJ.doCommand(imp, "Start Animation [\\]");
+		assertTrue("Play stopped at " + imp.getCurrentSlice() + ": " + said, until(() -> imp.getCurrentSlice() > 25));
+		window.setAnimate(false);
+		assertTrue(until(() -> {
+			for (Thread t : Thread.getAllStackTraces().keySet()) if (t.getName().contains("Start Animation")) return false;
+			return true;
+		}));
+		assertFalse(said.toString(), said.toString().contains("Exception"));
+	}
+
+	@Test
+	public void theWheelOverAFoldersHyperstackGoesOn() throws Exception {
+		File dir = tmp.newFolder("cameras");
+		for (int t = 0; t < 16; t++)
+			for (int c = 0; c < 2; c++) TiffFixture.write(new File(dir, String.format("scan_Cam%s_ch0_t%04d.tif", c == 0 ? "A" : "B", t)), W, H, 1, 1, true);
+		ImagePlus imp = ij.plugin.ParallelFolderOpener.open(dir.getPath(), "virtual", null);
+		assertArrayEquals(new int[] { W, H, 2, 1, 16 }, imp.getDimensions());
+		((ParallelVirtualStack) imp.getStack()).setReadAhead(false);
+		show(imp);
+		drag('t', 11);
+		assertTrue(new File(dir, "scan_CamB_ch0_t0011.tif").delete());
+		drag('t', 12);
+		assertEquals("camera A is there: " + said, 0, said.toString().split("cannot be read", -1).length - 1);
+		wheel(1);   // (to camera B)
+		assertEquals(2, imp.getChannel());
+		assertEquals(12, imp.getFrame());
+		assertEquals(0, ((short[]) imp.getProcessor().getPixels())[W * (H - 1)]);
+		assertTrue(said.toString(), said.toString().contains("scan_CamB_ch0_t0011.tif" + GONE + "\n \nThe window shows an empty plane"));
+		assertFalse(said.toString(), said.toString().contains("Exception"));
+	}
+
+	private Thread macro(ImagePlus imp, String macro) {
+		Thread t = new Thread(() -> {
+			WindowManager.setTempCurrentImage(imp);
+			new Interpreter().run(macro);
+		}, "macro");
+		t.start();
+		return t;
+	}
+
+	/** A macro whose command comes to the slice does not go on with the one before; one that does not come to it does, whatever the user's keys come to. */
+	@Test
+	public void macrosEndAtAFoldersGoneFile() throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("macros");
+		File on = new File(tmp.getRoot(), "went on.txt"), go = new File(tmp.getRoot(), "go.txt");
+		String then = " File.saveString(\"on\", \"" + on.getPath().replace('\\', '/') + "\");";
+		for (String step : new String[] { "run(\"Next Slice [>]\");", "run(\"Set Slice...\", \"slice=21\");", "run(\"Z Project...\", \"projection=[Max Intensity]\");", "setSlice(21);",
+			"function all() { for (i = 0; i < 9; i++) run(\"Next Slice [>]\"); } all();" }) {
+			drag('z', 20);
+			said.reset();
+			ended.clear();
+			Thread macro = macro(imp, step + then);
+			macro.join(20000);
+			assertFalse(step, macro.isAlive());
+			assertFalse(step + " went on: " + said, on.exists());
+			assertTrue(step + ": " + said + ended, (said.toString() + ended).contains("f20.tif" + GONE));
+			assertFalse(step + ": " + said, said.toString().contains("The window shows an empty plane"));
+		}
+		// Healthy slices, and a macro that waits while a key comes to the gone one
+		drag('z', 18);
+		Thread macro = macro(imp, "run(\"Next Slice [>]\"); setSlice(30); setSlice(20); while (!File.exists(\"" + go.getPath().replace('\\', '/') + "\")) wait(5);" + then);
+		assertTrue(until(() -> imp.getCurrentSlice() == 20 && Interpreter.getInstance() != null));
+		said.reset();
+		key(imp, true);
+		assertEmpty("the key", imp);
+		assertTrue("the key ended the macro", macro.isAlive());
+		Files.write(go.toPath(), new byte[1]);
+		macro.join(20000);
+		assertTrue("the macro did not go on: " + said + ended, on.exists());
+	}
+
+	/** Of two macros at once the one that comes to the slice ends, not the one started last. */
+	@Test
+	public void anotherMacroGoesOn() throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("two macros");
+		drag('z', 20);
+		String dir = tmp.getRoot().getPath().replace('\\', '/') + "/";
+		String until = "while (!File.exists(\"" + dir + "%s\")) wait(5); ", then = " File.saveString(\"on\", \"" + dir + "%s\");";
+		Thread first = macro(imp, String.format(until, "go1") + "run(\"Next Slice [>]\");" + String.format(then, "on1"));
+		assertTrue(until(() -> Interpreter.getInstance() != null));
+		Interpreter its = Interpreter.getInstance();
+		Thread last = macro(imp, String.format(until, "go2") + String.format(then, "on2"));
+		assertTrue(until(() -> Interpreter.getInstance() != its && Interpreter.getInstance() != null));
+		Files.write(new File(tmp.getRoot(), "go1").toPath(), new byte[1]);
+		first.join(20000);
+		assertFalse(first.isAlive());
+		assertFalse("the first went on: " + said, new File(tmp.getRoot(), "on1").exists());
+		assertTrue("the other ended", last.isAlive());
+		Files.write(new File(tmp.getRoot(), "go2").toPath(), new byte[1]);
+		last.join(20000);
+		assertTrue("the other did not go on: " + said + ended, new File(tmp.getRoot(), "on2").exists());
+	}
+
+	/** A plugin or script that runs the command gets ImageJ's exception of a canceled command; its own call of ImageJ's Animator, the plane's. */
+	@Test
+	public void pluginsEndAtAFoldersGoneFile() throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("plugins");
+		drag('z', 20);
+		boolean batch = Interpreter.batchMode;
+		Interpreter.batchMode = true;   // (ImageJ throws it only so, or with its window open)
+		try {
+			assertFails("IJ.run", ij.Macro.MACRO_CANCELED, () -> {
+				IJ.run(imp, "Next Slice [>]", "");
+				return null;
+			});
+			assertTrue(said.toString(), said.toString().contains("f20.tif" + GONE));
+			drag('z', 18);
+			IJ.run(imp, "Next Slice [>]", "");
+			assertEquals("the command after it", 19, imp.getCurrentSlice());
+			// Another thread's command is not canceled with it
+			drag('z', 20);
+			waits = true;
+			String[] end = { null };
+			Thread other = new Thread(() -> {
+				try {
+					IJ.run("Wait", "");
+					end[0] = "through";
+				}
+				catch (RuntimeException e) {
+					end[0] = e.toString();
+				}
+			}, "other");
+			other.start();
+			assertTrue(until(() -> under));
+			said.reset();
+			IJ.run(imp, "Next Slice [>]", "");
+			assertTrue(said.toString(), said.toString().contains("f20.tif" + GONE));
+			waits = false;
+			other.join(20000);
+			assertEquals("through", end[0]);
+		}
+		finally {
+			waits = false;
+			Interpreter.batchMode = batch;
+		}
+		drag('z', 20);
+		assertFails("Animator", "f20.tif" + GONE, () -> {
+			new ij.plugin.Animator().run("next");
+			return null;
+		});
+		assertFalse(said.toString(), said.toString().contains("The window shows an empty plane"));
+	}
+
+	/** The text in the empty plane names the file, and is seen in a window whose range is that of dim data. */
+	@Test
+	public void theEmptyPlaneNamesItsFile() throws Exception {
+		File dir = tmp.newFolder("names");
+		int w = 320, h = 40;
+		for (int i = 0; i < 6; i++) TiffFixture.write(new File(dir, "f" + i + ".tif"), w, h, 1, 1, true);
+		ImagePlus imp = ij.plugin.ParallelFolderOpener.open(dir.getPath(), "virtual", null);
+		((ParallelVirtualStack) imp.getStack()).setReadAhead(false);
+		show(imp);
+		imp.setDisplayRange(900, 4000);
+		assertTrue(new File(dir, "f4.tif").delete());
+		drag('z', 5);
+		short[] shown = (short[]) imp.getProcessor().getPixels();
+		for (String name : new String[] { "f4.tif", "f5.tif" }) {
+			ij.process.ShortProcessor ip = new ij.process.ShortProcessor(w, h);
+			ip.setMinAndMax(0, 65535);
+			ip.setFont(new java.awt.Font("Helvetica", java.awt.Font.PLAIN, 9));
+			ip.setAntialiasedText(true);
+			ip.setColor(java.awt.Color.white);
+			ip.drawString("Cannot be read: " + name, 9, 18);
+			assertEquals(name, name.equals("f4.tif"), java.util.Arrays.equals((short[]) ip.getPixels(), shown));
+		}
+		int brightest = 0;
+		for (short p : shown) brightest = Math.max(brightest, p & 0xffff);
+		assertTrue("brightest " + brightest, brightest > 4000);
+		drag('z', 4);
+		assertEquals("the range stays", 4000, imp.getDisplayRangeMax(), 0);
+
+		// 32-bit
+		dir = tmp.newFolder("names of floats");
+		for (int i = 0; i < 6; i++) new ij.io.FileSaver(new ImagePlus("f", new ij.process.FloatProcessor(w, h))).saveAsTiff(new File(dir, "f" + i + ".tif").getPath());
+		close();
+		listen();
+		imp = ij.plugin.ParallelFolderOpener.open(dir.getPath(), "virtual", null);
+		((ParallelVirtualStack) imp.getStack()).setReadAhead(false);
+		show(imp);
+		imp.setDisplayRange(0, 70000);
+		assertTrue(new File(dir, "f4.tif").delete());
+		drag('z', 5);
+		float most = 0;
+		for (float p : (float[]) imp.getProcessor().getPixels()) {
+			assertTrue("" + p, p >= 0 && p <= Float.MAX_VALUE);
+			most = Math.max(most, p);
+		}
+		assertTrue("brightest " + most, most > 70000);
+	}
+
+	/** Without memory for a folder's plane the window gets no empty one: the file is not damaged. */
+	@Test
+	public void aFoldersPlaneWithoutMemory() throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("memory");
+		HeapFit.allocatedForTests = new java.util.ArrayList<java.lang.ref.WeakReference<Object>>() {
+			@Override
+			public boolean add(java.lang.ref.WeakReference<Object> plane) {
+				throw new OutOfMemoryError("Java heap space");
+			}
+		};
+		try {
+			drag('z', 35);
+		}
+		finally {
+			HeapFit.allocatedForTests = null;
+		}
+		assertEquals(ended.toString(), 1, ended.size());
+		assertTrue(ended.toString(), ended.get(0) instanceof OutOfMemoryError);
+		assertTrue(said.toString(), said.toString().contains("Not enough memory to read the plane"));
 	}
 
 	/** The channel that the step does not ask for first cannot be read: CompositeImage asks for it. */

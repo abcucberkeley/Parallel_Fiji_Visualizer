@@ -616,17 +616,24 @@ public class ParallelVirtualStack extends VirtualStack {
 
 	/** Reads a plane that could not be read with those of its block, or says why it cannot be. */
 	private Object readAlone(int c, int z, int t) {
-		return readOnRequest(c, z, t, new Box(c, c + 1, z, z + 1, t, t + 1));
+		return readOnRequest(c, z, t, new Box(c, c + 1, z, z + 1, t, t + 1), true);
 	}
 
 	private Object readOnRequest(int c, int z, int t, Box b) {
+		return readOnRequest(c, z, t, b, false);
+	}
+
+	private Object readOnRequest(int c, int z, int t, Box b, boolean alone) {
 		cancelPlanned();
 		blockReads++;
 		boolean prompt = HeapFit.isPrompt();
 		for (;;) {
-			makeRoom(b.planes());   // the blocks dropped here become garbage before the read allocates
+			// The blocks dropped here become garbage before the read allocates. (For
+			// a plane that may fail again none is dropped before it was read)
+			if (!alone) makeRoom(b.planes());
 			try {
 				Block block = read(b, true);
+				if (alone) makeRoom(b.planes());
 				add(block);
 				Object pixels = block.plane(c, z, t);
 				return pixels != null ? pixels : readAlone(c, z, t);
@@ -1146,6 +1153,8 @@ public class ParallelVirtualStack extends VirtualStack {
 		int w = getWidth(), h = getHeight();
 		ImageProcessor ip = bitDepth == 8 ? new ByteProcessor(w, h) : bitDepth == 16 ? new ShortProcessor(w, h) : bitDepth == 24 ? new ColorProcessor(w, h) : new FloatProcessor(w, h);
 		if (bitDepth != 24) ip.setColorModel(getColorModel());
+		// (the text is as bright as the range allows, and the window has its own)
+		if (bitDepth == 16 || bitDepth == 32) ip.setMinAndMax(0, bitDepth == 16 ? 65535 : Float.MAX_VALUE);
 		label(ip, "Cannot be read: " + name, Color.white);
 		return ip;
 	}

@@ -88,7 +88,13 @@ public final class HeapFit {
 		// line that says memory ran short: where the heap is too full to load the
 		// formatter, Java gives it up for good, and every String.format after that
 		// fails with a NoClassDefFoundError. So it is loaded here, before an image is read
-		size(1500000000L);
+		// (if that fails, this class is not to be lost with it)
+		try {
+			size(1500000000L);
+		}
+		catch (OutOfMemoryError | LinkageError e) {
+			// (the heap is full already)
+		}
 	}
 
 	// For tests: the heap to decide by (negative: the JVM's maximum); the
