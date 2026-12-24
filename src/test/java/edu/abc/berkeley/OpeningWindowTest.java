@@ -216,7 +216,7 @@ public class OpeningWindowTest {
 			};
 			ImagePlus.addImageListener(changes);
 			Dropped.open(files);
-			FailedStepTest.until(() -> WindowManager.getImageCount() == before + 6);
+			check("composites opened", true, FailedStepTest.until(() -> WindowManager.getImageCount() == before + 6));
 			settle();
 			settle();
 			for (File f : files) {

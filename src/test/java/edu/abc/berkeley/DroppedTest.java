@@ -31,6 +31,7 @@ import java.util.Random;
 import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
@@ -864,16 +865,18 @@ public class DroppedTest {
 		};
 		try (FolderPrefetch p = FolderPrefetch.startDropped(paths, 4, 64L << 30)) {
 			assertFalse("before any is read", p.isReady());
+			AtomicBoolean early = new AtomicBoolean(true);
 			Thread later = new Thread(() -> {
 				for (long end = System.nanoTime() + 60_000_000_000L; p.submitted < 4 && System.nanoTime() < end;) Thread.yield();
-				assertFalse("while they are read", p.isReady());
+				early.set(p.isReady());
 				go.countDown();
 			});
 			later.start();
 			assertNotNull(p.take(p.next()));
 			later.join();
+			assertFalse("while they are read", early.get());
 			for (int k = 1; k < 4; k++) {
-				FailedStepTest.until(p::isReady);
+				assertTrue("once read, " + k, FailedStepTest.until(p::isReady));
 				assertNotNull(p.take(p.next()));
 			}
 			assertFalse("once all are taken", p.isReady());
