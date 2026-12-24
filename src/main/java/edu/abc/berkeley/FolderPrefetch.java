@@ -118,6 +118,8 @@ public final class FolderPrefetch implements AutoCloseable {
 	/** Files read at once, and how many of them at first and once the heap is nearly full. */
 	final int readers, few;
 	private final boolean macDisk;
+	/** The threads of a dropped file's read outside the readers (every core, or what OMP_NUM_THREADS says). */
+	private final int everyCore;
 	/** The cores of each reader. */
 	private volatile int threadsEach;
 	/** The files up to this one have been handed to the readers. */
@@ -132,6 +134,22 @@ public final class FolderPrefetch implements AutoCloseable {
 	private final Object arrival = new Object();
 	/** The files whose reader was lost (see {@link Reading}). */
 	int lost = 0;
+	/** What the dropped files left to take hold, and of the images taken their files and their heap. */
+	private long storedLeft, takenStored, takenHeap;
+	/** Whether the files have been asked for their images' sizes (see keepRoom). */
+	private boolean looked = false;
+	/** Of dropped files: which are opened (guarded by itself, as are views, kept and keeps). */
+	private final boolean[] isOpen;
+	/**
+	 * Of dropped files whose images do not all fit in memory: the heap each
+	 * takes as a virtual stack, and what is kept for those not opened (and of
+	 * the heap's part for new objects). Null while they seem to fit.
+	 */
+	private long[] views = null;
+	private HeapFit.Claim kept = null;
+	private long keeps = 0;
+	/** The planes such a stack may read at once. */
+	private volatile int viewPlanes = HeapFit.VIEW_PLANES;
 
 	/**
 	 * How long, in ms, the opener of dropped files waits for the next one in
@@ -278,7 +296,10 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * in the list's order), or returns null when one at a time is as fast (up
 	 * to two files, or big ones) or needed: while ImageJ has a global
 	 * calibration, an image of another one asks the user about it, and the
-	 * answer counts for the images after it.
+	 * answer counts for the images after it. Nor are they read ahead with
+	 * ImageJ's inverting lookup table: show() inverts the table, and the
+	 * calibration, which remembers whether it is inverted (for the optical
+	 * density), may exist by then, as the image has been asked for its stack.
 	 */
 	static FolderPrefetch startList(String[] paths) {
 		return startList(paths, Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory());
@@ -295,19 +316,45 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * big files, and ones much bigger than the others, which would keep a
 	 * reader's few cores for long (see {@link #biggest}), and Zarrs whose
 	 * metadata does not tell their size. Null when all are: also up to two
-	 * files, and as for a list while ImageJ has a global calibration.
+	 * files, and as for a list while ImageJ has a global calibration or
+	 * inverts lookup tables.
 	 */
 	static FolderPrefetch startDropped(String[] paths) {
 		return startDropped(paths, Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory());
 	}
 
 	static FolderPrefetch startDropped(String[] paths, int cores, long maxHeap) {
-		return start(paths, true, cores, maxHeap);
+		FolderPrefetch p = start(paths, true, cores, maxHeap);
+		if (p != null) p.keepRoom(Math.max(4, p.firstRatio()));
+		return p;
+	}
+
+	/** How many times its file the first image takes, as compressed ones take more; 0 if it does not tell. */
+	private double firstRatio() {
+		int i = 0;
+		while (!ours[i]) i++;
+		long[] image = imageSize(i);
+		return stored[i] > 0 ? (double) HeapFit.needed(image[0], image[1]) / stored[i] : 0;
+	}
+
+	/** The planes of the image at index i and the bytes of each; none of a file that cannot be opened, which says so when it is. */
+	private long[] imageSize(int i) {
+		try {
+			if (PRT.isTiff(paths[i])) {
+				TiffImage t = TiffImage.open(paths[i]);
+				return new long[] { t.planes(), t.bytesPerPlane() };
+			}
+			ZarrImage z = ZarrImage.open(new File(paths[i]));
+			return new long[] { z.depth() * z.channels() * z.frames(), z.width() * z.height() * (z.displayBits() / 8) };
+		}
+		catch (RuntimeException e) {
+			return new long[2];
+		}
 	}
 
 	/** For files each of which opens as an image of its own. */
 	private static FolderPrefetch start(String[] paths, boolean dropped, int cores, long maxHeap) {
-		if (paths.length < 3 || ImagePlus.getStaticGlobalCalibration() != null) return null;
+		if (paths.length < 3 || Prefs.useInvertingLut || ImagePlus.getStaticGlobalCalibration() != null) return null;
 		final boolean[] ours = new boolean[paths.length];
 		final long[] stored = new long[paths.length];
 		final boolean[] mac = new boolean[paths.length];
@@ -506,6 +553,9 @@ public final class FolderPrefetch implements AutoCloseable {
 		this.list = list;
 		this.dropped = dropped;
 		this.gone = new boolean[paths.length];
+		this.isOpen = new boolean[paths.length];
+		for (long bytes : stored) storedLeft += bytes;
+		this.everyCore = dropped ? ParallelReadNative.threadLimit() : 0;
 		this.rehearsal = rehearsal;
 		this.lines = new ArrayList<List<String>>(java.util.Collections.<List<String>>nCopies(paths.length, null));
 		this.stored = stored;
@@ -545,6 +595,11 @@ public final class FolderPrefetch implements AutoCloseable {
 		return ours[i];
 	}
 
+	/** Whether the dropped file at index i is opened here and has not been taken. */
+	boolean isLeft(int i) {
+		return ours[i] && !gone[i];
+	}
+
 	/**
 	 * The file at index i, opened (waiting for it if need be); also hands the
 	 * files after it to the readers, two per reader of the moment, and
@@ -570,8 +625,81 @@ public final class FolderPrefetch implements AutoCloseable {
 			long heap = HeapFit.heldBy(imp);
 			imageHeap = Math.max(imageHeap, heap);
 			held += heap;
+			if (dropped && heap > 0 && stored[i] > 0) {
+				takenStored += stored[i];
+				takenHeap += heap;
+			}
+		}
+		if (dropped) {
+			storedLeft -= stored[i];
+			if (takenStored > 0) keepRoom((double) takenHeap / takenStored);
 		}
 		return imp;
+	}
+
+	/**
+	 * Of dropped files, looks whether the images left all fit in memory if
+	 * they take ratio times their files. Where they may not, the files are
+	 * asked for their images' sizes (once), and if those do not fit, enough
+	 * heap is kept for each file not opened yet to open as a virtual stack at
+	 * least. The first images, which stay open, would else fill the heap and
+	 * leave the others not even a plane each. So as many open in memory as
+	 * leave that room, and the others as virtual stacks.
+	 */
+	private void keepRoom(double ratio) {
+		if (looked || ratio * storedLeft <= HeapFit.heap() - held) return;
+		looked = true;
+		final long[] planes = new long[paths.length], bytes = new long[paths.length];
+		lookUp(paths.length, i -> {
+			if (gone[i]) return;
+			long[] image = imageSize(i);
+			planes[i] = image[0];
+			bytes[i] = image[1];
+		});
+		long room = HeapFit.room(), images = 0, beside = 0;
+		for (int i = 0; i < paths.length; i++) {
+			if (planes[i] <= 0) continue;
+			images += HeapFit.needed(planes[i], bytes[i]);
+			beside = Math.max(beside, HeapFit.headroom(planes[i], bytes[i]));
+		}
+		if (images + beside <= room) return;
+		// Blocks as long as leave a quarter of the room to images in memory
+		long young = HeapFit.young();
+		room -= beside + young;
+		long[] each = new long[paths.length];
+		int n = HeapFit.VIEW_PLANES;
+		for (;; n /= 2) {
+			long all = 0;
+			for (int i = 0; i < paths.length; i++) all += each[i] = HeapFit.needed(Math.min(n, planes[i]), bytes[i]);
+			if (n == 1 || all <= room / 4 * 3) break;
+		}
+		synchronized (isOpen) {
+			viewPlanes = n;
+			views = each;
+			kept = HeapFit.keep();
+			keeps = young;
+			for (int i = 0; i < paths.length; i++)
+				if (ours[i] && !isOpen[i]) keeps += each[i];
+			kept.hold(keeps);
+		}
+	}
+
+	/** Notes that a dropped file is opened (or not any more), and holds what it takes of the heap itself. */
+	private void opened(int i, boolean now) {
+		synchronized (isOpen) {
+			if (isOpen[i] == now) return;
+			isOpen[i] = now;
+			if (views == null) return;
+			keeps += now ? -views[i] : views[i];
+			kept.hold(keeps);
+		}
+	}
+
+	/** Whether the dropped files' images do not all fit: some open as virtual stacks whatever the readers hold. */
+	private boolean tight() {
+		synchronized (isOpen) {
+			return views != null;
+		}
 	}
 
 	/**
@@ -618,7 +746,7 @@ public final class FolderPrefetch implements AutoCloseable {
 		Throwable failure = null;
 		try {
 			imp = f != null ? opened(i, f) : keepingLines(i);
-			shortOfMemory = isVirtual(imp);
+			shortOfMemory = isVirtual(imp) && !tight();
 		}
 		catch (OutOfMemoryError e) {
 			shortOfMemory = true;
@@ -646,7 +774,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			if (failure instanceof Error) throw (Error) failure;
 			if (failure != null) throw (RuntimeException) failure;
 		}
-		roomy = !isVirtual(imp);
+		roomy = !isVirtual(imp) || tight();
 		return imp;
 	}
 
@@ -667,6 +795,7 @@ public final class FolderPrefetch implements AutoCloseable {
 			if (f == null) continue;
 			any = true;
 			if (!pool.remove(f)) arrives(f);
+			if (dropped) opened(j, false);
 			lines.set(j, null);
 		}
 		submitted = Math.min(submitted, i + 1);
@@ -874,9 +1003,8 @@ public final class FolderPrefetch implements AutoCloseable {
 		// call on the same image, so the folder's display range is unchanged
 		if (imp != null) imp.getStack();
 		// A dropped image's window is made next. Drawing a big plane for it takes
-		// longer than making it, so the reader does that too (ImageJ inverts the
-		// color tables of 8-bit images first, if it is set to)
-		if (dropped && imp.getWidth() * (long) imp.getHeight() >= DRAWN && !Prefs.useInvertingLut) imp.getImage();
+		// longer than making it, so the reader does that too
+		if (dropped && imp.getWidth() * (long) imp.getHeight() >= DRAWN) imp.getImage();
 		return imp;
 	}
 
@@ -886,16 +1014,21 @@ public final class FolderPrefetch implements AutoCloseable {
 			WarmUp.read(paths[i]);
 			return null;
 		}
-		if (dropped && PRT.isTiff(paths[i])) {
+		if (!dropped) return PRT.isTiff(paths[i]) ? new PRT(paths[i], false, described).getImp() : new PRZ(paths[i], false).getImp();
+		HeapFit.BLOCK_PLANES.set(viewPlanes);
+		try {
+			if (!PRT.isTiff(paths[i])) return new PRZ(paths[i], false).getImp();
 			// A compressed file's size does not tell how big its image is: a reader
 			// opens one much bigger than those before it with every core, as if it
 			// had been dropped alone
 			TiffImage tiff = TiffImage.open(paths[i]);
-			if (Thread.currentThread() instanceof Reader && tiff.planeBytes() > Math.max(biggest(size, dropped), imageHeap)) ParallelReadNative.limitThreads(0);
+			if (Thread.currentThread() instanceof Reader && tiff.planeBytes() > Math.max(biggest(size, dropped), imageHeap)) ParallelReadNative.limitThreads(everyCore);
 			return new PRT(paths[i], false, tiff).getImp();
 		}
-		if (PRT.isTiff(paths[i])) return new PRT(paths[i], false, described).getImp();
-		return new PRZ(paths[i], false).getImp();
+		finally {
+			HeapFit.BLOCK_PLANES.remove();
+			opened(i, true);
+		}
 	}
 
 	/** The Log's lines of a file being opened on this thread, or null when they go to the Log at once. */
@@ -951,6 +1084,9 @@ public final class FolderPrefetch implements AutoCloseable {
 	@Override
 	public void close() {
 		pool.shutdownNow();
+		synchronized (isOpen) {
+			if (kept != null) kept.release();
+		}
 		for (int i = 0; i < pending.size(); i++) {
 			Reading f = pending.get(i);
 			if (f != null) f.cancel(false);

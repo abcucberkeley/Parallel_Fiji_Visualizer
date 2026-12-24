@@ -77,9 +77,13 @@ one being opened; the images are the same, in the same order.
 Drop several TIFF files and Zarr folders together to open each as an image of
 its own. From three on they are read a few at a time too, and each appears as
 soon as it is read: in the order they were dropped, except that one that takes
-long does not hold up the others. Big ones (more than 256 MB, or than 1/32 of
-Fiji's memory) are all read at once. A file that cannot be opened does not keep
-the others from opening.
+long does not hold up the others. Read all at once are files of more than
+256 MB, or much bigger than the others, folders that hold several Zarr arrays
+(OME-Zarr), and all files if they are typically more than 1/32 of Fiji's memory
+or if ImageJ has a global calibration or uses inverting lookup tables. When the
+images do not all fit in Fiji's memory, some open as virtual stacks (see below),
+so that there is room for each. A file that cannot be opened does not keep the
+others from opening.
 
 ### Large images and color
 TIFF and Zarr images that do not fit in Fiji's memory (**Edit › Options ›

@@ -33,13 +33,7 @@ class DragDropListener implements DropTargetListener {
             try {
 
                 // If the drop items are files
-                if (flavor.isFlavorJavaFileListType()) {
-
-                    // Get all of the dropped files
-                    List<File> files = (List) transferable.getTransferData(flavor);
-                    Dropped.open(new ArrayList<File>(files));
-
-                }
+                if (flavor.isFlavorJavaFileListType()) open(transferable, flavor);
 
             } catch (Exception e) {
 
@@ -52,6 +46,11 @@ class DragDropListener implements DropTargetListener {
         // Inform that the drop is complete
         event.dropComplete(true);
 
+    }
+
+    /** Opens the dropped files. */
+    static void open(Transferable dropped, DataFlavor files) throws Exception {
+        Dropped.open(new ArrayList<File>((List) dropped.getTransferData(files)));
     }
 
     @Override

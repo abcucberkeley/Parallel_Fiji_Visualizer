@@ -9,6 +9,7 @@ import java.util.Locale;
 
 import ij.IJ;
 import ij.ImagePlus;
+import ij.Prefs;
 import ij.plugin.ParallelFolderOpener;
 
 /**
@@ -73,11 +74,29 @@ final class Dropped {
 		}
 		if (ahead == null) return;
 		ProgressEstimator.beginBatch(together);
+		ImagePlus last = null;
+		long menu = System.nanoTime();
 		try {
 			for (int k = 1; k <= together; k++) {
+				if (Prefs.useInvertingLut) {
+					// (switched on meanwhile: see FolderPrefetch.startList)
+					ahead.close();
+					for (int i = 0; i < paths.length; i++) if (ahead.isLeft(i)) openAlone(paths[i]);
+					break;
+				}
 				ProgressEstimator.batchItem(k);
 				try {
-					ahead.take(ahead.next()).show();
+					ImagePlus imp = ahead.take(ahead.next());
+					// On a Mac show() waits 25 ms for a window to get ImageJ's menu
+					// bar. As with ImageJ's commands that show several images, only
+					// the last one's does (and one every second, as the next may
+					// take long); the others' do when they are next used
+					boolean withMenu = k == together || System.nanoTime() - menu > 1_000_000_000L;
+					if (withMenu) menu = System.nanoTime();
+					else imp.setIJMenuBar(false);
+					imp.show();
+					if (last != null) last.setIJMenuBar(true);
+					last = imp;
 				}
 				catch (RuntimeException | Error e) {
 					fail(e);
@@ -85,6 +104,7 @@ final class Dropped {
 			}
 		}
 		finally {
+			if (last != null) last.setIJMenuBar(true);
 			ahead.close();
 			ProgressEstimator.endBatch();
 		}

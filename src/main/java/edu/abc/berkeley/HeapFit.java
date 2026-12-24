@@ -2,6 +2,7 @@ package edu.abc.berkeley;
 
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryPoolMXBean;
 import java.lang.management.PlatformManagedObject;
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
@@ -345,6 +346,49 @@ public final class HeapFit {
 		return null;
 	}
 
+	/** A claim of nothing yet, for {@link Claim#hold}: heap that the calling thread keeps for later images, until it releases it. */
+	static Claim keep() {
+		Claim c = new Claim(0);
+		synchronized (HeapFit.class) {
+			claims.add(c);
+		}
+		return c;
+	}
+
+	/** The heap neither ImageJ's open images nor those being opened take; garbage and what a script keeps count as free. */
+	static long room() {
+		long held = held();
+		return heap() - held - claimed();
+	}
+
+	/**
+	 * The part of the heap that Java 8's default collector gives to new
+	 * objects only: images that stay open fill the rest, and then allocations
+	 * fail with this much free. 0 for G1, whose parts change places.
+	 */
+	static long young() {
+		if (heapForTests >= 0) return 0;
+		for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
+			if (!pool.getName().endsWith("Old Gen") && !pool.getName().endsWith("Tenured Gen")) continue;
+			long old = pool.getUsage().getMax();
+			if (old > 0) return Math.max(0, MAX_HEAP - old);
+		}
+		return 0;
+	}
+
+	/** The planes of a virtual stack's block (free memory may lower it). */
+	static final int VIEW_PLANES = 16;
+	/**
+	 * The most planes a virtual stack made on this thread reads at once: the
+	 * opener of many images that do not all fit leaves each its share.
+	 */
+	static final ThreadLocal<Integer> BLOCK_PLANES = ThreadLocal.withInitial(() -> VIEW_PLANES);
+
+	/** See {@link #BLOCK_PLANES}. */
+	public static int blockPlanes() {
+		return BLOCK_PLANES.get();
+	}
+
 	/** Heap claimed for an image being opened. */
 	static final class Claim {
 		private long bytes;
@@ -353,6 +397,13 @@ public final class HeapFit {
 
 		private Claim(long bytes) {
 			this.bytes = bytes;
+		}
+
+		/** Claims this much from now on. */
+		void hold(long heap) {
+			synchronized (HeapFit.class) {
+				bytes = heap;
+			}
 		}
 
 		/** Gives the heap back (again: nothing). */
@@ -416,7 +467,8 @@ public final class HeapFit {
 		return bytes >= 1e9 ? String.format(Locale.ROOT, "%.1f GB", bytes / 1e9) : String.format(Locale.ROOT, "%.0f MB", bytes / 1e6);
 	}
 
-	private static long heap() {
+	/** The most heap there is. */
+	static long heap() {
 		long h = heapForTests;
 		return h >= 0 ? h : Runtime.getRuntime().maxMemory();
 	}

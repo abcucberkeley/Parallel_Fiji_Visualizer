@@ -105,33 +105,31 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
 ### Threads and memory
 
 - Native reads and writes use OpenMP: every core, unless `OMP_NUM_THREADS` was set when Fiji started. A TIFF
-  read uses at most about one thread per MiB it reads.
+  read uses at most about one per MiB it reads.
 - Opening a folder reads up to 8 files at once (at most half the cores). Of small files it reads more after about 16:
   32 to 64 of up to 1 MB (twice the cores, at most one for 8 files; not on a Mac's disk), 8 to 32 of up to 16 MB (one
-  per core), fewer when those read ahead would pass 4 GiB or an eighth of the heap. Each reader thread's OpenMP count
-  is cores ÷ readers, at least 1, whatever `OMP_NUM_THREADS` says.
-- A text list's files are read so too (no limit by 8), after the first two, and shown in the list's order; one at a
-  time while they are big, once the heap is nearly full, and while ImageJ has a global calibration.
+  per core), fewer when those read ahead would pass 4 GiB or an eighth of the heap. Each reader's OpenMP count
+  is cores ÷ readers, at least 1, whatever `OMP_NUM_THREADS` says (but for a much bigger image among dropped ones).
+- A text list's files are read so too (no limit by 8), after the first two, shown in its order; one at a time while
+  they are big, once the heap is nearly full, and under ImageJ's global calibration or inverting LUT.
 - So are 3 or more TIFFs and Zarrs dropped together (`Dropped`), from the first on; each is shown once read, in the
-  order dropped unless one takes long. Those over 256 MB or 1/32 of the heap or much bigger than the others, and all
-  under a global calibration, get a thread each.
-- An image that does not fit in Fiji's memory, or runs out of it while being read, opens as a virtual stack,
-  read in blocks of planes.
+  order dropped unless one takes long. If the images do not all fit, the first leave the others room as virtual
+  stacks. A thread each get files over 256 MB or much bigger than the others, Zarr groups, and all if the typical
+  file passes 1/32 of the heap, or under a global calibration or inverting LUT.
+- An image that does not fit in Fiji's memory, or runs out of it while being read, opens as a virtual stack.
 - A virtual stack reads blocks along the axis its planes are asked for in (z, time, or channels shown together) and
-  keeps the last ones: at most three of 16 planes (fewer for large planes), or, for channels shown together, two of
-  up to 8 channels and slice 1's, within an eighth of the heap, if that is more.
+  keeps the last few: blocks of 16 planes, fewer for large ones or in short memory, of up to 8 channels together.
   Where a TIFF's directories lie is looked up once, until its file changes.
 - To make room for an image the plugin may run a Java collection. With G1 it keeps the heap at its size (the flag
   `MaxHeapFreeRatio` is 100 meanwhile), so closed images' memory serves the next.
 - A save holds a run of planes, not a copy of the image: about 1 GB (TIFF) to 5 GB (Zarr) beside Fiji's
-  memory; a Zarr save holds at least 256 planes, about 17 GB for planes of 8192 × 4096 16-bit pixels. Saving a
+  memory; a Zarr save holds at least 256 planes (17 GB of 8192 × 4096 16-bit ones). Saving a
   virtual stack as TIFF reads the next run while one is written: 2 GB, or half of it if that is not free.
 - Once the window is open, a thread unpacks the natives to a temporary folder (else the first use does), reads
   a tiny TIFF there (`WarmUp`) and readies `FastDrawing`: images (not RGB) opened later, of 131,072 pixels a
   plane or more, are drawn by every core, as ImageJ would.
-- Copies of such images' whole planes (Duplicate) use every core from the 4th in a row and 8 MB on: arrays for up to
-  16 planes are made ahead per copying thread, in all at most a 16th of the heap or 512 MB, dropped after a second or
-  when memory is needed.
+- Copies of such images' whole planes (Duplicate) use every core from the 4th in a row and 8 MB on: arrays for them
+  are made ahead, at most a 16th of the heap or 512 MB, dropped after a second or when memory is needed.
 
 ### Limits and pitfalls
 
