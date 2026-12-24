@@ -525,7 +525,8 @@ final class Opening implements ProgressEstimator.Follower {
 		}
 		catch (RuntimeException | OutOfMemoryError e) {
 			if (alone) {
-				source.tellFailedStep(e);
+				// (of a folder's, the stack tells: see failed)
+				if (!source.isFolder()) source.tellFailedStep(e);
 				throw e;
 			}
 			return awaitWhole(leaves) ? plane(n, leaves) : null;
@@ -542,6 +543,22 @@ final class Opening implements ProgressEstimator.Follower {
 			}
 			return p;
 		}
+	}
+
+	/**
+	 * Plane n, which could not be read because of e: once a folder's image is
+	 * virtual, what the folder's virtual stack gives in its place, until the image has that
+	 * for its stack; else e is thrown.
+	 */
+	private ImageProcessor failed(int n, RuntimeException e) {
+		ParallelVirtualStack source = virtualFolder();
+		if (source == null || isCancelled(e)) throw e;
+		return source.failed(n, e);
+	}
+
+	/** The virtual stack that a folder's image has become, or null. */
+	private synchronized ParallelVirtualStack virtualFolder() {
+		return state == State.VIRTUAL && early.isFolder() ? early : null;
 	}
 
 	/**
@@ -575,6 +592,11 @@ final class Opening implements ProgressEstimator.Follower {
 		catch (IllegalArgumentException e) {
 			// (the read has ended meanwhile, and a command that waited for it has taken planes away)
 			if (reads(imp)) throw e;
+			return true;
+		}
+		catch (RuntimeException e) {
+			// (the step comes to it all the same, and shows an empty one)
+			if (isCancelled(e) || virtualFolder() == null) throw e;
 			return true;
 		}
 	}
@@ -687,7 +709,13 @@ final class Opening implements ProgressEstimator.Follower {
 		@Override
 		public Object getPixels(int n) {
 			Opening o = opening;
-			return o != null ? o.plane(n) : super.getPixels(n);
+			if (o == null) return super.getPixels(n);
+			try {
+				return o.plane(n);
+			}
+			catch (RuntimeException e) {
+				return o.failed(n, e).getPixels();
+			}
 		}
 
 		/**
@@ -708,7 +736,14 @@ final class Opening implements ProgressEstimator.Follower {
 
 		@Override
 		public ImageProcessor getProcessor(int n) {
-			return with(n, n, () -> super.getProcessor(n));
+			Opening o = opening;
+			try {
+				return with(n, n, () -> super.getProcessor(n));
+			}
+			catch (RuntimeException e) {
+				if (o == null) throw e;
+				return o.failed(n, e);
+			}
 		}
 
 		@Override

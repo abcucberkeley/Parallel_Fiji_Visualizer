@@ -1130,8 +1130,7 @@ public class ParallelVirtualStack extends VirtualStack {
 			}
 		}
 		catch (RuntimeException | OutOfMemoryError e) {
-			if (folder != null && e instanceof RuntimeException && failedStep.tellOfOne(folder.fileName(n - 1), e))
-				return unread(folder.fileName(n - 1));
+			if (folder != null && e instanceof RuntimeException) return failedPlane(n, (RuntimeException) e);
 			tellFailedStep(e);
 			throw e;
 		}
@@ -1142,6 +1141,22 @@ public class ParallelVirtualStack extends VirtualStack {
 		double[] range = ranged == Thread.currentThread() ? this.range : null;
 		if (range != null && !(ip instanceof ColorProcessor)) ip.setMinAndMax(range[0], range[1]);
 		return ip;
+	}
+
+	/** Whether its planes are those of a folder's files. */
+	public boolean isFolder() {
+		return folder != null;
+	}
+
+	/** Plane n (1-based) of a folder, which could not be read because of e: an empty one for a step of the window's; who else asked gets e. */
+	public ImageProcessor failed(int n, RuntimeException e) {
+		return failedPlane(planeOf(n), e);
+	}
+
+	private ImageProcessor failedPlane(int plane, RuntimeException e) {
+		String name = folder.fileName(plane - 1);
+		if (!failedStep.tellOfOne(name, e)) throw e;
+		return unread(name);
 	}
 
 	/**

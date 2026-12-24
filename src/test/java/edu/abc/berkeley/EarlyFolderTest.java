@@ -19,6 +19,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Hashtable;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
@@ -37,6 +38,7 @@ import ij.CompositeImage;
 import ij.IJ;
 import ij.ImagePlus;
 import ij.ImageStack;
+import ij.Menus;
 import ij.ParallelVirtualStack;
 import ij.Prefs;
 import ij.gui.Overlay;
@@ -651,14 +653,7 @@ public class EarlyFolderTest {
 
 	/** The same with ImageJ's window and its slider: a step to such a plane keeps the user from no other. */
 	private void stepsBesideADamagedPlane(int bad) throws Exception {
-		EventQueue.invokeAndWait(() -> {
-			try {
-				window = FailedStepTest.windowOf(shown);
-			}
-			catch (Exception e) {
-				throw new RuntimeException(e);
-			}
-		});
+		showInAWindow();
 		unread = 16 + bad;
 		for (int n : new int[] { 16 + bad, 19, 16 + bad, 15, 17, 24, 18 - bad, 1, 16 + bad, 14 }) {
 			boolean there = n != unread;
@@ -668,6 +663,17 @@ public class EarlyFolderTest {
 			assertEquals("plane " + n, there, at() == n);
 			if (there) assertEquals("plane " + n, sum((n - 1) / 3, (n - 1) % 3, bad), sum(shown.getProcessor()));
 		}
+	}
+
+	private void showInAWindow() throws Exception {
+		EventQueue.invokeAndWait(() -> {
+			try {
+				window = FailedStepTest.windowOf(shown);
+			}
+			catch (Exception e) {
+				throw new RuntimeException(e);
+			}
+		});
 	}
 
 	private int at() {
@@ -715,6 +721,76 @@ public class EarlyFolderTest {
 			assertEquals("the file that was not reached", FolderPlanes.wrongSize(camera(9), W, H, W + 1, H), lines.remove(lines.size() - 1));
 			assertEquals("none of a file that was tried as a virtual stack first", "[]", lines.toString());
 		}
+	}
+
+	/**
+	 * Memory runs short while the window's slider, a key or Play waits for a file that is
+	 * gone: they come to the empty slice of the virtual stack, and go on past it.
+	 */
+	@Test
+	public void toAGoneFileAsMemoryRunsShort() throws Exception {
+		Hashtable<?, ?> commands = FailedStepTest.keys();
+		try {
+			for (String waits : new String[] { "slider", "key", "play" }) {
+				File dir = folder("gone " + waits, 10, EarlyFolderTest::name, i -> image(16, i, 3));
+				ImagePlus imp = early(dir, null, () -> {
+					showInAWindow();
+					move(18);
+					assertTrue(FailedStepTest.until(() -> at() == 18));
+					assertTrue(new File(dir, name(6)).delete());
+					shown.getCalibration().fps = 200;
+					if (waits.equals("slider")) move(19);
+					else IJ.doCommand(shown, waits.equals("key") ? "Next Slice [>]" : "Start Animation [\\]");
+					Thread.sleep(200);
+					assertEquals(waits + ": it waits, as the read may yet have the file", 18, at());
+					HeapFit.allocatedForTests = new ArrayList<WeakReference<Object>>() {
+						private static final long serialVersionUID = 1L;
+
+						@Override
+						public boolean add(WeakReference<Object> plane) {
+							if (Opening.isRead(shown)) throw new HeapFit.DoesNotFit("test");
+							return true;
+						}
+					};
+				});
+				HeapFit.allocatedForTests = null;
+				if (waits.equals("play")) {
+					assertTrue("Play stopped at " + at() + ": " + said, FailedStepTest.until(() -> at() > 24));
+					window.setAnimate(false);
+					assertTrue(FailedStepTest.until(() -> !isCommanded("Start Animation")));
+				}
+				else assertEmpty(waits, imp);
+				for (boolean next : new boolean[] { true, false }) {
+					move(next ? 18 : 20);
+					assertTrue(FailedStepTest.until(() -> at() == (next ? 18 : 20)));
+					IJ.doCommand(imp, next ? "Next Slice [>]" : "Previous Slice [<]");
+					assertEmpty(waits + ", then a key", imp);
+				}
+				move(22);
+				assertTrue(FailedStepTest.until(() -> at() == 22));
+				assertEquals("a slice after it", sum(filled(16, 7, 0)), sum(imp.getProcessor()));
+				String log = log();
+				assertEquals(waits + ", told once: " + log, 2, log.split("The window shows an empty plane", -1).length);
+				assertFalse(log, log.contains("Exception") || log.contains("The window may still show"));
+				FailedStepTest.end(window);
+				window = null;
+			}
+		}
+		finally {
+			FailedStepTest.set(Menus.class, null, "pluginsTable", commands);
+		}
+	}
+
+	private void assertEmpty(String what, ImagePlus imp) throws Exception {
+		assertTrue(what + ": at " + at() + ": " + said, FailedStepTest.until(() -> at() == 19 && !isCommanded(" Slice [")));
+		HeldOpening.settle();
+		// (its text is at the top)
+		assertEquals(what, 0, imp.getProcessor().get(3, H - 1));
+	}
+
+	private static boolean isCommanded(String command) {
+		for (Thread t : Thread.getAllStackTraces().keySet()) if (t.getName().contains(command)) return true;
+		return false;
 	}
 
 	/** A file that has become another since the folder was opened. */
