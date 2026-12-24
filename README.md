@@ -113,7 +113,11 @@ long does not hold up the others. Read all at once are files of more than
 or if ImageJ has a global calibration or uses inverting lookup tables. When the
 images do not all fit in Fiji's memory, some open as virtual stacks (see below),
 so that there is room for each (images of a single plane open until the memory
-is full). A file that cannot be opened does not keep the others from opening.
+is full). For many large files that are read all at once (see above) no room is
+kept: with Java 8 half of them or more may not open, and with newer Java some may
+not, each with a message, so drop fewer at a time, or a folder of them, which
+opens as one image. A file that cannot be opened does not keep the others from
+opening.
 
 ### The first plane at once
 Tick **Show the first plane while the rest is read** in the plugin window, and
