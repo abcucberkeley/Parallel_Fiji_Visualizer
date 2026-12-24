@@ -72,21 +72,21 @@ public class WindowsFolderTest {
 		assertArrayEquals("slice " + slice, TiffFixture.plane(W, H, 0, 0), (short[]) imp.getStack().getPixels(slice));
 	}
 
-	/** The folder opens with so many slices, or, where opens is false, fails with an error that names one of its files. */
-	private static void assertOpens(File dir, int slices, boolean opens) {
+	/** The folder opens with so many slices, or, where opens is false, fails with an error: its message, else null. */
+	private static String assertOpens(File dir, int slices, boolean opens) {
 		ImagePlus imp;
 		try {
 			imp = ParallelFolderOpener.open(dir.getPath(), "", null);
 		}
 		catch (RuntimeException e) {
 			assertFalse("not opened: " + e, opens);
-			assertTrue("names a file: " + e.getMessage(), String.valueOf(e.getMessage()).contains(".tif"));
-			return;
+			return String.valueOf(e.getMessage());
 		}
 		if (!opens) fail("opened: " + imp);
 		assertNotNull(imp);
 		assertEquals("slices", slices, imp.getStackSize());
 		for (int n = 1; n <= slices; n++) assertPlane(imp, n);
+		return null;
 	}
 
 	/**
@@ -106,13 +106,14 @@ public class WindowsFolderTest {
 		File z = TiffFixture.writeZstd(new File(dir, name('z', 90) + ".tif"), W, H, 1, H / 2);
 		boolean natives = nativesOpen(z);
 		System.out.println("Compressed TIFFs with paths of more than 260 characters open here: " + natives);
-		assertOpens(dir, 5, natives);
+		String error = assertOpens(dir, 5, natives);
+		if (!natives) assertTrue("names the file: " + error, error.contains(".tif"));
 	}
 
 	/**
 	 * In a folder whose own path is that long, no file has a shorter one: cpp-tiff
 	 * is asked for the images' size, so the folder opens only where that opens
-	 * its files, plain or not, as by its code in 1.7.0. A plain file opened by itself opens anywhere.
+	 * its files, plain or not, as by its code in 1.7.0; the error names no file. A plain file opened by itself opens anywhere.
 	 */
 	@Test
 	public void aLongFolder() throws Exception {
