@@ -11,8 +11,8 @@ permissions:
   actions: read # (for the table: which jobs were stopped)
 
 env:
-  # The last release, to compare with: its tag (v...: the jar as published), or a commit, which is built here. This is 1.7.0.
-  LAST: 21593e2b4e319e448e62fa21b97c45bae0d9c44a
+  # The last release, to compare with: its tag (v...: the jar as published), or a commit, which is built here.
+  LAST: v1.7.0
 
 jobs:
   build:
