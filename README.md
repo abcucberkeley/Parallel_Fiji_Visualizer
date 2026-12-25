@@ -145,6 +145,9 @@ files, so they can change when the last one has been read, unless you have
 changed them yourself. The Escape key ends the opening of a folder only until its
 image is there; close the image after that.
 
+With this setting on, a script that calls `WindowManager.closeAllWindows()`
+while an image is being opened can stop Fiji.
+
 The setting is off at first. Text lists and scripts open images as before.
 Macros can set it with `call("ij.Prefs.set", "pfv.firstPlane", "true");`.
 
