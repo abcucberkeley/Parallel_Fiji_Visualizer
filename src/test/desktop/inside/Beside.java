@@ -158,9 +158,10 @@ abstract class Beside {
 		return false;
 	}
 
-	/** Until no command runs and the event thread has done what it had to. */
+	/** Until no command runs, a dialog that has come is answered, and the event thread has done what it had to. */
 	static void idle() throws Exception {
 		if (!until(60000, () -> !busy())) check("commands end", "within 60 s", false, DeskPlugin.threads().replaceAll("(?s)^(.{1000}).*", "$1"));
+		until(5000, () -> !answering);
 		flush();
 	}
 
@@ -297,6 +298,8 @@ abstract class Beside {
 
 	/** How many dialogs have been answered. */
 	static volatile int answered;
+	/** Whether a dialog has come that is not answered yet: what it says is not in said before. */
+	private static volatile boolean answering;
 	/** What the dialogs said since the last step. */
 	static final Queue<String> said = new ConcurrentLinkedQueue<String>();
 	/** What to do in the next dialogs before their OK is pressed. */
@@ -312,15 +315,16 @@ abstract class Beside {
 				for (Window w : Window.getWindows()) {
 					if (!w.isVisible()) { seen.remove(w); continue; }
 					if (!(w instanceof Dialog) || w instanceof PlugInDialog || !seen.add(w)) continue;
+					answering = true;
 					// (macOS: Java itself crashes if a dialog of ImageJ's is closed as soon as it shows)
 					Thread.sleep(IJ.isMacOSX() ? 800 : 200);
-					if (DeskPlugin.title(w).contains("updates available")) continue;
-					answer(w);
+					if (!DeskPlugin.title(w).contains("updates available")) answer(w);
+					answering = false;
 				}
 				Thread.sleep(40);
 			}
 			catch (InterruptedException e) { return; }
-			catch (RuntimeException e) { note("dialogs", e.toString()); }
+			catch (RuntimeException e) { answering = false; note("dialogs", e.toString()); }
 		}, "beside dialogs");
 		t.setDaemon(true);
 		t.start();
