@@ -312,7 +312,8 @@ abstract class Beside {
 				for (Window w : Window.getWindows()) {
 					if (!w.isVisible()) { seen.remove(w); continue; }
 					if (!(w instanceof Dialog) || w instanceof PlugInDialog || !seen.add(w)) continue;
-					Thread.sleep(200);
+					// (macOS: Java itself crashes if a dialog of ImageJ's is closed as soon as it shows)
+					Thread.sleep(IJ.isMacOSX() ? 800 : 200);
 					if (DeskPlugin.title(w).contains("updates available")) continue;
 					answer(w);
 				}

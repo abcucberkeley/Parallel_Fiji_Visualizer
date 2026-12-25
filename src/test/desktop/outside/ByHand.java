@@ -486,7 +486,7 @@ final class ByHand {
 			List<Fiji.Image> before = fiji.images();
 			drop(folder);
 			Fiji.until("the dialog \"Import Image Sequence\"", 30, () -> fiji.has("Import Image Sequence"));
-			Thread.sleep(300);
+			letItShow(300);
 			click(fiji.place("button", "Import Image Sequence", "OK"));
 			return check(come(before, 1).get(0), FOLDER);
 		});
@@ -640,11 +640,16 @@ final class ByHand {
 			}
 	}
 
+	/** So long before a dialog is answered. (macOS: Java itself crashes, in its drawing thread, if a dialog of ImageJ's is closed as soon as it shows) */
+	private static void letItShow(int ms) throws InterruptedException {
+		Thread.sleep(Hand.MAC ? 800 : ms);
+	}
+
 	/** Moves the time slider to the end, and answers the message that must come with a click on OK. */
 	private String message(Fiji.Image i, String about) throws Exception {
 		slide(i, "t", HYPER.frames, 10, 10, null);
 		Fiji.until("the message", 15, () -> fiji.ask("windows").matches("(?s).*Dialog\\t" + PFV + "\\t.*"));
-		Thread.sleep(400);
+		letItShow(400);
 		String said = fiji.ask("said").trim();
 		if (!said.contains(about)) throw new Wrong("a message with \"" + about + "\"", said);
 		click(fiji.place("button", "?" + PFV, "OK"));
@@ -806,7 +811,7 @@ final class ByHand {
 			drop(f[0], f[1], bad, f[3], f[4]);
 			Fiji.until("four images", 60, () -> fiji.images().size() >= before.size() + 4);
 			Fiji.until("the message", 15, () -> fiji.ask("windows").matches("(?s).*Dialog\\t" + PFV + "\\t.*"));
-			Thread.sleep(400);
+			letItShow(400);
 			click(fiji.place("button", "?" + PFV, "OK"));
 			List<Fiji.Image> l = come(before, 4);
 			String known = "";
@@ -1010,7 +1015,7 @@ final class ByHand {
 			String at = again(i).at;
 			boolean told = Fiji.came(5, () -> fiji.ask("windows").matches("(?s).*Dialog\\t" + PFV + "\\t.*"));
 			if (told) {
-				Thread.sleep(300);
+				letItShow(300);
 				hand.click(fiji.place("button", "?" + PFV, "OK"));
 				Fiji.until("the message closed", 5, () -> !fiji.ask("windows").matches("(?s).*Dialog\\t" + PFV + "\\t.*"));
 			}
@@ -1110,7 +1115,7 @@ final class ByHand {
 		List<Fiji.Image> before = fiji.images();
 		drop(folder);
 		Fiji.until("the dialog \"Import Image Sequence\"", 30, () -> fiji.has("Import Image Sequence"));
-		Thread.sleep(300);
+		letItShow(300);
 		// (the dialog keeps it from the last time)
 		if (fiji.ask("ticked", "Import Image Sequence", "Use virtual stack").equals("false")) {
 			Rectangle box = fiji.place("button", "Import Image Sequence", "Use virtual stack");
@@ -1145,7 +1150,10 @@ final class ByHand {
 		boolean told = Fiji.came(message ? 5 : 1, () -> fiji.ask("windows").matches("(?s).*Dialog\\t" + PFV + "\\t.*"));
 		noException();
 		String said = fiji.ask("said").trim();
-		if (told) hand.click(fiji.place("button", "?" + PFV, "OK"));
+		if (told) {
+			letItShow(0);
+			hand.click(fiji.place("button", "?" + PFV, "OK"));
+		}
 		is(i, p, slice, plane);
 		if (told != message) throw new Wrong(message ? "a message why" : "no message again", said.isEmpty() ? "none" : said);
 		if (message && !said.contains("The window shows an empty plane in its place: do not measure in it")) throw new Wrong("that the window shows an empty plane", said);
