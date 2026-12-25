@@ -19,6 +19,7 @@ import ij.ImageStack;
 import ij.Macro;
 import ij.ParallelVirtualStack;
 import ij.Prefs;
+import ij.WindowManager;
 import ij.gui.ImageWindow;
 import ij.gui.StackWindow;
 import ij.process.ImageProcessor;
@@ -327,8 +328,12 @@ final class Opening implements ProgressEstimator.Follower {
 		}
 		if (imp.getProcessor() == null) return; // (closed since it was read)
 		Consumer<ImagePlus> test = showsForTests;
+		ImagePlus before = WindowManager.getTempCurrentImage();
 		if (test != null) test.accept(imp);
 		else imp.show();
+		// (while a macro runs in batch mode ImageJ notes the image as this thread's current one,
+		// and would undo that for the macro's thread only: see Background.run)
+		if (WindowManager.getTempCurrentImage() == imp) WindowManager.setTempCurrentImage(before);
 		ImageWindow w = imp.getWindow();
 		if (!(w instanceof StackWindow)) return;
 		w.removeMouseWheelListener((StackWindow) w);
