@@ -12,6 +12,7 @@ import static org.junit.Assume.assumeTrue;
 
 import java.awt.EventQueue;
 import java.awt.GraphicsEnvironment;
+import java.awt.HeadlessException;
 import java.awt.datatransfer.DataFlavor;
 import java.awt.datatransfer.Transferable;
 import java.io.ByteArrayOutputStream;
@@ -1241,7 +1242,10 @@ public class DroppedTest {
 		Files.copy(tiff("f.tif", 2, 1).toPath(), new File(folder, "f.tif").toPath());
 		assertEquals(Collections.emptyList(), dropped(Collections.singletonList(folder)));
 		List<String> alone = lines();
-		assertTrue("no word of the dialog", alone.toString().contains("HeadlessException") || alone.toString().contains("DISPLAY"));
+		// (Java's own words for it, which differ between systems, and on a Mac with and without a desktop session)
+		HeadlessException none = new HeadlessException();
+		System.out.println(none.getMessage() != null ? none.getMessage() : none.toString());
+		assertEquals("no word of the dialog", lines(), alone);
 		List<File> files = tiffs("p", 4), all = new ArrayList<File>(files);
 		all.add(1, folder);
 		assertEquals(names(files), titles(dropped(all)));
