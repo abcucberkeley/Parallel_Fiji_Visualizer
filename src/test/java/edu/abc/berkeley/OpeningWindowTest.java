@@ -32,6 +32,8 @@ import java.awt.event.MouseEvent;
 import java.awt.event.MouseWheelEvent;
 import java.awt.event.WindowEvent;
 import java.io.File;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -72,6 +74,7 @@ import ij.gui.GenericDialog;
 import ij.gui.ImageWindow;
 import ij.gui.StackWindow;
 import ij.io.FileSaver;
+import ij.macro.Interpreter;
 import ij.plugin.Duplicator;
 import ij.plugin.ParallelFolderOpener;
 import ij.plugin.frame.ContrastAdjuster;
@@ -158,8 +161,12 @@ public class OpeningWindowTest {
 			run("composites dropped", dir.getPath(), InWindows::compositesDropped);
 			run("composites dropped beside the adjuster", dir.getPath(), InWindows::compositesDroppedBesideTheAdjuster);
 			run("the menu bar", null, InWindows::menuBar);
-			// (the last: the two threads never let go of each other if it fails)
+			run("shown in batch mode", stack, InWindows::batchMode);
+			run("a save beside the wheel", stack, InWindows::saveBesideTheWheel);
+			// (the last: the two threads never let go of each other if one of these fails)
 			run("the wheel beside a command", deep, InWindows::wheelBesideACommand);
+			run("a save beside a command", null, InWindows::saveBesideACommand);
+			run("the Log beside the list of windows", dir.getPath(), InWindows::logBesideTheWindowList);
 			FOUND.add("done");
 			Files.write(new File(args[1]).toPath(), FOUND, StandardCharsets.UTF_8);
 			System.exit(0);
@@ -1294,6 +1301,172 @@ public class OpeningWindowTest {
 			free.countDown();
 			check("it zooms", true, imp.getCanvas().getMagnification() > zoom);
 			o.close();
+		}
+
+		/**
+		 * A save begins or ends in the middle of a turn of the wheel over an image that ImageJ has shown, or over
+		 * the window that the image got meanwhile: it does not wait for the window's lock, which the wheel has,
+		 * while it has the image's, which the wheel is about to take. Nothing hangs where it does: the turn is broken off.
+		 */
+		private static void saveBesideTheWheel() throws Exception {
+			for (String when : new String[] { "begins", "ends", "ends, in another window" }) {
+				AtomicReference<Runnable> between = new AtomicReference<Runnable>();
+				ImagePlus imp = new ImagePlus("saved", HeldOpening.made(10, 50, 40).getStack()) {
+					// (the wheel asks for it first, with the window's lock)
+					@Override
+					public int getCurrentSlice() {
+						if (EventQueue.isDispatchThread() && getWindow() != null && Thread.holdsLock(getWindow())) {
+							Runnable r = between.getAndSet(null);
+							if (r != null) r.run();
+						}
+						return super.getCurrentSlice();
+					}
+				};
+				EventQueue.invokeAndWait(imp::show);
+				settle();
+				CountDownLatch writes = new CountDownLatch(1), written = new CountDownLatch(1);
+				AtomicReference<Thread> save = new AtomicReference<Thread>();
+				Runnable begins = () -> save.set(Background.save(imp, "test", () -> {
+					writes.countDown();
+					await(written);
+				}));
+				if (!when.equals("begins")) {
+					begins.run();
+					await(writes);
+				}
+				if (when.endsWith("window")) {
+					EventQueue.invokeAndWait(() -> new StackWindow(imp));
+					settle();
+				}
+				AtomicReference<String> waits = new AtomicReference<String>();
+				between.set(() -> {
+					if (when.equals("begins")) begins.run();
+					else written.countDown();
+					waits.set(waitsFor(save.get(), imp));
+					if (waits.get().equals("the window's lock, with the image's")) throw new IllegalStateException("(on purpose: the save and the wheel would hang)");
+				});
+				tick(imp, 1);
+				settle();
+				check("a save that " + when + " waits for", "the window's lock alone", waits.get());
+				written.countDown();
+				save.get().join(10000);
+				check("a save that " + when + " is over", "false false", save.get().isAlive() + " " + imp.isLocked());
+				settle();
+				int at = imp.getCurrentSlice();
+				tick(imp, 1);
+				settle();
+				check("one slice a tick, after a save that " + when, at + 1, imp.getCurrentSlice());
+				closed(imp);
+			}
+
+			// One shown while it is read has its own listener, which stays
+			HeldOpening o = held();
+			o.go();
+			settle();
+			List<?> before = Arrays.asList(o.imp.getWindow().getMouseWheelListeners());
+			Thread save = Background.save(o.imp, "test", () -> { });
+			save.join(10000);
+			check("the save is over", "false false", save.isAlive() + " " + o.imp.isLocked());
+			check("the listeners", before, Arrays.asList(o.imp.getWindow().getMouseWheelListeners()));
+			o.close();
+		}
+
+		/** The lock of the calling thread that t waits for. */
+		private static String waitsFor(Thread t, ImagePlus imp) {
+			for (int k = 0; k < 1000 && t.isAlive(); k++) {
+				ThreadInfo i = ManagementFactory.getThreadMXBean().getThreadInfo(new long[] { t.getId() }, true, false)[0];
+				if (i != null && i.getThreadState() == Thread.State.BLOCKED && i.getLockOwnerId() == Thread.currentThread().getId()) {
+					int image = System.identityHashCode(imp);
+					boolean has = Arrays.stream(i.getLockedMonitors()).anyMatch(m -> m.getIdentityHashCode() == image);
+					return (i.getLockInfo().getIdentityHashCode() == image ? "the image's" : "the window's") + " lock" + (has ? ", with the image's" : " alone");
+				}
+				sleep(5);
+			}
+			return "neither";
+		}
+
+		/** A command locks or unlocks the image, which takes the image's lock and then the window's, as a save begins. */
+		private static void saveBesideACommand() throws Exception {
+			ImagePlus imp = new ImagePlus("saved", HeldOpening.made(10, 50, 40).getStack());
+			EventQueue.invokeAndWait(imp::show);
+			settle();
+			AtomicReference<Thread> save = new AtomicReference<Thread>();
+			check("the command", "done", within(later(() -> {
+				synchronized (imp) {
+					save.set(Background.save(imp, "test", () -> { }));
+					for (int k = 0; k < 1000 && save.get().getState() != Thread.State.BLOCKED; k++) sleep(5);
+					check("the save", Thread.State.BLOCKED, save.get().getState());
+					((StackWindow) imp.getWindow()).setSlidersEnabled(true);
+				}
+				return "done";
+			}), 20000));
+			save.get().join(10000);
+			check("the save is over", "false false", save.get().isAlive() + " " + imp.isLocked());
+			closed(imp);
+		}
+
+		/** An image shown while a macro runs in batch mode is not the event thread's current one from then on: that stays what it was. */
+		private static void batchMode() throws Exception {
+			ImagePlus commands = HeldOpening.made(1, 50, 40);
+			for (ImagePlus before : new ImagePlus[] { null, commands }) {
+				EventQueue.invokeAndWait(() -> WindowManager.setTempCurrentImage(before));
+				Interpreter.batchMode = true;
+				try {
+					HeldOpening o = held();
+					o.go();
+					check("a window", null, o.imp.getWindow());
+					check("the event thread's image", before, onWindows(5000, WindowManager::getTempCurrentImage));
+					Interpreter.removeBatchModeImage(o.imp);
+					o.close();
+				}
+				finally {
+					Interpreter.batchMode = false;
+					EventQueue.invokeAndWait(() -> WindowManager.setTempCurrentImage(null));
+				}
+			}
+		}
+
+		/** A folder's file read with the image's lock has a line for the Log, which has no window yet, while a script has ImageJ's list of windows and waits for that lock, as WindowManager.closeAllWindows() does. */
+		private static void logBesideTheWindowList() throws Exception {
+			File dir = new File(path, "two planes");
+			dir.mkdir();
+			for (int i = 0; i < 40; i++) {
+				ImagePlus one = HeldOpening.made(2, 60, 40);
+				short[][] planes = new short[i == 25 || i == 32 ? 2 : 1][];
+				for (int n = 0; n < planes.length; n++) planes[n] = (short[]) one.getStack().getPixels(n + 1);
+				String f = new File(dir, String.format("f%02d.tif", i)).getPath();
+				if (planes.length > 1) new ParallelWriteNative().parallelWriteTiff(f, planes, 60, 40, 2, 16);
+				else new FileSaver(new ImagePlus("", new ij.process.ShortProcessor(60, 40, planes[0], null))).saveAsTiff(f);
+			}
+			ImagePlus imp = ParallelFolderOpener.open(dir.getPath(), "virtual", null);
+			((ij.ParallelVirtualStack) imp.getStack()).setReadAhead(false);
+			IJ.log("\\Close");
+			for (int k = 0; IJ.getLog() != null && k < 500; k++) sleep(10);
+			check("the Log before", null, IJ.getLog());
+			CountDownLatch has = new CountDownLatch(1), begins = new CountDownLatch(1);
+			Future<?> reader = later(() -> {
+				synchronized (imp) {
+					has.countDown();
+					await(begins);
+					return imp.getStack().getPixels(26) != null;
+				}
+			});
+			await(has);
+			check("the script", "done", within(later(() -> {
+				synchronized (WindowManager.class) {
+					begins.countDown();
+					sleep(200);
+					synchronized (imp) {
+						return "done";
+					}
+				}
+			}), 20000));
+			check("the plane", true, within(reader, 10000));
+			FailedStepTest.until(() -> String.valueOf(IJ.getLog()).contains("f25.tif: only the first of its 2 planes"));
+			check("the next plane", true, imp.getStack().getPixels(33) != null);
+			// (nothing in the way: the line is there with the plane, after the one before)
+			String log = String.valueOf(IJ.getLog());
+			check("the Log: " + log, true, log.contains("f25.tif: only the first") && log.indexOf("f32.tif: only the first") > log.indexOf("f25.tif: only the first"));
 		}
 
 		private static String titleOf(ImagePlus imp) throws Exception {

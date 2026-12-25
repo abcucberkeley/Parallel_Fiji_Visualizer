@@ -1585,7 +1585,7 @@ final class Opening implements ProgressEstimator.Follower {
 			// (it takes the window's lock and then the image's, where a command that locks or
 			// unlocks the image takes the image's first: each can end up waiting for the
 			// other, for good. So the image's comes first here too, but for zooming)
-			if (IJ.shiftKeyDown() || e.isControlDown() && !window.isHyperStack()) window.mouseWheelMoved(e);
+			if (Background.zooms(window, e)) window.mouseWheelMoved(e);
 			else synchronized (imp) {
 				inWheel = true;
 				try {

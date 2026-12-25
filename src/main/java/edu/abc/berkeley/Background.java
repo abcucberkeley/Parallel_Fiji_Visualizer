@@ -1,8 +1,15 @@
 package edu.abc.berkeley;
 
+import java.awt.EventQueue;
+import java.awt.event.MouseWheelEvent;
+import java.lang.reflect.InvocationTargetException;
+import java.util.Arrays;
+
 import ij.IJ;
 import ij.ImagePlus;
 import ij.WindowManager;
+import ij.gui.ImageWindow;
+import ij.gui.StackWindow;
 
 /**
  * Runs the plugin window's reads and saves on threads of their own. On
@@ -64,6 +71,7 @@ final class Background {
 	 */
 	static Thread save(ImagePlus imp, String fileName, Runnable write) {
 		return run("PFV save " + fileName, () -> {
+			imageFirst(imp);
 			if (!imp.lockSilently()) {
 				IJ.error("Parallel Fiji Visualizer", "\"" + imp.getTitle() + "\" was not saved as " + fileName
 					+ ": another command or save is using it. Save it again once that has finished.");
@@ -79,8 +87,54 @@ final class Background {
 					+ ": it was closed, or could not be read, before all of it was there.");
 			}
 			finally {
+				imageFirst(imp); // (a command that began before may have given it another window)
 				imp.unlock();
 			}
 		});
+	}
+
+	/**
+	 * Has the mouse wheel over imp's window take the image's lock before the
+	 * window's, as all commands do that lock or unlock the image. ImageJ's own
+	 * listener takes the window's first: a turn of the wheel and a save that
+	 * begins or ends could each wait for the other, for good. (To take the
+	 * window's first for the save instead would do the same between the save
+	 * and a command.) An image shown while it is read has such a listener
+	 * already (see Opening).
+	 */
+	private static void imageFirst(ImagePlus imp) {
+		ImageWindow w = imp.getWindow();
+		if (!hasImageJsWheel(w)) return;
+		try {
+			// (on the event thread, as no turn of the wheel is under way there then)
+			EventQueue.invokeAndWait(() -> {
+				if (!hasImageJsWheel(w)) return; // (another save was first)
+				w.removeMouseWheelListener(w);
+				w.addMouseWheelListener(e -> wheel((StackWindow) w, e));
+			});
+		}
+		catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+		}
+		catch (InvocationTargetException e) {
+			e.printStackTrace(); // (the save goes on, as it did without this)
+		}
+	}
+
+	private static boolean hasImageJsWheel(ImageWindow w) {
+		return w instanceof StackWindow && Arrays.asList(w.getMouseWheelListeners()).contains(w);
+	}
+
+	private static void wheel(StackWindow window, MouseWheelEvent e) {
+		ImagePlus imp = window.getImagePlus();
+		if (imp == null || zooms(window, e)) window.mouseWheelMoved(e);
+		else synchronized (imp) {
+			window.mouseWheelMoved(e);
+		}
+	}
+
+	/** Whether that turn of the wheel zooms, which takes no lock of the image and is to wait for none. */
+	static boolean zooms(StackWindow window, MouseWheelEvent e) {
+		return IJ.shiftKeyDown() || e.isControlDown() && !window.isHyperStack();
 	}
 }
