@@ -262,6 +262,8 @@ public final class FailedStep {
 		// (some builds of Java 8 show the classes made for lambdas too)
 		int lambda = c.indexOf("$$Lambda");
 		if (lambda > 0) c = c.substring(0, lambda);
+		// (Background's listener takes the wheel to ImageJ's window once the image was saved)
+		if (c.equals(Background.class.getName())) return true;
 		// (not ProgressEstimator, through which Opening reads a plane itself: while the image is read a failure there is none yet)
 		if (c.equals(OPENING) || c.equals(OPENING + "$Image") || c.equals(OPENING + "$Composite") || c.equals(OPENING + "$Planes")) return true;
 		return c.equals(FailedStep.class.getName()) || c.equals("ij.ParallelVirtualStack") || c.equals("ij.ImagePlus") || c.equals("ij.CompositeImage") || c.equals("ij.gui.ImageWindow")

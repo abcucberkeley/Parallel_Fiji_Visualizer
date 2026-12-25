@@ -1262,7 +1262,10 @@ public final class FolderPrefetch implements AutoCloseable {
 	 * log, for a thread that has an image's lock: on another, which has none. To
 	 * make its Log window ImageJ waits for its list of windows, and a script's
 	 * WindowManager.closeAllWindows() has that while it waits for the image's
-	 * lock. So the line is waited for, but not for good.
+	 * lock. And for each line it waits for its own lock, which another thread's
+	 * IJ.log("\\Close") has while it waits for the event thread, where a step of
+	 * the wheel comes to a file that is gone (see FailedStep). So the line is
+	 * waited for, but not for good.
 	 */
 	static void logUnlocked(String line) {
 		if (LINES.get() != null || VIRTUAL.get() != null || IJ.getInstance() == null || GraphicsEnvironment.isHeadless()) {

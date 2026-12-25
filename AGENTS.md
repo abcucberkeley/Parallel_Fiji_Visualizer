@@ -191,7 +191,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
   surrounding code.
 - It needs no display (`OpeningWindowTest` skips; tests of stepping skip with one); unset `DISPLAY` remotely (an
   unreachable X server fails tests).
-- Without `-Pnative` the tests that need the natives skip (on Linux 104 of 208).
+- Without `-Pnative` the tests that need the natives skip (on Linux 107 of 211).
 - CI checks the staged natives, zipped: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (others: `tests.yml`).
 

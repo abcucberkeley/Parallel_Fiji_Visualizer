@@ -2,6 +2,7 @@ package edu.abc.berkeley;
 
 import java.awt.EventQueue;
 import java.awt.event.MouseWheelEvent;
+import java.awt.event.MouseWheelListener;
 import java.lang.reflect.InvocationTargetException;
 import java.util.Arrays;
 
@@ -87,8 +88,12 @@ final class Background {
 					+ ": it was closed, or could not be read, before all of it was there.");
 			}
 			finally {
-				imageFirst(imp); // (a command that began before may have given it another window)
-				imp.unlock();
+				try {
+					imageFirst(imp); // (a command that began before may have given it another window)
+				}
+				finally {
+					imp.unlock(); // (without memory for that too)
+				}
 			}
 		});
 	}
@@ -109,8 +114,12 @@ final class Background {
 			// (on the event thread, as no turn of the wheel is under way there then)
 			EventQueue.invokeAndWait(() -> {
 				if (!hasImageJsWheel(w)) return; // (another save was first)
-				w.removeMouseWheelListener(w);
-				w.addMouseWheelListener(e -> wheel((StackWindow) w, e));
+				MouseWheelListener its = e -> wheel((StackWindow) w, e);
+				// (in the place of ImageJ's: those after it look where the image is once it has made its step)
+				for (MouseWheelListener l : w.getMouseWheelListeners()) {
+					w.removeMouseWheelListener(l);
+					w.addMouseWheelListener(l == w ? its : l);
+				}
 			});
 		}
 		catch (InterruptedException e) {

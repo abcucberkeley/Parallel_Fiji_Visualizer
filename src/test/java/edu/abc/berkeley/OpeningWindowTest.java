@@ -30,6 +30,7 @@ import java.awt.event.AdjustmentEvent;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseWheelEvent;
+import java.awt.event.MouseWheelListener;
 import java.awt.event.WindowEvent;
 import java.io.File;
 import java.lang.management.ManagementFactory;
@@ -167,6 +168,7 @@ public class OpeningWindowTest {
 			run("the wheel beside a command", deep, InWindows::wheelBesideACommand);
 			run("a save beside a command", null, InWindows::saveBesideACommand);
 			run("the Log beside the list of windows", dir.getPath(), InWindows::logBesideTheWindowList);
+			run("the wheel beside one who closes the Log", dir.getPath(), InWindows::wheelBesideTheLogsEnd);
 			FOUND.add("done");
 			Files.write(new File(args[1]).toPath(), FOUND, StandardCharsets.UTF_8);
 			System.exit(0);
@@ -594,7 +596,11 @@ public class OpeningWindowTest {
 		private static Dialog dialog(long ms) throws Exception {
 			for (long end = System.currentTimeMillis() + ms; System.currentTimeMillis() < end; Thread.sleep(20))
 				for (Window w : Window.getWindows())
-					if (w instanceof Dialog && w.isShowing()) return (Dialog) w;
+					if (w instanceof Dialog && w.isShowing()) {
+						// (macOS: it is closed next, and Java itself crashes, in its drawing thread, if a dialog of ImageJ's is closed as soon as it shows; also without the plugin)
+						if (IJ.isMacOSX()) sleep(800);
+						return (Dialog) w;
+					}
 			return null;
 		}
 
@@ -1324,6 +1330,10 @@ public class OpeningWindowTest {
 				};
 				EventQueue.invokeAndWait(imp::show);
 				settle();
+				// (one of a plugin's, that looks where the image is once ImageJ has made its step)
+				List<Integer> seen = Collections.synchronizedList(new ArrayList<Integer>());
+				MouseWheelListener looks = e -> seen.add(imp.getCurrentSlice());
+				imp.getWindow().addMouseWheelListener(looks);
 				CountDownLatch writes = new CountDownLatch(1), written = new CountDownLatch(1);
 				AtomicReference<Thread> save = new AtomicReference<Thread>();
 				Runnable begins = () -> save.set(Background.save(imp, "test", () -> {
@@ -1337,6 +1347,7 @@ public class OpeningWindowTest {
 				if (when.endsWith("window")) {
 					EventQueue.invokeAndWait(() -> new StackWindow(imp));
 					settle();
+					imp.getWindow().addMouseWheelListener(looks);
 				}
 				AtomicReference<String> waits = new AtomicReference<String>();
 				between.set(() -> {
@@ -1353,9 +1364,11 @@ public class OpeningWindowTest {
 				check("a save that " + when + " is over", "false false", save.get().isAlive() + " " + imp.isLocked());
 				settle();
 				int at = imp.getCurrentSlice();
+				seen.clear();
 				tick(imp, 1);
 				settle();
 				check("one slice a tick, after a save that " + when, at + 1, imp.getCurrentSlice());
+				check("what another listener sees, after a save that " + when, Arrays.asList(at + 1), seen);
 				closed(imp);
 			}
 
@@ -1467,6 +1480,42 @@ public class OpeningWindowTest {
 			// (nothing in the way: the line is there with the plane, after the one before)
 			String log = String.valueOf(IJ.getLog());
 			check("the Log: " + log, true, log.contains("f25.tif: only the first") && log.indexOf("f32.tif: only the first") > log.indexOf("f25.tif: only the first"));
+		}
+
+		/** The wheel comes to a folder's file that is gone, which has a line for the Log, as a macro's print("\\Close") closes that: it has ImageJ's own lock, and its window waits for the event thread. */
+		private static void wheelBesideTheLogsEnd() throws Exception {
+			File dir = new File(path, "one gone");
+			dir.mkdir();
+			for (int i = 0; i < 40; i++) new FileSaver(HeldOpening.made(1, 60, 40)).saveAsTiff(new File(dir, String.format("f%02d.tif", i)).getPath());
+			ImagePlus imp = ParallelFolderOpener.open(dir.getPath(), "virtual", null);
+			((ij.ParallelVirtualStack) imp.getStack()).setReadAhead(false);
+			EventQueue.invokeAndWait(imp::show);
+			settle();
+			imp.setSlice(20);
+			check("the file is gone", true, new File(dir, "f20.tif").delete());
+			IJ.log("a line");
+			settle();
+			CountDownLatch has = new CountDownLatch(1);
+			Future<?> closes = later(() -> {
+				synchronized (IJ.class) {
+					has.countDown();
+					sleep(500);
+					IJ.log("\\Close");
+				}
+				return "closed";
+			});
+			await(has);
+			tick(imp, 1);
+			Object end = within(closes, 10000);
+			check("the Log", "closed", end);
+			if (!"closed".equals(end)) return;
+			Dialog d = dialog(5000);
+			check("the message", "Parallel Fiji Visualizer", d == null ? null : d.getTitle());
+			if (d != null) inItsLoop(d::dispose);
+			settle();
+			check("where the wheel is", "21 0", imp.getCurrentSlice() + " " + ((short[]) imp.getProcessor().getPixels())[1]);
+			check("the Log's line: " + IJ.getLog(), true, FailedStepTest.until(() -> String.valueOf(IJ.getLog()).contains("f20.tif cannot be read any more")));
+			closed(imp);
 		}
 
 		private static String titleOf(ImagePlus imp) throws Exception {

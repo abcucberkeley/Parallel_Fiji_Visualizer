@@ -32,6 +32,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.After;
 import org.junit.Before;
@@ -582,6 +583,101 @@ public class FailedStepTest {
 		assertEquals(0, ((short[]) imp.getProcessor().getPixels())[W * (H - 1)]);
 		assertTrue(said.toString(), said.toString().contains("scan_CamB_ch0_t0011.tif" + GONE + "\n \nThe window shows an empty plane"));
 		assertFalse(said.toString(), said.toString().contains("Exception"));
+	}
+
+	/** A save has the wheel take the image's lock before the window's (see Background): its step is ImageJ's window's still. */
+	@Test
+	public void theWheelGoesOnAfterASave() throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("saved");
+		savedOnce(imp);
+		drag('z', 20);
+		wheel(1);
+		assertEmpty("after a save", imp);
+	}
+
+	private void savedOnce(ImagePlus imp) throws Exception {
+		window.addMouseWheelListener(window); // (as ImageJ's own window has itself)
+		Background.save(imp, "test", () -> {}).join(30000);
+		assertFalse("still locked", imp.isLocked());
+		assertFalse("still ImageJ's own", window.getMouseWheelListeners()[0] == window);
+	}
+
+	/** The same of a single file, of hyperstacks, and of an image shown while it was read, in its window or another: all that the wheel says and shows is what it is without a save. */
+	@Test
+	public void theWheelTellsTheSameAfterASave() throws Exception {
+		for (String kind : new String[] { "a TIFF", "a Zarr", "a Zarr's hyperstack", "a folder's hyperstack", "turned virtual", "turned virtual, in another window" }) {
+			String without = null;
+			for (boolean save : new boolean[] { false, true }) {
+				File dir = tmp.newFolder(kind.replaceAll("[^a-zA-Z]", "") + save), gone;
+				ImagePlus imp;
+				char axis = 'z';
+				int before = 16;
+				if (kind.equals("a folder's hyperstack")) {
+					for (int t = 0; t < 16; t++)
+						for (int c = 0; c < 2; c++) TiffFixture.write(new File(dir, String.format("scan_Cam%s_ch0_t%04d.tif", c == 0 ? "A" : "B", t)), W, H, 1, 1, true);
+					imp = ij.plugin.ParallelFolderOpener.open(dir.getPath(), "virtual", null);
+					((ParallelVirtualStack) imp.getStack()).setReadAhead(false);
+					show(imp);
+					gone = new File(dir, "scan_CamB_ch0_t0011.tif");
+					axis = 't';
+					before = 12;
+				}
+				else if (kind.startsWith("a Zarr")) {
+					boolean hyper = kind.endsWith("hyperstack");
+					File f = new File(dir, "wheel.zarr");
+					if (hyper) ZarrFixture.writeV2Zstd(f, new long[] { 2, 2, 40, H, W }, new long[] { 1, 1, 4, H, W }, "{\"_ARRAY_DIMENSIONS\": [\"t\", \"c\", \"z\", \"y\", \"x\"]}");
+					else ZarrFixture.writeV2Zstd(f, new long[] { 40, H, W }, new long[] { 4, H, W }, "{\"_ARRAY_DIMENSIONS\": [\"z\", \"y\", \"x\"]}");
+					imp = open(f);
+					((ParallelVirtualStack) imp.getStack()).setMaxBlockPlanes(4);
+					show(imp);
+					gone = null;
+					// (over a hyperstack the wheel goes to the other channel)
+					damage(new File(f, hyper ? "0/1/4/0/0" : "5/0/0"));
+					before = 20;
+				}
+				else {
+					gone = TiffFixture.write(new File(dir, "wheel.tif"), W, H, 40, 1, true);
+					imp = kind.equals("a TIFF") ? open(gone) : turnedVirtual(gone);
+					if (kind.equals("a TIFF")) show(imp);
+					else if (kind.endsWith("window")) {
+						end(window);
+						show(imp);
+					}
+				}
+				String what = kind + (save ? ", after a save" : ", without");
+				if (save && kind.equals("turned virtual")) Background.save(imp, "test", () -> {}).join(30000);
+				else if (save) savedOnce(imp);
+				drag(axis, before);
+				assertTrue(what, gone == null || gone.delete());
+				said.reset();
+				ended.clear();
+				wheel(1);
+				wheel(1);
+				String found = imp.getCurrentSlice() + " " + java.util.Arrays.toString((short[]) imp.getProcessor().getPixels()) + "\n" + ended + "\n" + said;
+				// (without the frames of ImageJ's report of a command's exception, where the listener is one)
+				found = found.replace(dir.getPath(), "").replaceAll("\\s+at [^\n]*", "");
+				assertTrue(what + ": " + ended + said, found.contains(kind.startsWith("a Zarr") ? "Zarr" : "cannot be read any more"));
+				if (!save) without = found;
+				else assertEquals(what, without, found);
+				again();
+			}
+		}
+	}
+
+	/** Without memory for what a save does with the window at its end, the image is free all the same. */
+	@Test
+	public void aSaveThatEndsWithoutMemoryLeavesTheImageFree() throws Exception {
+		AtomicBoolean full = new AtomicBoolean();
+		ImagePlus imp = new ImagePlus("full", HeldOpening.made(2, W, H).getStack()) {
+			@Override
+			public ij.gui.ImageWindow getWindow() {
+				if (full.get()) throw new OutOfMemoryError("(as if the heap were full)");
+				return super.getWindow();
+			}
+		};
+		Background.save(imp, "test", () -> full.set(true)).join(30000);
+		full.set(false);
+		assertFalse("still locked", imp.isLocked());
 	}
 
 	private Thread macro(ImagePlus imp, String macro) {
