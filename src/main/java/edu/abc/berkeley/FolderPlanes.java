@@ -126,8 +126,8 @@ public final class FolderPlanes {
 			if (tiff != null && tiff.width == like.width && tiff.height == like.height && tiff.displayBits() == like.displayBits()) {
 				own = tiff;
 				String line = isShort();
-				if (line != null) FolderPrefetch.log(line);
-				if (tiff.planes() > 1) FolderPrefetch.log(tiff.title + ": only the first of its " + tiff.planes() + " planes is shown, as the folder's first file has one");
+				if (line != null) FolderPrefetch.logUnlocked(line);
+				if (tiff.planes() > 1) FolderPrefetch.logUnlocked(tiff.title + ": only the first of its " + tiff.planes() + " planes is shown, as the folder's first file has one");
 				return true;
 			}
 			if (!f.exists()) throw new IllegalStateException(TiffImage.gone(f.getName()), why);

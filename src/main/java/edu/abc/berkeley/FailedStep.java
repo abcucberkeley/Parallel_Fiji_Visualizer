@@ -53,7 +53,7 @@ public final class FailedStep {
 			synchronized (told) {
 				if (!told.add("Log: " + why)) return true;
 			}
-			FolderPrefetch.log(why);
+			FolderPrefetch.logUnlocked(why);
 			if (isNew(why)) show(why + "\n \nThe window shows an empty plane in its place: do not measure in it."
 				+ "\nThe Log lists other files of which this is so. The rest of the folder can be shown.");
 			return true;

@@ -1,5 +1,6 @@
 package edu.abc.berkeley;
 
+import java.awt.GraphicsEnvironment;
 import java.awt.Window;
 import java.io.File;
 import java.io.IOException;
@@ -1245,6 +1246,38 @@ public final class FolderPrefetch implements AutoCloseable {
 		if (said != null) said.add(line);
 		else if (virtual != null && line.contains(HeapFit.VIRTUAL)) virtual.add(line);
 		else IJ.log(line);
+	}
+
+	/** Says the lines of logUnlocked, in their order; ends when there are none for a second. */
+	private static final ThreadPoolExecutor LOG = new ThreadPoolExecutor(1, 1, 1, TimeUnit.SECONDS, new LinkedBlockingQueue<Runnable>(), r -> {
+		Thread t = new Thread(r, "PFV log");
+		t.setDaemon(true);
+		return t;
+	});
+	static {
+		LOG.allowCoreThreadTimeOut(true);
+	}
+
+	/**
+	 * log, for a thread that has an image's lock: on another, which has none. To
+	 * make its Log window ImageJ waits for its list of windows, and a script's
+	 * WindowManager.closeAllWindows() has that while it waits for the image's
+	 * lock. So the line is waited for, but not for good.
+	 */
+	static void logUnlocked(String line) {
+		if (LINES.get() != null || VIRTUAL.get() != null || IJ.getInstance() == null || GraphicsEnvironment.isHeadless()) {
+			log(line);
+			return;
+		}
+		try {
+			LOG.submit(() -> IJ.log(line)).get(1, TimeUnit.SECONDS);
+		}
+		catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+		}
+		catch (ExecutionException | TimeoutException e) {
+			// (without it the plane is there all the same)
+		}
 	}
 
 	/** The lines kept of files that the calling thread opened as virtual stacks, or null. */
