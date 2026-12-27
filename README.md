@@ -214,20 +214,22 @@ you come to them.
   shows an empty slice with the file's name; a message says why, once for each
   cause, and the Log lists every such file. (The ROI Manager's Measure and its
   buttons that go over slices say so each time, also in the Log, as rows, a plot
-  or files are missing then. A plugin's button does so too if it moves the image
-  on Java's event thread. A plugin that works on a thread of its own is told of
-  only once for each cause, and one that reads the stack without moving the
-  image not at all: check for missing rows.) **Do not measure in it:** commands
-  on the slice shown (Measure, Crop, saving it as PNG) take its zeros and the
-  text for data. What reads the slice from the files (a projection over the
-  folder, a save, a macro or script that goes to it) stops with an error
-  instead. All this holds for the slices of a single TIFF or Zarr too, but the
-  Log names a TIFF once for all its slices, except where it is said each time.
-  One damaged part there can make good slices around it unreadable too: slices
-  are read up to 16 at a time, and then all of those are shown empty. Damage is
-  noticed only where the data can no longer be decompressed. Otherwise a slice
-  shows wrong pixels, often zeros, without a message: if one slice of a TIFF or
-  Zarr is reported, check the others before you measure. The exceptions:
+  or files are missing then. A plugin's button does so too if its own handler
+  moves the image; what else a plugin does on Java's event thread has a line in
+  the Log each time, but one message for each cause. A plugin that works on a
+  thread of its own is told of only once for each cause, and one that reads the
+  stack without moving the image not at all: check for missing rows.) **Do not
+  measure in it:** commands on the slice shown (Measure, Crop, saving it as PNG)
+  take its zeros and the text for data. What reads the slice from the files (a
+  projection over the folder, a save, a macro or script that goes to it) stops
+  with an error instead. All this holds for the slices of a single TIFF or Zarr
+  too, but the Log names a TIFF once for all its slices, except where it is said
+  each time. One damaged part there can make good slices around it unreadable
+  too: slices are read up to 16 at a time, and then all of those are shown
+  empty. Damage is noticed only where the data can no longer be decompressed.
+  Otherwise a slice shows wrong pixels, often zeros, without a message: if one
+  slice of a TIFF or Zarr is reported, check the others before you measure. The
+  exceptions:
   - A macro that runs beside another one, calls another macro or uses `doCommand`
     can go on all the same: look into the Log.
   - A script's or plugin's `rm.runCommand(imp, "Measure")` returns `true` also when

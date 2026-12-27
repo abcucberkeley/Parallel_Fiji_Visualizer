@@ -54,12 +54,15 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import javax.swing.JLabel;
 import javax.swing.JList;
@@ -122,7 +125,9 @@ public class OpeningWindowTest {
 	public void inWindows() throws Exception {
 		assumeFalse("there is no display", GraphicsEnvironment.isHeadless());
 		File found = tmp.newFile("found.txt");
-		List<String> said = lines(tmp.newFile("windows.txt"), 600, InWindows.class.getName(), tmp.getRoot().getPath(), found.getPath());
+		// (a limit for a test that hangs: a Mac with 3 cores needs twice the 4 minutes of a Linux node)
+		List<String> said = lines(tmp.newFile("windows.txt"), 1200, InWindows.class.getName(), tmp.getRoot().getPath(), found.getPath());
+		System.out.println("OpeningWindowTest, its parts: " + said.stream().filter(l -> l.startsWith("begins: ") || l.endsWith(" s)")).collect(Collectors.joining(" ")));
 		assertEquals("(the Java said " + said + ")", Collections.singletonList("done"), Files.readAllLines(found.toPath(), StandardCharsets.UTF_8));
 	}
 
@@ -215,6 +220,7 @@ public class OpeningWindowTest {
 			path = file;
 			// (where Java was, if it crashes)
 			System.out.println("begins: " + what);
+			long began = System.nanoTime();
 			try {
 				part.run();
 			}
@@ -222,10 +228,40 @@ public class OpeningWindowTest {
 				FOUND.add(what + ": " + e + " at " + Arrays.toString(Arrays.copyOf(e.getStackTrace(), 6)));
 			}
 			Opening.beforePlane = null;
+			System.out.println("(" + (System.nanoTime() - began) / 100_000_000 / 10.0 + " s)");
 		}
 
 		private static void check(String what, Object expected, Object found) {
 			if (!Objects.equals(expected, found)) FOUND.add(what + ": expected " + expected + ", found " + found);
+		}
+
+		/** How often this is in ImageJ's Log. The plugin waits for a line a second at most and then goes on (see FolderPrefetch.logUnlocked): so as many as are expected are waited for, and then the others that may be on their way. */
+		private static int linesOf(String text, int expected) throws Exception {
+			Pattern p = Pattern.compile(text);
+			FailedStepTest.until(() -> p.split(String.valueOf(IJ.getLog()), -1).length - 1 >= expected);
+			linesCame();
+			return p.split(String.valueOf(IJ.getLog()), -1).length - 1;
+		}
+
+		/** The lines that the plugin has for the Log by now are in it. */
+		private static void linesCame() throws Exception {
+			((ExecutorService) FailedStepTest.field(FolderPrefetch.class, "LOG").get(null)).submit(() -> { }).get(10, TimeUnit.SECONDS);
+			settle();
+		}
+
+		private static void clearLog() throws Exception {
+			linesCame();
+			IJ.log("\\Clear");
+		}
+
+		private static void checkLines(String what, int expected, String text) throws Exception {
+			int found = linesOf(text, expected);
+			check(what + IJ.getLog(), expected, found);
+		}
+
+		private static void checkLog(String what, String text) throws Exception {
+			boolean found = FailedStepTest.until(() -> String.valueOf(IJ.getLog()).contains(text));
+			check(what + IJ.getLog(), true, found);
 		}
 
 		private static HeldOpening held() throws Exception {
@@ -1697,7 +1733,7 @@ public class OpeningWindowTest {
 			if (kind.equals("a Zarr")) Files.write(new File(dir, "5/0/0").toPath(), new byte[9]);
 			else for (int i = many ? 11 : at / 2; i <= (many ? 19 : at / 2); i += 2) // (many: beyond what is read around the slice shown)
 				Files.delete((kind.equals("a TIFF") ? dir : new File(dir, "f" + (char) ('a' + 2 * i / 10) + (char) ('a' + 2 * i % 10) + ".tif")).toPath());
-			IJ.log("\\Clear");
+			clearLog();
 			ENDED.clear();
 			ResultsTable.getResultsTable().reset();
 			StringBuilder caller = new StringBuilder();
@@ -1788,8 +1824,8 @@ public class OpeningWindowTest {
 				found.append(", ").append(messages.size()).append(messages.size() > 1 ? " messages" : " message")
 					.append(ours && m.contains("may still show the plane before, under the new slice number: do not measure in it") ? ", that it stays" : ours && m.contains("shows an empty plane in its place: do not measure in it") ? ", that it is empty" : ": " + messages);
 			}
-			String log = String.valueOf(IJ.getLog());
-			int lines = log.split("cannot be read any more|Reading the Zarr failed", -1).length - 1;
+			Matcher expects = Pattern.compile("([0-9]+) lines? in the Log").matcher(expected);
+			int lines = linesOf("cannot be read any more|Reading the Zarr failed", expects.find() ? Integer.parseInt(expects.group(1)) : 0);
 			if (lines > 0) found.append(", ").append(lines).append(lines > 1 ? " lines in the Log" : " line in the Log");
 			if (!ENDED.isEmpty()) found.append(", ").append(ENDED.size()).append(ENDED.size() > 1 ? " exceptions" : " exception");
 			found.append(caller);
@@ -1803,7 +1839,6 @@ public class OpeningWindowTest {
 				imp.unlock();
 				if (!way.contains("Multi")) {
 					// once more at the empty slice: no zeros are measured, and a message says why
-					sleep(1100);
 					ENDED.clear();
 					check(what + ", its ROI chosen", "exception", fails(() -> rm.setSelectedIndexes(new int[] { 1 })));
 					EventQueue.invokeLater(() -> rm.actionPerformed(new ActionEvent(rm, ActionEvent.ACTION_PERFORMED, "Measure")));
@@ -1872,7 +1907,7 @@ public class OpeningWindowTest {
 			if (its.isFolder()) {
 				Files.delete(new File(path, "lost" + (losts - 1) + "/fdc.tif").toPath());
 				check(what + ", another slice", again, goes(imp, 1, 33));
-				check(what + ", its line in the Log: " + IJ.getLog(), true, String.valueOf(IJ.getLog()).contains("fdc.tif cannot be read any more"));
+				checkLog(what + ", its line in the Log: ", "fdc.tif cannot be read any more");
 			}
 			check(what + ", a good slice", "a picture, 0 messages", goes(imp, 1, at));
 		}
@@ -2111,7 +2146,8 @@ public class OpeningWindowTest {
 			inItsLoop(() -> {
 				((java.awt.Checkbox) gd.getCheckboxes().get(0)).setState(true);
 				((java.awt.Checkbox) gd.getCheckboxes().get(1)).setState(rows);
-				gd.actionPerformed(new ActionEvent(gd.getButtons()[0], ActionEvent.ACTION_PERFORMED, "OK"));
+				// (as a hand's, see lostToAButton)
+				Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new ActionEvent(gd.getButtons()[0], ActionEvent.ACTION_PERFORMED, "OK"));
 			});
 			FailedStepTest.until(() -> !gd.isShowing());
 		}
@@ -2124,13 +2160,16 @@ public class OpeningWindowTest {
 			Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
 			Thread.setDefaultUncaughtExceptionHandler((t, e) -> ENDED.add(t.getName() + ": " + e));
 			try {
-				for (String kind : new String[] { "a folder", "a TIFF" })
-					for (String button : new String[] { "Multi Crop", "Multi Plot", "Draw", "Fill", "a plugin's" }) lostToAButton(kind, button);
+				for (String button : new String[] { "Multi Crop", "Multi Plot", "Draw", "Fill", "a plugin's", "Multi Measure" }) lostToAButton("a folder", button);
+				// (which button it was is told before the file's kind matters: one of each sort)
+				for (String button : new String[] { "Draw", "a plugin's" }) lostToAButton("a TIFF", button);
+				lostUnderADialog();
 				lostToAnothersCanvas();
 				lostToOrthogonalViews();
-				lostToAListener(false, false);
-				lostToAListener(true, false);
-				lostToAListener(true, true);
+				lostToAListener(false, false, false);
+				lostToAListener(false, true, false);
+				lostToAListener(false, true, true);
+				lostToAListener(true, false, false);
 			}
 			finally {
 				Thread.setDefaultUncaughtExceptionHandler(before);
@@ -2162,40 +2201,54 @@ public class OpeningWindowTest {
 			settle();
 			// (slices 21 and 31; of a TIFF all but the first 16)
 			for (String f : folder ? new String[] { "fca.tif", "fda.tif" } : new String[] { "" }) Files.delete((folder ? new File(dir, f) : dir).toPath());
-			for (int k = 0; k < 3; k++) {
-				String what = kind + ", the button " + button + ", time " + k;
-				check(what + ", back", "no exception", fails(() -> imp.setSlice(16)));
-				ENDED.clear();
-				IJ.log("\\Clear");
-				ResultsTable.getResultsTable().reset();
-				rm.deselect();
-				WindowManager.setCurrentWindow(imp.getWindow());
-				// (another file the second time: the cause is told by then)
-				if (plugin) Plugin.press(imp, 16, k == 1 ? 31 : 21, 16);
-				else press(rm, button);
-				if (button.equals("Multi Crop")) {
-					Dialog d = dialog(5000);
-					check(what + ", its dialog", true, d instanceof GenericDialog);
-					GenericDialog gd = (GenericDialog) d;
-					inItsLoop(() -> {
-						((TextField) gd.getStringFields().get(0)).setText(crops.getPath().replace('\\', '/') + "/");
-						((java.awt.Checkbox) gd.getCheckboxes().get(0)).setState(false); // (show)
-						((java.awt.Checkbox) gd.getCheckboxes().get(1)).setState(true); // (save)
-						// (an event of its own, as a hand's: for Java it is the one under way as the button's work goes on)
-						Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new ActionEvent(gd.getButtons()[0], ActionEvent.ACTION_PERFORMED, "OK"));
-					});
-					FailedStepTest.until(() -> !gd.isShowing());
+			// (Java keeps the event under way only until garbage is collected, once a dialog has had others handled)
+			AtomicInteger collected = new AtomicInteger();
+			if (folder && button.startsWith("Multi")) FolderPlanes.readsForTests = i -> {
+				if (i != 20) return;
+				collected.incrementAndGet();
+				System.gc();
+			};
+			try {
+				for (int k = 0; k < (folder ? 3 : 2); k++) {
+					String what = kind + ", the button " + button + ", time " + k;
+					check(what + ", back", "no exception", fails(() -> imp.setSlice(16)));
+					ENDED.clear();
+					clearLog();
+					ResultsTable.getResultsTable().reset();
+					rm.deselect();
+					WindowManager.setCurrentWindow(imp.getWindow());
+					// (another file the second time: the cause is told by then)
+					if (plugin) Plugin.press(imp, 16, k == 1 ? 31 : 21, 16);
+					else press(rm, button);
+					if (button.equals("Multi Measure")) allSlices(what, false);
+					if (button.equals("Multi Crop")) {
+						Dialog d = dialog(5000);
+						check(what + ", its dialog", true, d instanceof GenericDialog);
+						GenericDialog gd = (GenericDialog) d;
+						inItsLoop(() -> {
+							((TextField) gd.getStringFields().get(0)).setText(crops.getPath().replace('\\', '/') + "/");
+							((java.awt.Checkbox) gd.getCheckboxes().get(0)).setState(false); // (show)
+							((java.awt.Checkbox) gd.getCheckboxes().get(1)).setState(true); // (save)
+							// (an event of its own, as a hand's: for Java it is the one under way as the button's work goes on)
+							Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new ActionEvent(gd.getButtons()[0], ActionEvent.ACTION_PERFORMED, "OK"));
+						});
+						FailedStepTest.until(() -> !gd.isShowing());
+					}
+					List<String> said = answered(its, true);
+					check(what + ", messages: " + said, 1, said.size());
+					checkLines(what + ", the Log: ", 1, "cannot be read any more");
+					check(what + ", dropped: " + ENDED, 1, ENDED.size());
+					if (plugin) check(what + ", rows", 1, ResultsTable.getResultsTable().size());
+					if (button.equals("Multi Crop")) check(what + ", files", 0, crops.list().length);
+					check(what + ", locked", false, imp.isLocked());
 				}
-				List<String> said = answered(its, true);
-				check(what + ", messages: " + said, 1, said.size());
-				check(what + ", the Log: " + IJ.getLog(), 1, String.valueOf(IJ.getLog()).split("cannot be read any more", -1).length - 1);
-				check(what + ", dropped: " + ENDED, 1, ENDED.size());
-				if (plugin) check(what + ", rows", 1, ResultsTable.getResultsTable().size());
-				if (button.equals("Multi Crop")) check(what + ", files", 0, crops.list().length);
-				check(what + ", locked", false, imp.isLocked());
 			}
+			finally {
+				FolderPlanes.readsForTests = null;
+			}
+			if (folder && button.startsWith("Multi")) check(kind + ", the button " + button + ", garbage collected " + collected, true, collected.get() >= 3);
 			// A hand that presses again as soon as the message is closed has its message too
-			for (int k = 0; k < 3 && !button.equals("Multi Crop"); k++) {
+			for (int k = 0; k < 2 && !button.equals("Multi Crop") && !button.equals("Multi Measure"); k++) {
 				if (plugin) Plugin.press(imp, 16, 21, 16);
 				else press(rm, button);
 				Dialog one = dialog(5000);
@@ -2207,7 +2260,7 @@ public class OpeningWindowTest {
 			check(kind + ", the button " + button + ", messages after that", 0, answered(its, false).size());
 			// By hand after that, to a lost slice again and again: no message more
 			ENDED.clear();
-			for (int k = 0; k < 3; k++) {
+			for (int k = 0; k < 2 && plugin; k++) {
 				check(kind + ", back by hand", "no exception", fails(() -> imp.setSlice(16)));
 				tick(imp, 5);
 				settle();
@@ -2218,6 +2271,61 @@ public class OpeningWindowTest {
 				rm.close();
 			});
 			imp.setOverlay(null);
+			closed(imp);
+			settle();
+		}
+
+		/** While Multi Crop's dialog is open all that the event thread does is done within the button's work: what another plugin does then brings no message for a cause that is told. The button's own work after it does. */
+		private static void lostUnderADialog() throws Exception {
+			File dir = new File(path, "dialog"), crops = new File(path, "cropsdialog");
+			check("a folder for the crops", true, crops.mkdir());
+			RoiManager rm = new RoiManager();
+			for (int n : new int[] { 16, 21 }) {
+				Roi roi = new Roi(1, 1, 5, 5);
+				roi.setPosition(n);
+				rm.addRoi(roi);
+			}
+			ImagePlus imp = forty("a folder", dir);
+			ij.ParallelVirtualStack its = (ij.ParallelVirtualStack) imp.getStack();
+			its.setReadAhead(false);
+			EventQueue.invokeAndWait(imp::show);
+			imp.setSlice(16);
+			settle();
+			Files.delete(new File(dir, "fca.tif").toPath()); // (slice 21)
+			check("under a dialog, to the slice", "exception", fails(() -> imp.setSlice(21)));
+			check("under a dialog, its message", 1, answered(its, true).size());
+			rm.deselect();
+			WindowManager.setCurrentWindow(imp.getWindow());
+			press(rm, "Multi Crop");
+			Dialog d = dialog(5000);
+			check("under a dialog, it", true, d instanceof GenericDialog);
+			GenericDialog gd = (GenericDialog) d;
+			ENDED.clear();
+			int messages = 0;
+			for (int k = 0; k < 4; k++) {
+				Plugin.later(imp, 16, 21);
+				for (int m = 0; m < 3; m++) EventQueue.invokeAndWait(() -> { });
+				for (Window w : Window.getWindows())
+					if (w instanceof MessageDialog && w.isShowing()) {
+						messages++;
+						inItsLoop(w::dispose);
+						FailedStepTest.until(() -> !w.isShowing());
+					}
+			}
+			check("under a dialog, the plugin's steps", 4, ENDED.size());
+			check("under a dialog, messages", 0, messages);
+			inItsLoop(() -> {
+				((TextField) gd.getStringFields().get(0)).setText(crops.getPath().replace('\\', '/') + "/");
+				((java.awt.Checkbox) gd.getCheckboxes().get(0)).setState(false); // (show)
+				((java.awt.Checkbox) gd.getCheckboxes().get(1)).setState(true); // (save)
+				Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new ActionEvent(gd.getButtons()[0], ActionEvent.ACTION_PERFORMED, "OK"));
+			});
+			FailedStepTest.until(() -> !gd.isShowing());
+			check("after the dialog, messages", 1, answered(its, true).size());
+			EventQueue.invokeAndWait(() -> {
+				rm.reset();
+				rm.close();
+			});
 			closed(imp);
 			settle();
 		}
@@ -2256,14 +2364,13 @@ public class OpeningWindowTest {
 				Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
 				Thread.setDefaultUncaughtExceptionHandler((t, e) -> ENDED.add(t.getName() + ": " + e));
 				try {
-					IJ.log("\\Clear");
+					clearLog();
 					Object end = within(macro(imp, "setBatchMode(true); roiManager(\"Deselect\"); roiManager(\"Measure\");"), 10000);
 					check(what + ", a macro in batch mode", false, "went on".equals(end));
 					check(what + ", messages in batch mode", 0, answered(its, false).size());
-					String log = String.valueOf(IJ.getLog());
-					check(what + ", the Log: " + log, true, log.contains(f.getName()) && log.contains("The macro that came to it was ended."));
+					checkLog(what + ", the Log: ", f.getName());
+					checkLog(what + ", the Log: ", "The macro that came to it was ended.");
 					check(what + ", the slice", "21, 0, false", imp.getCurrentSlice() + ", " + imp.getProcessor().get(2399) + ", " + imp.isLocked());
-					sleep(1100);
 					rm.deselect();
 					WindowManager.setCurrentWindow(imp.getWindow());
 					EventQueue.invokeLater(() -> rm.actionPerformed(new ActionEvent(rm, ActionEvent.ACTION_PERFORMED, "Measure")));
@@ -2299,7 +2406,7 @@ public class OpeningWindowTest {
 				check(what + ", frames", hyper ? 2 : 1, imp.getNFrames());
 				for (int n : new int[] { 9, 12, 15, 22 }) its.getProcessor(n); // (so that the one beside it is not held)
 				Files.write(new File(f, (hyper ? "0/" : "") + at + "/0/0").toPath(), new byte[9]);
-				IJ.log("\\Clear");
+				clearLog();
 				WindowManager.setCurrentWindow(imp.getWindow());
 				new Executer("Delete Slice", null);
 				if (hyper) {
@@ -2347,9 +2454,13 @@ public class OpeningWindowTest {
 					tick(imp, 1);
 					messages += answered(its, true).size();
 					IJ.setKeyDown(KeyEvent.VK_ALT);
-					new Executer("Add Slice", null);
-					sleep(700);
-					IJ.setKeyUp(KeyEvent.VK_ALT);
+					try {
+						new Executer("Add Slice", null);
+						sleep(700);
+					}
+					finally {
+						IJ.setKeyUp(KeyEvent.VK_ALT);
+					}
 				}
 				else {
 					imp.setOpenAsHyperStack(true);
@@ -2374,9 +2485,9 @@ public class OpeningWindowTest {
 			}
 		}
 
-		/** A plugin that goes to the slice shown whenever the window is the active one, as closing a message makes it: that brings no message after message, also if the read takes long to fail (slow). */
-		private static void lostToAListener(boolean later, boolean slow) throws Exception {
-			File dir = new File(path, "listener" + later + slow);
+		/** A plugin that goes to the slice shown whenever the window is the active one or the mouse comes to it, as closing a message makes it: that brings no second message, however often it goes there, also if the read takes long to fail (slow). */
+		private static void lostToAListener(boolean mouse, boolean later, boolean slow) throws Exception {
+			File dir = new File(path, "listener" + mouse + later + slow);
 			ImagePlus imp = forty("a folder", dir);
 			ij.ParallelVirtualStack its = (ij.ParallelVirtualStack) imp.getStack();
 			its.setReadAhead(false);
@@ -2384,30 +2495,37 @@ public class OpeningWindowTest {
 			imp.setSlice(16);
 			settle();
 			Files.delete(new File(dir, "fca.tif").toPath()); // (slice 21)
-			AtomicInteger times = Plugin.follow(imp, later), slept = new AtomicInteger();
+			AtomicInteger times = Plugin.follow(imp, mouse, later), slept = new AtomicInteger();
 			if (slow) FolderPlanes.readsForTests = i -> {
 				if (i != 20) return;
 				slept.incrementAndGet();
 				sleep(1500);
 			};
-			tick(imp, 5);
 			int messages = 0;
-			for (Dialog d; messages < 10 && (d = dialog(messages == 0 ? 6000 : slow ? 4000 : 1500)) != null; ) {
-				messages++;
-				Dialog one = d;
-				inItsLoop(one::dispose);
-				FailedStepTest.until(() -> !one.isShowing());
-				// (a window manager's: a build may have none)
-				// (after its end as such, or Java, for which it may be the active one still, takes no notice)
-				for (int id : new int[] { WindowEvent.WINDOW_DEACTIVATED, WindowEvent.WINDOW_ACTIVATED })
-					Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new WindowEvent(imp.getWindow(), id));
+			try {
+				tick(imp, 5);
+				for (Dialog d; messages < 5 && (d = dialog(messages == 0 ? 10000 : 700)) != null; ) {
+					messages++;
+					Dialog one = d;
+					inItsLoop(one::dispose);
+					FailedStepTest.until(() -> !one.isShowing());
+					// (what the system sends then: on Windows more than one, here maybe none. Activated only after its end as
+					// such, or Java, for which it may be the active one still, takes no notice)
+					Component on = mouse ? imp.getCanvas() : imp.getWindow();
+					for (int k = 0; k < 2; k++)
+						for (int id : mouse ? new int[] { MouseEvent.MOUSE_ENTERED, MouseEvent.MOUSE_MOVED } : new int[] { WindowEvent.WINDOW_DEACTIVATED, WindowEvent.WINDOW_ACTIVATED })
+							Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(mouse ? new MouseEvent(on, id, System.currentTimeMillis(), 0, 5 + k, 5, 0, false) : new WindowEvent((Window) on, id));
+					// (until these are through, those that they hand on, and the message that those would bring)
+					for (int k = 0; k < 3; k++) EventQueue.invokeAndWait(() -> { });
+				}
 			}
-			FolderPlanes.readsForTests = null;
-			String what = "a listener" + (later ? " by invokeLater" : "") + (slow ? ", slow to fail" : "");
-			check(what + ", called", true, times.get() > 0);
-			if (slow) check(what + ", reads that took long: " + slept, true, slept.get() > 1);
-			// (two only if a busy machine takes a second to come back to it)
-			check(what + ", messages " + messages, true, messages == 1 || messages == 2 && !slow);
+			finally {
+				FolderPlanes.readsForTests = null;
+			}
+			String what = "a listener" + (mouse ? " to the mouse" : "") + (later ? " by invokeLater" : "") + (slow ? ", slow to fail" : "");
+			check(what + ", called " + times, true, times.get() > 1);
+			if (slow) check(what + ", reads that took long: " + slept, true, slept.get() > 2);
+			check(what + ", messages", 1, messages);
 			answered(its, false);
 			closed(imp);
 			settle();
@@ -2518,12 +2636,11 @@ public class OpeningWindowTest {
 			File go = new File(path, "go");
 			String measure = "roiManager(\"Deselect\"); roiManager(\"Measure\");", dir = path.replace('\\', '/');
 			for (int k = 0; k < 2; k++) {
-				sleep(1100); // (what comes again by invokeLater within a second of a message's end brings none)
-				IJ.log("\\Clear");
+				clearLog();
 				Object end = within(macro(imp, measure), 10000);
 				check("a macro's Measure, time " + k, false, "went on".equals(end));
-				check("the Log, time " + k + ": " + IJ.getLog(), true, String.valueOf(IJ.getLog()).contains("The macro that came to it was ended."));
-				check("the reason in the Log, time " + k + ": " + IJ.getLog(), 1, String.valueOf(IJ.getLog()).split("Reading the Zarr failed", -1).length - 1);
+				checkLog("the Log, time " + k + ": ", "The macro that came to it was ended.");
+				checkLines("the reason in the Log, time " + k + ": ", 1, "Reading the Zarr failed");
 				check("locked, time " + k, false, imp.isLocked());
 				List<String> said = answered(its, true);
 				check("messages, time " + k + ": " + said, 1, said.size());
@@ -2540,28 +2657,36 @@ public class OpeningWindowTest {
 			try {
 				for (String way : new String[] { "runCommand", "Measure", "Multi Measure", "Multi Measure, a row for each slice" })
 					for (int k = 0; k < 3; k++) {
-						sleep(1100); // (by invokeLater, see above)
 						// (the third time the window rests at the empty slice: Multi Measure reads that again before its dialog)
 						if (k < 2) imp.setSlice(20);
-						IJ.log("\\Clear");
+						clearLog();
 						rm.deselect();
 						if (way.equals("runCommand")) within(later(() -> rm.runCommand(imp, "Measure")), 10000);
 						else {
 							WindowManager.setCurrentWindow(imp.getWindow());
-							EventQueue.invokeLater(() -> rm.actionPerformed(new ActionEvent(rm, ActionEvent.ACTION_PERFORMED, way.startsWith("Multi") ? "Multi Measure" : way)));
+							press(rm, way.startsWith("Multi") ? "Multi Measure" : way);
 							if (way.startsWith("Multi") && k < 2) allSlices(way, way.endsWith("slice"));
 						}
 						List<String> said = answered(its, true);
 						check(way + ", time " + k + ", messages: " + said, 1, said.size());
-						check(way + ", time " + k + ", the Log: " + IJ.getLog(), 1, String.valueOf(IJ.getLog()).split("Reading the Zarr failed", -1).length - 1);
+						checkLines(way + ", time " + k + ", the Log: ", 1, "Reading the Zarr failed");
 						check(way + ", time " + k + ", the slice", "25, false", imp.getCurrentSlice() + ", " + imp.isLocked());
 					}
 				// While the message is open no other comes, but its line in the Log
-				sleep(1100);
-				IJ.log("\\Clear");
+				clearLog();
 				for (int k = 0; k < 3; k++) within(later(() -> rm.runCommand(imp, "Measure")), 10000);
 				check("three at once, messages", 1, answered(its, true).size());
-				check("three at once, the Log: " + IJ.getLog(), 3, String.valueOf(IJ.getLog()).split("Reading the Zarr failed", -1).length - 1);
+				checkLines("three at once, the Log: ", 3, "Reading the Zarr failed");
+				// and again as soon as it is closed
+				for (int k = 0; k < 3; k++) {
+					for (int m = 0; m < 3; m++) within(later(() -> rm.runCommand(imp, "Measure")), 10000);
+					Dialog one = dialog(5000);
+					check("three at once, again, time " + k, true, one != null);
+					if (one == null) break;
+					inItsLoop(one::dispose);
+					FailedStepTest.until(() -> !one.isShowing());
+				}
+				check("three at once, again, messages after that", 0, answered(its, false).size());
 			}
 			finally {
 				Thread.setDefaultUncaughtExceptionHandler(handler);
@@ -2572,18 +2697,18 @@ public class OpeningWindowTest {
 			check("its messages", 0, answered(its, false).size());
 
 			// With another macro under way it cannot be told whose it is: neither ends, and the Log says so
-			IJ.log("\\Clear");
+			clearLog();
 			Future<?> other = macro(good, "while (!File.exists(\"" + dir + "/go\")) wait(5);");
 			FailedStepTest.until(() -> Interpreter.getInstance() != null);
 			check("beside another macro", "went on", within(macro(imp, measure), 10000));
-			check("the Log beside another: " + IJ.getLog(), true, String.valueOf(IJ.getLog()).contains("The macro that came to it goes on, as others run beside it"));
-			check("the reason beside another: " + IJ.getLog(), 1, String.valueOf(IJ.getLog()).split("Reading the Zarr failed", -1).length - 1);
+			checkLog("the Log beside another: ", "The macro that came to it goes on, as others run beside it");
+			checkLines("the reason beside another: ", 1, "Reading the Zarr failed");
 			Files.write(go.toPath(), new byte[1]);
 			check("the other macro", "went on", within(other, 10000));
 			answered(its, false);
 
 			// Both wait for their measurements
-			IJ.log("\\Clear");
+			clearLog();
 			CountDownLatch free = new CountDownLatch(1);
 			EventQueue.invokeLater(() -> await(free));
 			Future<?> one = macro(imp, "roiManager(\"Measure\");");
@@ -2594,11 +2719,11 @@ public class OpeningWindowTest {
 			free.countDown();
 			check("two at once, the first", "went on", within(one, 10000));
 			check("two at once, the other", "went on", within(two, 10000));
-			check("the Log of two: " + IJ.getLog(), true, String.valueOf(IJ.getLog()).contains("The macro that came to it goes on, as others run beside it"));
+			checkLog("the Log of two: ", "The macro that came to it goes on, as others run beside it");
 			answered(its, false);
 
 			// A script is told by the number of rows alone, and no macro is spoken of; also while a macro runs, which goes on
-			IJ.log("\\Clear");
+			clearLog();
 			check("deleted", true, go.delete());
 			other = macro(good, "while (!File.exists(\"" + dir + "/go\")) wait(5);");
 			FailedStepTest.until(() -> Interpreter.getInstance() != null);
@@ -2630,7 +2755,6 @@ public class OpeningWindowTest {
 			Files.write(new File(f, "0/0/0").toPath(), new byte[9]);
 			tick(imp, -11);
 			answered(its, false);
-			sleep(1100);
 			check("the first slice", "1, 0", imp.getCurrentSlice() + ", " + imp.getProcessor().get(2399));
 			check("Multi Measure", "exception", fails(() -> rm.multiMeasure(imp)));
 			check("it says so", 1, answered(its, true).size());

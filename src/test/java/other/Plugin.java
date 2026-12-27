@@ -5,6 +5,8 @@ import java.awt.EventQueue;
 import java.awt.Graphics;
 import java.awt.Toolkit;
 import java.awt.event.ActionEvent;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -29,14 +31,36 @@ public final class Plugin {
 		Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new ActionEvent(b, ActionEvent.ACTION_PERFORMED, "go"));
 	}
 
-	/** Goes to the slice shown each time the image's window becomes active, at once or by invokeLater; how often it did. */
-	public static AtomicInteger follow(ImagePlus imp, boolean later) {
+	/** Goes to these slices by invokeLater. */
+	public static void later(ImagePlus imp, int... slices) {
+		EventQueue.invokeLater(() -> {
+			for (int n : slices) imp.setSlice(n);
+		});
+	}
+
+	/** Goes to the slice shown each time the image's window becomes active, at once or by invokeLater, or the mouse comes or moves over its canvas; how often it did. */
+	public static AtomicInteger follow(ImagePlus imp, boolean mouse, boolean later) {
 		AtomicInteger times = new AtomicInteger();
 		Runnable goes = () -> {
 			times.incrementAndGet();
 			imp.setSlice(imp.getCurrentSlice());
 		};
-		imp.getWindow().addWindowListener(new WindowAdapter() {
+		if (mouse) {
+			MouseAdapter comes = new MouseAdapter() {
+				@Override
+				public void mouseEntered(MouseEvent e) {
+					goes.run();
+				}
+
+				@Override
+				public void mouseMoved(MouseEvent e) {
+					goes.run();
+				}
+			};
+			imp.getCanvas().addMouseListener(comes);
+			imp.getCanvas().addMouseMotionListener(comes);
+		}
+		else imp.getWindow().addWindowListener(new WindowAdapter() {
 			@Override
 			public void windowActivated(WindowEvent e) {
 				if (later) EventQueue.invokeLater(goes);

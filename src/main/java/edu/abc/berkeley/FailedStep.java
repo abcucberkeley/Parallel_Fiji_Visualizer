@@ -6,11 +6,10 @@ import java.awt.EventQueue;
 import java.awt.GraphicsEnvironment;
 import java.awt.Window;
 import java.awt.event.ActionEvent;
-import java.awt.event.FocusEvent;
-import java.awt.event.InputEvent;
+import java.awt.event.KeyEvent;
+import java.awt.event.MouseEvent;
 import java.awt.event.MouseWheelEvent;
 import java.awt.event.PaintEvent;
-import java.awt.event.WindowEvent;
 import java.io.PrintWriter;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
@@ -128,7 +127,7 @@ public final class FailedStep {
 			if (commandsRun(trace) >= 0) return null; // (see OfCommand, which logs it)
 			boolean dropped = isDropped(trace);
 			if (log(why, dropped)) logged = e;
-			if (mayTell(imp, trace)) tell(imp, n, file, why, dropped);
+			if (mayTell(imp, trace)) tell(imp, n, file, why, dropped && mayComeAgain(trace));
 			return null;
 		}
 		catch (Throwable none) {
@@ -164,18 +163,13 @@ public final class FailedStep {
 	/**
 	 * Whether ImageJ drops the failure: that of the ROI Manager's Measure, by its button or for a script or macro that waits
 	 * for it, of its other buttons (Multi Measure with a row for each slice has a thread of its own), and of a plugin's own
-	 * button or key, or whatever else of it the event thread calls. Rows, a plot or files are only missing then: so this is
-	 * said each time, not once for each cause. (Not as a window is painted, whose canvas may be a plugin's: closing the
-	 * message would paint it again, and bring the next.)
+	 * button or key, or whatever else of it the event thread calls. Rows, a plot or files are only missing then: so the Log
+	 * has a line each time, not once for each cause, and see mayComeAgain. (Not as a window is painted, whose canvas may be
+	 * a plugin's: that drops none.)
 	 */
 	private static boolean isDropped(StackTraceElement[] trace) {
 		if (has(trace, ROIS, "measure") || has(trace, ROIS + "$MultiMeasureRunner", "run")) return true;
-		return EventQueue.isDispatchThread() && !comesOfTheMessage(EventQueue.getCurrentEvent()) && (has(trace, ROIS, "actionPerformed") || has(trace, ROIS, "multiMeasure") || Arrays.stream(trace).anyMatch(FailedStep::isAnothers));
-	}
-
-	/** Whether closing a message brings such an event: the window is painted again, and is the active one again. */
-	private static boolean comesOfTheMessage(AWTEvent e) {
-		return e instanceof PaintEvent || e instanceof FocusEvent || e instanceof WindowEvent;
+		return EventQueue.isDispatchThread() && (has(ofTheEvent(trace), ROIS, "actionPerformed") || has(ofTheEvent(trace), ROIS, "multiMeasure") || !(EventQueue.getCurrentEvent() instanceof PaintEvent) && Arrays.stream(trace).anyMatch(FailedStep::isAnothers));
 	}
 
 	/** Whether it is neither Java's, nor ImageJ's, nor this plugin's: ImageJ's own steps have none such on the way. */
@@ -189,10 +183,10 @@ public final class FailedStep {
 		return !GraphicsEnvironment.isHeadless() && imp.getWindow() != null && !has(trace, "ij.Executer", null) && !has(trace, "ij.macro.Interpreter", null) && !Interpreter.isBatchMode();
 	}
 
-	/** Once for each cause, whichever file it is, or again (see mayComeAgain); not if the image's window is closed by then. */
+	/** Once for each cause, whichever file it is, or again; not if the image's window is closed by then. */
 	private void tell(ImagePlus imp, int n, String file, String why, boolean again) {
 		String cause = why.replace(file, "");
-		if (!isNew(cause) && !(again && mayComeAgain())) return;
+		if (!isNew(cause) && !again) return;
 		WeakReference<ImagePlus> its = imp == null ? null : new WeakReference<ImagePlus>(imp);
 		show(n, "Slice " + n + ": " + why + EMPTY, () -> {
 			if (its == null || isInWindow(its.get())) return true;
@@ -203,14 +197,29 @@ public final class FailedStep {
 		});
 	}
 
-	/** Whether a message may come that was there before: none is open, and the last was not closed just now. What comes back within a second was brought by the closing (a plugin's listener), not by a hand, and would come for ever. */
-	private static boolean mayComeAgain() {
+	/**
+	 * Whether the message on what ImageJ drops may come though it was there before: none is open, and the ROI Manager
+	 * works or a hand has pressed something. (The ROI Manager's button is not told by its event: after a dialog, as Multi
+	 * Measure's, Java names another one, or none once that was collected as garbage.) Whatever else a plugin does on the event thread (a listener on
+	 * the window, invokeLater, a timer) can come of the closing itself, and would bring message after message.
+	 */
+	private static boolean mayComeAgain(StackTraceElement[] trace) {
 		if (open.get() > 0) return false;
-		// (a hand's press, however soon it comes)
-		AWTEvent e = EventQueue.isDispatchThread() ? EventQueue.getCurrentEvent() : null;
-		if (e instanceof ActionEvent || e instanceof InputEvent) return true;
-		Long at = closed; // (set before open goes down)
-		return at == null || System.nanoTime() - at > 1_000_000_000L;
+		trace = ofTheEvent(trace);
+		return has(trace, ROIS, "measure") || has(trace, ROIS, "multiMeasure") || has(trace, ROIS + "$MultiMeasureRunner", "run") || has(trace, ROIS, "actionPerformed") || isByHand(EventQueue.getCurrentEvent());
+	}
+
+	/** Only what the event at hand has called: while a dialog is open, all other events run within the button's handler that shows it. */
+	private static StackTraceElement[] ofTheEvent(StackTraceElement[] trace) {
+		for (int i = 0; i < trace.length; i++) if (trace[i].getClassName().equals("java.awt.EventQueue") && trace[i].getMethodName().equals("dispatchEvent")) return Arrays.copyOf(trace, i);
+		return trace;
+	}
+
+	/** Not the mouse's coming and moving, nor a key's release: a message that goes away under the pointer, or by Enter, brings them. */
+	private static boolean isByHand(AWTEvent e) {
+		if (e instanceof ActionEvent || e instanceof MouseWheelEvent) return true;
+		int id = e == null ? 0 : e.getID();
+		return id == KeyEvent.KEY_PRESSED || id == MouseEvent.MOUSE_PRESSED || id == MouseEvent.MOUSE_RELEASED || id == MouseEvent.MOUSE_CLICKED;
 	}
 
 	private static boolean isInWindow(ImagePlus imp) {
@@ -475,7 +484,7 @@ public final class FailedStep {
 			synchronized (imp) {
 				if (!e.is()) return;
 				// (who presses its Measure, say, there would see nothing happen else. Asked before, as a macro's end is that of its batch mode)
-				boolean tells = (all || isDropped(trace)) && mayTell(imp, trace) && mayComeAgain();
+				boolean tells = (all || isDropped(trace)) && mayTell(imp, trace), anew = all ? open.get() == 0 : mayComeAgain(trace);
 				FINISHES.set(Boolean.FALSE);
 				Object pixels;
 				try {
@@ -483,7 +492,7 @@ public final class FailedStep {
 				}
 				catch (RuntimeException | OutOfMemoryError still) {
 					unlocks(imp, trace);
-					if (tells && open.get() == 0) show(e.lost, "Slice " + e.lost + ": " + why(stack.nameOf(e.lost), still) + EMPTY, () -> isInWindow(e.imp.get()));
+					if (tells) tell(imp, e.lost, stack.nameOf(e.lost), why(stack.nameOf(e.lost), still), anew && open.get() == 0);
 					throw still;
 				}
 				finally {
@@ -540,14 +549,7 @@ public final class FailedStep {
 		try {
 			EventQueue.invokeLater(() -> {
 				try {
-					if (stillThere.get()) {
-						try {
-							IJ.showMessage("Parallel Fiji Visualizer", message);
-						}
-						finally {
-							closed = System.nanoTime(); // (before open goes down; also as Esc ends a macro)
-						}
-					}
+					if (stillThere.get()) IJ.showMessage("Parallel Fiji Visualizer", message);
 				}
 				finally {
 					open.decrementAndGet();
@@ -573,8 +575,6 @@ public final class FailedStep {
 	private boolean looks;
 	/** The messages that are asked for or open, on any stack. */
 	private static final AtomicInteger open = new AtomicInteger();
-	/** When the last message was closed (System.nanoTime), or null. */
-	private static volatile Long closed;
 	/** When a message on a slice was last there (System.nanoTime): who asks for it on and on has one in 10 s. */
 	private final Map<Integer, Long> toldAt = new ConcurrentHashMap<Integer, Long>();
 
