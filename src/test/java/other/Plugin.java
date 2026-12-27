@@ -1,19 +1,32 @@
 package other;
 
 import java.awt.Button;
+import java.awt.Choice;
 import java.awt.EventQueue;
 import java.awt.Graphics;
+import java.awt.Scrollbar;
 import java.awt.Toolkit;
 import java.awt.event.ActionEvent;
+import java.awt.event.AdjustmentEvent;
+import java.awt.event.ItemEvent;
+import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import javax.swing.JButton;
+import javax.swing.JFrame;
+
 import ij.IJ;
+import ij.ImageListener;
 import ij.ImagePlus;
+import ij.ImageStack;
+import ij.VirtualStack;
 import ij.gui.ImageCanvas;
+import ij.plugin.filter.PlugInFilter;
+import ij.process.ImageProcessor;
 
 /** Somebody else's plugin: a class that is neither Java's, nor ImageJ's, nor in a package of this plugin's, as FailedStep tells them apart. */
 public final class Plugin {
@@ -22,13 +35,47 @@ public final class Plugin {
 	/** Presses a button of its own, which measures these slices on the event thread. */
 	public static void press(ImagePlus imp, int... slices) {
 		Button b = new Button();
-		b.addActionListener(e -> {
-			for (int n : slices) {
-				imp.setSlice(n);
-				IJ.run(imp, "Measure", "");
-			}
-		});
+		b.addActionListener(e -> measures(imp, slices));
 		Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new ActionEvent(b, ActionEvent.ACTION_PERFORMED, "go"));
+	}
+
+	private static void measures(ImagePlus imp, int... slices) {
+		for (int n : slices) {
+			imp.setSlice(n);
+			IJ.run(imp, "Measure", "");
+		}
+	}
+
+	/** The same by a choice, a slider, or a Swing button and the space bar, at whose release it works. */
+	public static void press(String with, ImagePlus imp, int... slices) throws Exception {
+		EventQueue events = Toolkit.getDefaultToolkit().getSystemEventQueue();
+		if (with.equals("a choice")) {
+			Choice c = new Choice();
+			c.addItemListener(e -> measures(imp, slices));
+			events.postEvent(new ItemEvent(c, ItemEvent.ITEM_STATE_CHANGED, "second", ItemEvent.SELECTED));
+		}
+		else if (with.equals("a slider")) {
+			Scrollbar s = new Scrollbar();
+			s.addAdjustmentListener(e -> measures(imp, slices));
+			events.postEvent(new AdjustmentEvent(s, AdjustmentEvent.ADJUSTMENT_VALUE_CHANGED, AdjustmentEvent.TRACK, 2));
+		}
+		else {
+			JFrame f = new JFrame("a plugin");
+			JButton b = new JButton("go");
+			b.addActionListener(e -> {
+				EventQueue.invokeLater(f::dispose);
+				measures(imp, slices);
+			});
+			f.add(b);
+			EventQueue.invokeAndWait(() -> {
+				f.pack();
+				f.setVisible(true);
+				b.requestFocus();
+			});
+			for (long end = System.currentTimeMillis() + 20000; !b.isFocusOwner() && System.currentTimeMillis() < end; ) Thread.sleep(20);
+			if (!b.isFocusOwner()) throw new IllegalStateException("the plugin's button has no focus");
+			for (int id : new int[] { KeyEvent.KEY_PRESSED, KeyEvent.KEY_RELEASED }) events.postEvent(new KeyEvent(b, id, System.currentTimeMillis(), 0, KeyEvent.VK_SPACE, ' '));
+		}
 	}
 
 	/** Goes to these slices by invokeLater. */
@@ -82,6 +129,95 @@ public final class Plugin {
 		public void paint(Graphics g) {
 			super.paint(g);
 			g.drawLine(0, 0, 5, 5);
+		}
+	}
+
+	public static double mean(ImagePlus imp) {
+		return imp.getStatistics().mean;
+	}
+
+	/** A filter that reads the first pixel of the last row. */
+	public static final class Reads implements PlugInFilter {
+		/** What it read, or null. */
+		public static Float read;
+
+		@Override
+		public int setup(String arg, ImagePlus imp) {
+			read = null;
+			return DOES_ALL | NO_CHANGES;
+		}
+
+		@Override
+		public void run(ImageProcessor ip) {
+			read = ip.getf(0, ip.getHeight() - 1);
+		}
+	}
+
+	/** Measures the image once, when it is told of a change of it, as a live plot does: what it got. */
+	public static String[] listens(ImagePlus imp) {
+		String[] got = new String[1];
+		ImagePlus.addImageListener(new ImageListener() {
+			@Override
+			public void imageUpdated(ImagePlus i) {
+				if (i != imp) return;
+				ImagePlus.removeImageListener(this);
+				try {
+					got[0] = "" + i.getProcessor().getf(0);
+				}
+				catch (RuntimeException e) {
+					got[0] = e.getClass().getSimpleName();
+				}
+			}
+
+			@Override
+			public void imageOpened(ImagePlus i) { }
+
+			@Override
+			public void imageClosed(ImagePlus i) { }
+		});
+		return got;
+	}
+
+	/** A stack of its own around another: it hands on what that one gives (0), copies of it (1) or 8-bit ones (2). */
+	public static final class Around extends VirtualStack {
+		private final ImageStack in;
+		private final int way;
+
+		public Around(ImageStack in, int way) {
+			super(in.getWidth(), in.getHeight(), null, "");
+			this.in = in;
+			this.way = way;
+		}
+
+		@Override
+		public ImageProcessor getProcessor(int n) {
+			ImageProcessor ip = in.getProcessor(n);
+			return way == 0 ? ip : way == 1 ? ip.duplicate() : ip.convertToByte(false);
+		}
+
+		@Override
+		public int getSize() {
+			return in.getSize();
+		}
+
+		@Override
+		public int size() {
+			return in.size();
+		}
+
+		@Override
+		public Object getPixels(int n) {
+			return getProcessor(n).getPixels();
+		}
+
+		@Override
+		public int getBitDepth() {
+			return way == 2 ? 8 : in.getBitDepth();
+		}
+
+		@Override
+		public String getSliceLabel(int n) {
+			return null;
 		}
 	}
 }

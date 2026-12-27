@@ -12,7 +12,7 @@ permissions:
 
 env:
   # The last release, to compare with: its tag (v...: the jar as published), or a commit, which is built here.
-  LAST: v1.8.1
+  LAST: v1.8.2
 
 jobs:
   build:
@@ -132,7 +132,7 @@ jobs:
           - { name: by hand, groups: mouse quitnow replaced manager startmenu starttwice startnow }
           - { name: drawing, groups: draw composites }
           - { name: files, groups: virtual changed folder dup }
-          - { name: commands, groups: save commands other }
+          - { name: commands, groups: save commands other lost }
           - { name: big, groups: firstplane together arrows boxed toobig }
           - { name: times, groups: times }
     steps:

@@ -16,7 +16,7 @@ final class BesideGroup {
 	/** What the plugin prints where a group spoils files on purpose. */
 	private static final String SPOILED = "has changed since it was opened|cannot be read any more|Decompression error";
 	/** A line of a stack trace in the plugin's code; the check's own classes, in the same package, are none of it. */
-	private static final Pattern PLUGIN = Pattern.compile("\\sat [^\n]*(" + Pattern.quote(BesideGroup.class.getPackage().getName() + ".") + "(?!(Beside|Boxed|Copies|DeskPlugin|Drawing|Folders|Others|Pictures|Saves|Starts|TestFiles|Virtual)\\b)|ij\\.plugin\\.Parallel)");
+	private static final Pattern PLUGIN = Pattern.compile("\\sat [^\n]*(" + Pattern.quote(BesideGroup.class.getPackage().getName() + ".") + "(?!(Beside|Boxed|Copies|DeskPlugin|Drawing|Folders|Lost|Others|Pictures|Saves|Starts|TestFiles|Virtual)\\b)|ij\\.plugin\\.Parallel)");
 	/** The new jar's results of this group, for the comparison with the last release's. */
 	private static final Map<String, String> MADE = new HashMap<String, String>();
 
@@ -57,7 +57,7 @@ final class BesideGroup {
 			Thread.sleep(200);
 		}
 		String printed = fiji.printed();
-		String faults = faults(printed, group.equals("changed") ? SPOILED : null);
+		String faults = faults(printed, group.equals("changed") || group.equals("lost") ? SPOILED : null);
 		if (!faults.isEmpty()) desk.step("printed by Java", "no error of the plugin's", () -> { throw new Wrong("no error of the plugin's", faults.replaceAll("(?s)^(.{1200}).*", "$1")); });
 		else if (printed.contains("Exception")) desk.note("printed by Java", printed.substring(Math.max(0, printed.indexOf("Exception") - 100)).replaceAll("(?s)^(.{1200}).*", "$1"));
 		fiji.kill();

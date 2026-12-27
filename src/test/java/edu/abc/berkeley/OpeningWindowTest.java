@@ -200,6 +200,9 @@ public class OpeningWindowTest {
 			run("measured where the window rests at a lost slice", dir.getPath(), InWindows::lostWhereItRests);
 			run("Delete Slice beside a lost slice", dir.getPath(), InWindows::lostBesideTheDeleted);
 			run("Add and Delete Slice that stay at a lost slice", dir.getPath(), InWindows::lostWhereItStays);
+			run("a plugin's stack around one with a lost slice", dir.getPath(), InWindows::lostWithinAnother);
+			run("ImageJ's own window that follows a lost slice", dir.getPath(), InWindows::lostToImageJsListener);
+			run("pictures from a lost first place", dir.getPath(), InWindows::lostFirstPlace);
 			run("a lost slice without memory for an empty one", dir.getPath(), InWindows::lostWithoutMemory);
 			run("a save beside the wheel", stack, InWindows::saveBesideTheWheel);
 			// (the last: the two threads never let go of each other if one of these fails)
@@ -1822,7 +1825,7 @@ public class OpeningWindowTest {
 				String m = messages.get(0);
 				boolean ours = m.startsWith("Parallel Fiji Visualizer: ");
 				found.append(", ").append(messages.size()).append(messages.size() > 1 ? " messages" : " message")
-					.append(ours && m.contains("may still show the plane before, under the new slice number: do not measure in it") ? ", that it stays" : ours && m.contains("shows an empty plane in its place: do not measure in it") ? ", that it is empty" : ": " + messages);
+					.append(ours && m.contains("may still show the plane before, under the new slice number: do not measure in it") ? ", that it stays" : ours && m.contains("shows an empty plane in its place, or what could be read beside the damage: do not measure in it") ? ", that it is empty" : ": " + messages);
 			}
 			Matcher expects = Pattern.compile("([0-9]+) lines? in the Log").matcher(expected);
 			int lines = linesOf("cannot be read any more|Reading the Zarr failed", expects.find() ? Integer.parseInt(expects.group(1)) : 0);
@@ -2248,11 +2251,13 @@ public class OpeningWindowTest {
 			}
 			if (folder && button.startsWith("Multi")) check(kind + ", the button " + button + ", garbage collected " + collected, true, collected.get() >= 3);
 			// A hand that presses again as soon as the message is closed has its message too
-			for (int k = 0; k < 2 && !button.equals("Multi Crop") && !button.equals("Multi Measure"); k++) {
-				if (plugin) Plugin.press(imp, 16, 21, 16);
+			String[] with = { "a button", "a button", "a choice", "a slider", "the space bar" };
+			for (int k = 0; k < (plugin ? 5 : 2) && !button.equals("Multi Crop") && !button.equals("Multi Measure"); k++) {
+				if (k > 1) Plugin.press(with[k], imp, 16, 21, 16);
+				else if (plugin) Plugin.press(imp, 16, 21, 16);
 				else press(rm, button);
 				Dialog one = dialog(5000);
-				check(kind + ", the button " + button + ", at once, time " + k, true, one != null);
+				check(kind + ", the button " + button + ", at once, time " + k + ", with " + with[k], true, one != null);
 				if (one == null) break;
 				inItsLoop(one::dispose);
 				FailedStepTest.until(() -> !one.isShowing());
@@ -2294,6 +2299,23 @@ public class OpeningWindowTest {
 			Files.delete(new File(dir, "fca.tif").toPath()); // (slice 21)
 			check("under a dialog, to the slice", "exception", fails(() -> imp.setSlice(21)));
 			check("under a dialog, its message", 1, answered(its, true).size());
+			// Multi Measure has locked the image before its dialog: another's step meanwhile leaves it so
+			rm.deselect();
+			imp.setSlice(16); // (at the empty slice it would say so before its dialog)
+			WindowManager.setCurrentWindow(imp.getWindow());
+			press(rm, "Multi Measure");
+			Dialog all = dialog(5000);
+			check("under Multi Measure's dialog, it", true, all instanceof GenericDialog);
+			check("under Multi Measure's dialog, locked", true, imp.isLocked());
+			ENDED.clear();
+			Plugin.later(imp, 16, 21);
+			for (int m = 0; m < 3; m++) EventQueue.invokeAndWait(() -> { });
+			check("under Multi Measure's dialog, the plugin's step", 1, ENDED.size());
+			check("under Multi Measure's dialog, still locked", true, imp.isLocked());
+			inItsLoop(() -> Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new ActionEvent(((GenericDialog) all).getButtons()[1], ActionEvent.ACTION_PERFORMED, "Cancel")));
+			FailedStepTest.until(() -> !all.isShowing());
+			settle();
+			check("after Multi Measure's dialog, locked", false, imp.isLocked());
 			rm.deselect();
 			WindowManager.setCurrentWindow(imp.getWindow());
 			press(rm, "Multi Crop");
@@ -2391,16 +2413,17 @@ public class OpeningWindowTest {
 
 		/** Delete Slice by the menu shows the lost slice that moves up only on its way to another: nothing is said until somebody goes there. */
 		private static void lostBesideTheDeleted() throws Exception {
-			for (boolean hyper : new boolean[] { false, true }) {
-				String what = hyper ? "a hyperstack" : "a stack";
-				File f = new File(path, "deleted" + hyper + ".zarr");
+			for (int kind = 0; kind < 3; kind++) {
+				boolean hyper = kind == 1, last = kind == 2;
+				String what = hyper ? "a hyperstack" : last ? "a stack whose last slice is lost" : "a stack";
+				File f = new File(path, "deleted" + kind + ".zarr");
 				long[] shape = hyper ? new long[] { 2, 12, 40, 60 } : new long[] { 40, 40, 60 };
 				ZarrFixture.writeV2Zstd(f, shape, hyper ? new long[] { 1, 1, 40, 60 } : new long[] { 1, 40, 60 }, hyper ? "{\"_ARRAY_DIMENSIONS\": [\"t\", \"z\", \"y\", \"x\"]}" : "{\"_ARRAY_DIMENSIONS\": [\"z\", \"y\", \"x\"]}");
 				ImagePlus imp = virtual(f);
 				ij.ParallelVirtualStack its = (ij.ParallelVirtualStack) imp.getStack();
 				its.setMaxBlockPlanes(1);
 				EventQueue.invokeAndWait(imp::show);
-				int at = hyper ? 4 : 20;
+				int at = hyper ? 4 : last ? 39 : 20;
 				imp.setPosition(1, at, 1); // (in a hyperstack setSlice would leave its z, which is deleted, at 1)
 				settle();
 				check(what + ", frames", hyper ? 2 : 1, imp.getNFrames());
@@ -2419,8 +2442,8 @@ public class OpeningWindowTest {
 				List<String> said = answered(its, false);
 				check(what + ", messages: " + said, 0, said.size());
 				check(what + ", the Log: " + IJ.getLog(), false, String.valueOf(IJ.getLog()).contains("Reading the Zarr failed"));
-				check(what + ", the slice", hyper ? 1 : 19, imp.getCurrentSlice());
-				short[] is = (short[]) imp.getProcessor().getPixels(), good = ZarrFixture.plane(shape, hyper ? new int[] { 3, 2, 1, -1, 0 } : new int[] { 2, 1, 0, -1, -1 }, 0, hyper ? 0 : 18, 0);
+				check(what + ", the slice", hyper ? 1 : at - 1, imp.getCurrentSlice());
+				short[] is = (short[]) imp.getProcessor().getPixels(), good = ZarrFixture.plane(shape, hyper ? new int[] { 3, 2, 1, -1, 0 } : new int[] { 2, 1, 0, -1, -1 }, 0, hyper ? 0 : at - 2, 0);
 				check(what + ", the picture's first and last pixel", good[0] + ", " + good[2399], is[0] + ", " + is[2399]);
 				check(what + ", the picture", true, Arrays.equals(good, is));
 				check(what + ", to the lost one", "exception", fails(() -> imp.setSlice(at)));
@@ -2594,6 +2617,126 @@ public class OpeningWindowTest {
 			check("another's canvas, messages", 1, messages);
 			closed(imp);
 			settle();
+		}
+
+		/** A plugin's own stack around the opened one, in a window: a message each time that a step of it fails, and an empty slice if the plugin hands our planes on. */
+		private static void lostWithinAnother() throws Exception {
+			Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
+			Thread.setDefaultUncaughtExceptionHandler((t, e) -> ENDED.add(t.getName() + ": " + e));
+			try {
+				for (int way = 0; way < 3; way++) {
+					File dir = new File(path, "around" + way);
+					ij.ParallelVirtualStack its = (ij.ParallelVirtualStack) forty("a folder", dir).getStack();
+					its.setReadAhead(false);
+					ImagePlus imp = new ImagePlus("around", new Plugin.Around(its, way));
+					EventQueue.invokeAndWait(imp::show);
+					settle();
+					Files.delete(new File(dir, "fca.tif").toPath()); // (slice 21)
+					for (int k = 0; k < 3; k++) {
+						String what = "a stack around, way " + way + ", time " + k;
+						check(what + ", back", "no exception", fails(() -> imp.setSlice(20)));
+						tick(imp, 1);
+						List<String> said = answered(its, true);
+						check(what + ", messages: " + said, 1, said.size());
+						if (!said.isEmpty()) check(what + ", what it says: " + said, true, said.get(0).contains("fca.tif") && said.get(0).contains(way == 0 ? "shows an empty plane" : "may still show the plane before"));
+						check(what + ", the slice", 21, imp.getCurrentSlice());
+						if (way == 0) check(what + ", as data", "exception", fails(() -> Plugin.mean(imp)));
+					}
+					check("a stack around, on", "no exception", fails(() -> imp.setSlice(22)));
+					check("a stack around, on, its plane", 22, imp.getProcessor().get(5));
+					closed(imp);
+				}
+			}
+			finally {
+				Thread.setDefaultUncaughtExceptionHandler(before);
+			}
+		}
+
+		/** ImageJ's Pixel Inspector is told of each change as plugins are, and only shows: it goes on, and has the values of a slice that can be read. */
+		private static void lostToImageJsListener() throws Exception {
+			Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
+			Thread.setDefaultUncaughtExceptionHandler((t, e) -> ENDED.add(t.getName() + ": " + e));
+			try {
+				File dir = new File(path, "inspected");
+				ImagePlus imp = forty("a folder", dir);
+				ij.ParallelVirtualStack its = (ij.ParallelVirtualStack) imp.getStack();
+				its.setReadAhead(false);
+				EventQueue.invokeAndWait(imp::show);
+				imp.setSlice(20);
+				settle();
+				Files.delete(new File(dir, "fca.tif").toPath()); // (slice 21)
+				ENDED.clear();
+				EventQueue.invokeAndWait(() -> new ij.plugin.tool.PixelInspectionTool().mousePressed(imp, new MouseEvent(imp.getCanvas(), MouseEvent.MOUSE_PRESSED, 0, 0, 30, 20, 1, false)));
+				Frame inspector = null;
+				for (Frame f : Frame.getFrames()) if (f.isShowing() && f.getClass().getName().equals("ij.plugin.tool.PixelInspector")) inspector = f;
+				check("the Pixel Inspector", true, inspector != null);
+				Frame shown = inspector;
+				for (int n = 20; n <= 22; n++) {
+					if (n > 20) tick(imp, 1);
+					int messages = answered(its, n == 21).size(), at = n;
+					check("messages at " + n, n == 21 ? 1 : 0, messages);
+					check("the Pixel Inspector at " + n + " shows its value", true, FailedStepTest.until(() -> labels(shown).contains(at == 21 ? "0" : "" + at)));
+				}
+				check("the exceptions", "[]", ENDED.toString());
+				EventQueue.invokeAndWait(() -> ((ij.plugin.frame.PlugInFrame) shown).close());
+				closed(imp);
+			}
+			finally {
+				Thread.setDefaultUncaughtExceptionHandler(before);
+			}
+		}
+
+		private static List<String> labels(Container c) {
+			List<String> all = new ArrayList<String>();
+			for (Component x : c.getComponents()) {
+				if (x instanceof java.awt.Label) all.add(((java.awt.Label) x).getText().trim());
+				else if (x instanceof Container) all.addAll(labels((Container) x));
+			}
+			return all;
+		}
+
+		/** RGB Color takes the picture of each place, the first from the window: once the lost one can be read, it is that of an image that never lost one. */
+		private static void lostFirstPlace() throws Exception {
+			for (int mode : new int[] { IJ.COMPOSITE, IJ.COLOR }) {
+				File f = new File(path, "first" + mode + ".zarr");
+				ZarrFixture.writeV2Zstd(f, new long[] { 2, 12, 40, 60 }, new long[] { 1, 1, 40, 60 }, "{\"_ARRAY_DIMENSIONS\": [\"c\", \"z\", \"y\", \"x\"]}");
+				int[][] found = new int[2][];
+				String[] ends = new String[2];
+				for (int k = 0; k < 2; k++) {
+					ImagePlus read = virtual(f);
+					ij.ParallelVirtualStack its = (ij.ParallelVirtualStack) read.getStack();
+					its.setMaxBlockPlanes(1);
+					CompositeImage imp = read instanceof CompositeImage ? (CompositeImage) read : new CompositeImage(read, mode);
+					imp.setDisplayMode(mode);
+					imp.setOpenAsHyperStack(true);
+					EventQueue.invokeAndWait(imp::show);
+					for (int c = 1; c <= 2; c++) {
+						imp.setPosition(c, 1, 1);
+						imp.setDisplayRange(0, 60000);
+						imp.updateAndDraw();
+						settle(); // (a composite takes the range of a channel as it is drawn at it)
+					}
+					imp.setPosition(1, 3, 1);
+					settle();
+					File chunk = new File(f, "0/0/0/0");
+					byte[] was = Files.readAllBytes(chunk.toPath());
+					for (int n : new int[] { 9, 12, 15, 18, 21, 23 }) its.getProcessor(n); // (so that the first is not held)
+					if (k == 1) Files.write(chunk.toPath(), new byte[9]);
+					fails(() -> imp.setPosition(1, 1, 1));
+					check("messages at the first place", k, answered(its, k == 1).size());
+					Files.write(chunk.toPath(), was);
+					ends[k] = fails(() -> IJ.run(imp, "RGB Color", "slices keep"));
+					for (LUT lut : imp.getLuts()) ends[k] += ", range " + lut.min + " to " + lut.max;
+					ImagePlus rgb = WindowManager.getCurrentImage();
+					check("an RGB stack", "24 12", rgb.getBitDepth() + " " + rgb.getStackSize());
+					found[k] = ((int[]) rgb.getStack().getPixels(1)).clone();
+					ends[k] += ", " + Integer.toHexString(found[k][0]) + ", " + Integer.toHexString(found[k][2399]);
+					closed(rgb);
+					closed(imp);
+				}
+				check("RGB Color, mode " + mode, ends[0], ends[1]);
+				check("the first RGB plane, mode " + mode, true, Arrays.equals(found[0], found[1]));
+			}
 		}
 
 		private static boolean waits(int threads) {

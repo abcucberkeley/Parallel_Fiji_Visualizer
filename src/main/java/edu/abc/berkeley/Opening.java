@@ -774,6 +774,7 @@ final class Opening implements ProgressEstimator.Follower {
 
 		@Override
 		public void setPixels(Object pixels, int n) {
+			UnreadPlane.handed(pixels, n);
 			Opening o = opening;
 			synchronized (o != null ? o : this) {
 				// (ImageJ's setSlice puts the pixels it shows back into the slice it leaves: into

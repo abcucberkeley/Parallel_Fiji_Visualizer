@@ -185,7 +185,7 @@ public final class FastDrawing {
 	// A drawing holds the processor's lock: another thread's drawing meanwhile
 	// would take pixels8 as ready.
 
-	public static final class Shorts extends ShortProcessor {
+	public static final class Shorts extends UnreadPlane.Shorts {
 		private final boolean own;
 		private int after;
 		private int[] colors;
@@ -260,7 +260,7 @@ public final class FastDrawing {
 		}
 	}
 
-	public static final class Floats extends FloatProcessor {
+	public static final class Floats extends UnreadPlane.Floats {
 		private final boolean own;
 		private int after;
 		private int[] colors;
@@ -273,14 +273,14 @@ public final class FastDrawing {
 		private Piece to8Bits() {
 			final double lo = getMin(), scale = 255.0 / (getMax() - lo);
 			if (pixels8 == null) pixels8 = new byte[width * height];
-			final float[] p = (float[]) getPixels();
+			final float[] p = (float[]) raw();
 			final byte[] v = pixels8;
 			return (from, to) -> FastDrawing.to8Bits(p, lo, scale, v, from, to);
 		}
 
 		@Override
 		public synchronized Image createImage() {
-			if ((own || compiled) && getPixels() != null && !(minThreshold != NO_THRESHOLD && lutUpdateMode < NO_LUT_UPDATE)) {
+			if ((own || compiled) && raw() != null && !(minThreshold != NO_THRESHOLD && lutUpdateMode < NO_LUT_UPDATE)) {
 				pieces(own ? 1 : cores, width * height, to8Bits());
 				lutAnimation = true;
 			}
@@ -297,7 +297,7 @@ public final class FastDrawing {
 			if (cm == null) makeDefaultColorModel();
 			boolean anew = colors == null || cm != cm2;
 			if (anew) colors = colors(cm);
-			if (!(own || compiled) || getPixels() == null) {
+			if (!(own || compiled) || raw() == null) {
 				super.updateComposite(rgb, mode);
 				return;
 			}
@@ -314,7 +314,7 @@ public final class FastDrawing {
 
 		@Override
 		public ImageProcessor crop() {
-			Object to = own || compiled ? SparePlanes.next(this, getPixels(), after) : null;
+			Object to = own || compiled ? SparePlanes.next(this, raw(), after) : null;
 			return to == null ? super.crop() : copy(to);
 		}
 
@@ -323,13 +323,13 @@ public final class FastDrawing {
 			ImageProcessor ip = new FloatProcessor(width, height, (float[]) to, getColorModel());
 			ip.setMinAndMax(getMin(), getMax());
 			ip.setInterpolationMethod(interpolationMethod);
-			SparePlanes.copy(getPixels(), to);
+			SparePlanes.copy(raw(), to);
 			return ip;
 		}
 	}
 
 	/** Shown as it is; only a composite takes a loop. */
-	public static final class Bytes extends ByteProcessor {
+	public static final class Bytes extends UnreadPlane.Bytes {
 		private final boolean own;
 		private int after;
 		private int[] colors;

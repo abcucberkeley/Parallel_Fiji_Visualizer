@@ -1030,7 +1030,7 @@ public class EarlyFolderTest {
 				assertTrue(how + ", at " + at() + ": " + said, FailedStepTest.until(() -> at() == 2));
 				HeldOpening.settle();
 				assertEquals(cameras, imp.isComposite());
-				assertEquals(how, 0, imp.getProcessor().get(3, H - 1));
+				assertEquals(how, 0, empty(imp));
 				// (it waited for the step, whose message comes on the event thread after that)
 				HeldOpening.settle();
 				String log = log();
@@ -1095,7 +1095,19 @@ public class EarlyFolderTest {
 		assertTrue(what + ": at " + at() + ": " + said, FailedStepTest.until(() -> at() == 19 && !isCommanded(" Slice [")));
 		HeldOpening.settle();
 		// (its text is at the top)
-		assertEquals(what, 0, imp.getProcessor().get(3, H - 1));
+		assertEquals(what, 0, empty(imp));
+	}
+
+	/** A pixel at the foot of the empty plane that the image has once its step is made: who takes it for data waits for that, and gets the error. */
+	private static int empty(ImagePlus imp) {
+		try {
+			imp.getProcessor();
+			fail("a script takes the empty plane at " + imp.getCurrentSlice());
+		}
+		catch (RuntimeException e) {
+			assertTrue(e.getMessage(), e.getMessage().contains("cannot be read any more"));
+		}
+		return FailedStepTest.pixels(imp)[(H - 1) * imp.getWidth() + 3];
 	}
 
 	private static boolean isCommanded(String command) {

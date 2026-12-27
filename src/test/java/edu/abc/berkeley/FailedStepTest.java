@@ -66,8 +66,8 @@ import ij.process.ImageProcessor;
  * wheel and keys run ImageJ's code.
  */
 public class FailedStepTest {
-	private static final String FORCE_VIRTUAL = "pfv.forceVirtual", TELLS = "\n \nThe window shows an empty plane in its place: do not measure in it."
-		+ "\nThe Log lists what else cannot be read. Go to another slice and back to read this one again.", STAYS = "The window may still show the plane before";
+	private static final String FORCE_VIRTUAL = "pfv.forceVirtual", TELLS = "\n \nThe window shows an empty plane in its place, or what could be read beside the damage: do not measure in it."
+		+ "\nThe Log has the reason. Go to another slice and back to read this one again.", STAYS = "The window may still show the plane before";
 	private static final int W = 16, H = 12;
 
 	@Rule
@@ -398,13 +398,27 @@ public class FailedStepTest {
 		assertTrue(what + ": " + said, said.toString().contains(text + TELLS));
 		assertFalse(what + ": " + said, said.toString().contains(STAYS));
 		assertEquals(what + ", exceptions: " + ended, 0, ended.size());
-		assertTrue(what + ", another picture at slice " + window.getImagePlus().getCurrentSlice(), isEmpty(window.getImagePlus().getProcessor()));
+		assertTrue(what + ", another picture at slice " + window.getImagePlus().getCurrentSlice(), isEmpty(held(window.getImagePlus())));
 		assertTrue(what + ": the slider's thread has ended", slider.isAlive());
 	}
 
 	/** (Left of the text, which reaches the last row's other pixels with some systems' fonts; the files of these tests have no 0 there.) */
 	private static boolean isEmpty(ImageProcessor ip) {
-		return ip.get(0, H - 1) == 0;
+		return java.lang.reflect.Array.getInt(UnreadPlane.raw(ip), W * (H - 1)) == 0;
+	}
+
+	/** The image's processor as it is, by whoever looks: getProcessor() would have an empty slice read again. */
+	private static ImageProcessor held(ImagePlus imp) {
+		try {
+			return (ImageProcessor) field(ImagePlus.class, "ip").get(imp);
+		}
+		catch (Exception e) {
+			throw new AssertionError(e);
+		}
+	}
+
+	static short[] pixels(ImagePlus imp) {
+		return (short[]) UnreadPlane.raw(held(imp));
 	}
 
 	/** What a plugin gets that reads slice n. */
@@ -431,7 +445,7 @@ public class FailedStepTest {
 		assertTold("the wheel afterwards", 1, gone);
 		assertEquals(23, window.getImagePlus().getCurrentSlice());
 		drag('z', 16);
-		assertArrayEquals("back at one that is held", TiffFixture.plane(W, H, 15, 0), (short[]) window.getImagePlus().getProcessor().getPixels());
+		assertArrayEquals("back at one that is held", TiffFixture.plane(W, H, 15, 0), pixels(window.getImagePlus()));
 	}
 
 	@Test
@@ -452,7 +466,7 @@ public class FailedStepTest {
 		Files.write(f.toPath(), whole);
 		wheel(1);
 		assertEquals("the file is back: " + said, 2, messages());
-		assertArrayEquals(TiffFixture.plane(W, H, 19, 0), (short[]) window.getImagePlus().getProcessor().getPixels());
+		assertArrayEquals(TiffFixture.plane(W, H, 19, 0), pixels(window.getImagePlus()));
 	}
 
 	/** The error of a damaged TIFF names no file: the message does. */
@@ -504,7 +518,7 @@ public class FailedStepTest {
 		drag('z', 21);
 		assertTrue(said.toString(), said.toString().contains("f20.tif" + gone + TELLS));
 		assertEquals(21, imp.getCurrentSlice());
-		short[] empty = (short[]) imp.getProcessor().getPixels();
+		short[] empty = pixels(imp);
 		assertFalse("the plane before", java.util.Arrays.equals((short[]) good, empty));
 		// (left of the text, which reaches the last row's other pixels with some systems' fonts)
 		assertEquals(0, empty[W * (H - 1)]);
@@ -521,7 +535,7 @@ public class FailedStepTest {
 		drag('z', 32);
 		wheel(1);
 		assertEquals(33, imp.getCurrentSlice());
-		assertArrayEquals((short[]) new PRT(new File(dir, "f32.tif").getPath(), false).getImp().getProcessor().getPixels(), (short[]) imp.getProcessor().getPixels());
+		assertArrayEquals((short[]) new PRT(new File(dir, "f32.tif").getPath(), false).getImp().getProcessor().getPixels(), pixels(imp));
 		// Everyone else gets the error
 		assertFails("a script", "f20.tif" + gone, () -> imp.getStack().getProcessor(21));
 	}
@@ -579,7 +593,7 @@ public class FailedStepTest {
 
 	private void assertEmpty(String what, ImagePlus imp) {
 		assertEquals(what, 21, imp.getCurrentSlice());
-		assertEquals(what, 0, ((short[]) imp.getProcessor().getPixels())[W * (H - 1)]);
+		assertEquals(what, 0, (pixels(imp))[W * (H - 1)]);
 		assertTrue(what + ": " + said, said.toString().contains("f20.tif" + GONE + "\n \nThe window shows an empty plane"));
 		assertFalse(what + ": " + said, said.toString().contains("Exception"));
 		assertFalse("another file is named: " + said, said.toString().contains("f21.tif"));
@@ -594,7 +608,7 @@ public class FailedStepTest {
 		assertEmpty("the key >", imp);
 		key(imp, true);
 		assertEquals(22, imp.getCurrentSlice());
-		assertTrue(((short[]) imp.getProcessor().getPixels())[W * (H - 1)] != 0);
+		assertTrue((pixels(imp))[W * (H - 1)] != 0);
 		key(imp, false);
 		assertEmpty("the key <", imp);
 		drag('z', 17);
@@ -625,7 +639,7 @@ public class FailedStepTest {
 		wheel(1);   // (to camera B)
 		assertEquals(2, imp.getChannel());
 		assertEquals(12, imp.getFrame());
-		assertEquals(0, ((short[]) imp.getProcessor().getPixels())[W * (H - 1)]);
+		assertEquals(0, (pixels(imp))[W * (H - 1)]);
 		assertTrue(said.toString(), said.toString().contains("scan_CamB_ch0_t0011.tif" + GONE + "\n \nThe window shows an empty plane"));
 		assertFalse(said.toString(), said.toString().contains("Exception"));
 	}
@@ -692,14 +706,14 @@ public class FailedStepTest {
 				}
 				drag('z', tiff ? 16 : 20); // (the first 16 planes are read together)
 				if (tiff) assertTrue(f.delete());
-				short[] before = ((short[]) imp.getProcessor().getPixels()).clone();
+				short[] before = (pixels(imp)).clone();
 				said.reset();
 				ended.clear();
 				StringBuilder is = new StringBuilder();
 				for (int k = 0; k < 2; k++) {
 					wheel(1);
-					boolean same = java.util.Arrays.equals(before, (short[]) imp.getProcessor().getPixels());
-					is.append("slice ").append(imp.getCurrentSlice()).append(same ? " with the picture before" : isEmpty(imp.getProcessor()) ? " empty" : " with another picture").append(", messages: ").append(messages()).append("; ");
+					boolean same = java.util.Arrays.equals(before, pixels(imp));
+					is.append("slice ").append(imp.getCurrentSlice()).append(same ? " with the picture before" : isEmpty(held(imp)) ? " empty" : " with another picture").append(", messages: ").append(messages()).append("; ");
 				}
 				is.append((ended + " " + said).replace(dir.getPath(), "")).append('\n'); // (a Zarr's errors name the chunk's file)
 				if (without == null) {
@@ -897,7 +911,7 @@ public class FailedStepTest {
 				ended.clear();
 				wheel(1);
 				wheel(1);
-				String found = imp.getCurrentSlice() + " " + java.util.Arrays.toString((short[]) imp.getProcessor().getPixels()) + "\n" + ended + "\n" + said;
+				String found = imp.getCurrentSlice() + " " + java.util.Arrays.toString(pixels(imp)) + "\n" + ended + "\n" + said;
 				// (without the frames of ImageJ's report of a command's exception, where the listener is one)
 				found = found.replace(dir.getPath(), "").replaceAll("\\s+at [^\n]*", "");
 				assertTrue(what + ": " + ended + said, found.contains(kind.startsWith("a Zarr") ? "Zarr" : "cannot be read any more"));
@@ -1157,7 +1171,7 @@ public class FailedStepTest {
 		imp.setDisplayRange(900, 4000);
 		assertTrue(new File(dir, "f4.tif").delete());
 		drag('z', 5);
-		short[] shown = (short[]) imp.getProcessor().getPixels();
+		short[] shown = pixels(imp);
 		for (String name : new String[] { "f4.tif", "f5.tif" }) {
 			ij.process.ShortProcessor ip = new ij.process.ShortProcessor(w, h);
 			ip.setMinAndMax(0, 65535);
@@ -1185,7 +1199,7 @@ public class FailedStepTest {
 		assertTrue(new File(dir, "f4.tif").delete());
 		drag('z', 5);
 		float most = 0;
-		for (float p : (float[]) imp.getProcessor().getPixels()) {
+		for (float p : (float[]) UnreadPlane.raw(held(imp))) {
 			assertTrue("" + p, p >= 0 && p <= Float.MAX_VALUE);
 			most = Math.max(most, p);
 		}
@@ -1212,7 +1226,7 @@ public class FailedStepTest {
 		assertTrue(said.toString(), said.toString().contains("Slice 35: f34.tif: Not enough memory to read the plane: "));
 		drag('z', 34);
 		drag('z', 35);
-		assertFalse("read again", isEmpty(imp.getProcessor()));
+		assertFalse("read again", isEmpty(held(imp)));
 	}
 
 	/** The channel that the step does not ask for first cannot be read: CompositeImage asks for it. */
@@ -1311,7 +1325,7 @@ public class FailedStepTest {
 			return null;
 		});
 		assertEquals(21, imp.getCurrentSlice());
-		assertTrue("another slice's picture", isEmpty(imp.getProcessor()));
+		assertTrue("another slice's picture", isEmpty(held(imp)));
 		imp.setSlice(16);
 		assertFails("Duplicate", "turned.tif has changed", () -> new Duplicator().run(imp));
 		assertEquals("told as a step of the window's: " + said, 0, messages());
@@ -1404,7 +1418,7 @@ public class FailedStepTest {
 		assertTrue(f.delete());
 		assertTrue("not yet", ((Opening.Shown) o.imp).raw() instanceof Opening.Planes);
 		pull('z', 25);
-		assertTrue("the step has not ended", until(() -> isEmpty(o.imp.getProcessor())));
+		assertTrue("the step has not ended", until(() -> isEmpty(held(o.imp))));
 		free.countDown();
 		settle();
 		assertTold("the slider", 1, "or its disk cannot be reached");
@@ -1415,7 +1429,7 @@ public class FailedStepTest {
 		Files.write(f.toPath(), whole);
 		wheel(-1);
 		assertEquals("the file is back: " + said, 1, messages());
-		assertFalse("not read again", isEmpty(o.imp.getProcessor()));
+		assertFalse("not read again", isEmpty(held(o.imp)));
 		HeldOpening.settle();
 		assertTrue("virtual with the next plane that can be read", ((Opening.Shown) o.imp).raw() instanceof ParallelVirtualStack);
 	}
@@ -1435,18 +1449,18 @@ public class FailedStepTest {
 			return null;
 		});
 		assertEquals(20, o.imp.getCurrentSlice());
-		assertTrue("another slice's picture", isEmpty(o.imp.getProcessor()));
+		assertTrue("another slice's picture", isEmpty(held(o.imp)));
 		assertFails("the step again", "or its disk cannot be reached", () -> {
 			o.imp.setSlice(20);
 			return null;
 		});
 		Files.write(f.toPath(), whole);
 		o.imp.setSlice(20);
-		assertArrayEquals("the file is back", TiffFixture.plane(W, H, 19, 0), (short[]) o.imp.getProcessor().getPixels());
+		assertArrayEquals("the file is back", TiffFixture.plane(W, H, 19, 0), pixels(o.imp));
 		o.imp.setSlice(21);
 		o.imp.setSlice(20);
 		assertTrue(((Opening.Shown) o.imp).raw() instanceof Opening.Planes);
-		assertArrayEquals((short[]) open(f).getStack().getPixels(20), (short[]) o.imp.getProcessor().getPixels());
+		assertArrayEquals((short[]) open(f).getStack().getPixels(20), pixels(o.imp));
 		o.imp.unlock();
 	}
 
@@ -1604,12 +1618,12 @@ public class FailedStepTest {
 			ImagePlus imp = l.imp;
 			if (shown) show(imp);
 			imp.setSlice(16);
-			short[] held = (short[]) imp.getProcessor().getPixels(), copy = held.clone();
+			short[] held = pixels(imp), copy = held.clone();
 			l.lose();
 			for (int k = 0; k < 3; k++) {
 				try {
 					imp.setSlice(21);
-					fail(what + ", time " + k + ": no error, and " + (isEmpty(imp.getProcessor()) ? "an empty slice" : "the pixels of another slice"));
+					fail(what + ", time " + k + ": no error, and " + (isEmpty(held(imp)) ? "an empty slice" : "the pixels of another slice"));
 				}
 				catch (IllegalStateException e) {
 					// (a file that is gone)
@@ -1620,17 +1634,290 @@ public class FailedStepTest {
 				// (nobody sees an image without a window: it stays where it was)
 				assertEquals(what, shown ? 21 : 16, imp.getCurrentSlice());
 				if (!shown) assertEquals(what + ", as noted", 16, imp.getSlice());
-				if (shown) assertTrue(what, isEmpty(imp.getProcessor()));
-				else assertArrayEquals(what, copy, (short[]) imp.getProcessor().getPixels());
+				if (shown) assertTrue(what, isEmpty(held(imp)));
+				else assertArrayEquals(what, copy, pixels(imp));
 				assertArrayEquals(what + ", the array that a plugin may still have", copy, held);
 			}
 			l.back();
 			imp.setSlice(21);
 			assertEquals(what, 21, imp.getCurrentSlice());
-			assertArrayEquals(what + ", the file is back", (short[]) imp.getStack().getPixels(21), (short[]) imp.getProcessor().getPixels());
-			assertFalse(what, isEmpty(imp.getProcessor()));
+			assertArrayEquals(what + ", the file is back", (short[]) imp.getStack().getPixels(21), pixels(imp));
+			assertFalse(what, isEmpty(held(imp)));
 			if (shown) again();
 		}
+	}
+
+	/** What a script takes from the image: the right slice, or nothing of it at all. */
+	private static void assertTakes(String what, ImagePlus imp, short[] right) throws Exception {
+		int at = imp.getWidth() * (imp.getHeight() - 1);
+		Map<String, Work> ways = new java.util.LinkedHashMap<String, Work>();
+		ways.put("getProcessor", () -> imp.getProcessor().getf(at));
+		ways.put("getPixels", () -> ((short[]) imp.getProcessor().getPixels())[at] & 0xffff);
+		ways.put("getStatistics", () -> imp.getStatistics().mean);
+		ways.put("getPixel", () -> imp.getPixel(0, imp.getHeight() - 1)[0]);
+		ways.put("crop", () -> imp.crop().getProcessor().getf(at));
+		ways.put("a filter of a plugin's", () -> {
+			ImagePlus was = WindowManager.getTempCurrentImage();
+			WindowManager.setTempCurrentImage(imp);
+			try {
+				IJ.runPlugIn(imp, other.Plugin.Reads.class.getName(), "");
+			}
+			finally {
+				WindowManager.setTempCurrentImage(was); // (or the image could be found by it)
+			}
+			return other.Plugin.Reads.read;
+		});
+		double mean = 0;
+		if (right != null) for (short v : right) mean += (v & 0xffff) / (double) right.length;
+		for (Map.Entry<String, Work> way : ways.entrySet()) {
+			if (right == null) assertFails(what + ", " + way.getKey(), "ead", way.getValue()); // ("cannot be read", "Reading the Zarr failed")
+			else assertEquals(what + ", " + way.getKey(), way.getKey().equals("getStatistics") ? mean : right[at] & 0xffff, ((Number) way.getValue().run()).doubleValue(), 1e-6);
+		}
+	}
+
+	/** An image that a script makes of the opened one and never shows: nobody can find it, but its processor tells. */
+	@Test
+	public void anImageThatNobodyShowsNeverKeepsTheSliceBefore() throws Exception {
+		for (String kind : KINDS) for (boolean composite : new boolean[] { false, true }) {
+			String what = kind + (composite ? ", a composite of a script's" : ", an image of a script's");
+			Losing l = new Losing(kind, what.replaceAll("[^a-zA-Z]", ""));
+			if (composite) l.imp.setDimensions(2, 20, 1);
+			ImagePlus its = composite ? new CompositeImage(l.imp, IJ.COLOR) : new ImagePlus("its", l.imp.getStack());
+			its.setSlice(16);
+			ImageProcessor other = l.imp.getStack().getProcessor(16);
+			short[] held = pixels(its), copy = held.clone();
+			l.lose();
+			for (int k = 0; k < 2; k++) {
+				assertFails(what, "", () -> {
+					its.setSlice(21);
+					return null;
+				});
+				its.setSlice(21); // (ImageJ reads nothing where it is)
+				assertTakes(what, its, null);
+				if (kind.equals("a TIFF")) break; // (all its slices are gone)
+				its.setSlice(30);
+				assertTakes(what + ", the next slice", its, (short[]) l.imp.getStack().getPixels(30));
+			}
+			assertArrayEquals(what + ", the array that the script may still have", copy, held);
+			assertArrayEquals(what + ", another processor", copy, (short[]) other.getPixels());
+			if (its.getCurrentSlice() != 21) assertFails(what, "", () -> {
+				its.setSlice(21);
+				return null;
+			});
+			l.back();
+			assertTakes(what + ", the file is back", its, (short[]) l.imp.getStack().getPixels(21));
+		}
+	}
+
+	/** The window rests at an empty slice: who works on the slice shown gets the error, or the slice once it can be read, and the window has it then too. */
+	@Test
+	public void whoStartsAtAnEmptySliceGetsTheErrorOrTheSlice() throws Exception {
+		File measured = new File(tmp.getRoot(), "measured.txt");
+		for (String kind : KINDS) for (String way : new String[] { "a script", "getPixel(0, " + (H - 1) + ")", "getValue(\"Mean\")", "getValue(0, " + (H - 1) + ")" }) {
+			String what = kind + ", " + way;
+			Losing l = new Losing(kind, what.replaceAll("[^a-zA-Z]", ""));
+			show(l.imp);
+			l.lose();
+			drag('z', 21);
+			assertTrue(what, isEmpty(held(l.imp)));
+			for (boolean back : new boolean[] { false, true }) {
+				if (back) l.back();
+				if (way.equals("a script")) assertTakes(what, l.imp, back ? (short[]) l.imp.getStack().getPixels(21) : null);
+				else {
+					Thread macro = macro(l.imp, "File.saveString(" + way + ", \"" + measured.getPath().replace('\\', '/') + "\");");
+					macro.join(20000);
+					assertFalse(what, macro.isAlive());
+					assertEquals(what + ", measured", back, measured.exists());
+				}
+				assertEquals(what, 21, l.imp.getCurrentSlice());
+				if (back) assertArrayEquals(what + ", the window", (short[]) l.imp.getStack().getPixels(21), pixels(l.imp));
+				else assertTrue(what + ", the window", isEmpty(held(l.imp)));
+				assertFalse(what, l.imp.isLocked());
+			}
+			measured.delete();
+			again();
+		}
+	}
+
+	/** ImageJ's commands that read the pixels in ways that no processor can see, or change them. */
+	@Test
+	public void imageJsCommandsThatReadOnTheirOwnGetTheErrorOrTheSlice() throws Exception {
+		Map<String, Work> ways = new java.util.LinkedHashMap<String, Work>();
+		ImagePlus[] on = new ImagePlus[1];
+		File pgm = new File(tmp.getRoot(), "saved.pgm");
+		ways.put("Create Mask", () -> ((byte[]) on[0].createThresholdMask().getPixels()).clone());
+		ways.put("Create Selection", () -> {
+			IJ.runPlugIn(on[0], "ij.plugin.filter.ThresholdToSelection", "");
+			return on[0].getRoi().getBounds() + " " + on[0].getRoi().size();
+		});
+		ways.put("Straighten", () -> {
+			on[0].setRoi(new ij.gui.PolygonRoi(new int[] { 1, 6, 12 }, new int[] { 1, 5, 8 }, 3, ij.gui.Roi.POLYLINE));
+			return new ij.plugin.Straightener().straighten(on[0], on[0].getRoi(), 3).getPixelsCopy();
+		});
+		ways.put("the profile of a bent line", () -> {
+			on[0].setRoi(new ij.gui.PolygonRoi(new int[] { 1, 6, 12 }, new int[] { 1, 5, 8 }, 3, ij.gui.Roi.POLYLINE));
+			return new ij.gui.ProfilePlot(on[0]).getProfile();
+		});
+		ways.put("the profile of a line", () -> {
+			on[0].setRoi(new ij.gui.Line(1, 1, 12, 8));
+			return new ij.gui.ProfilePlot(on[0]).getProfile();
+		});
+		ways.put("PGM", () -> {
+			on[0].deleteRoi();
+			IJ.runPlugIn(on[0], "ij.plugin.PNM_Writer", pgm.getPath());
+			return Files.readAllBytes(pgm.toPath());
+		});
+		ways.put("a filter that changes the pixels", () -> {
+			on[0].deleteRoi();
+			new ij.plugin.filter.PlugInFilterRunner(new ij.plugin.filter.PlugInFilter() {
+				@Override
+				public int setup(String arg, ImagePlus imp) {
+					return DOES_ALL;
+				}
+
+				@Override
+				public void run(ImageProcessor ip) {
+					ip.invert();
+				}
+			}, "", "");
+			return held(on[0]).getPixelsCopy();
+		});
+		for (Map.Entry<String, Work> way : ways.entrySet()) {
+			String what = way.getKey();
+			Losing l = new Losing("a folder", what.replaceAll("[^a-zA-Z]", ""));
+			show(l.imp);
+			l.lose();
+			drag('z', 21);
+			assertTrue(what, isEmpty(held(l.imp)));
+			ImagePlus right = null;
+			for (boolean back : new boolean[] { false, true }) {
+				if (back) {
+					l.back();
+					right = new ImagePlus("right", l.imp.getStack().getProcessor(21).duplicate());
+				}
+				ImageProcessor of = back ? right.getProcessor() : null;
+				double at = back ? (of.getMin() + of.getMax()) / 2 : 5;
+				Object[] got = new Object[2];
+				for (int i = back ? 0 : 1; i < 2; i++) {
+					on[0] = i == 0 ? right : l.imp;
+					held(on[0]).setThreshold(at, 65535, ImageProcessor.NO_LUT_UPDATE);
+					ImagePlus was = WindowManager.getTempCurrentImage();
+					WindowManager.setTempCurrentImage(on[0]);
+					try {
+						if (back) got[i] = way.getValue().run();
+						else assertFails(what, "cannot be read any more", way.getValue());
+					}
+					finally {
+						WindowManager.setTempCurrentImage(was);
+					}
+				}
+				if (back) assertArrayEquals(what, new Object[] { got[0] }, new Object[] { got[1] });
+				else assertTrue(what + ", the window", isEmpty(held(l.imp)));
+				assertFalse(what, l.imp.isLocked());
+			}
+			again();
+		}
+	}
+
+	/** Who only shows an empty slice, or changes how it is shown, is not refused. */
+	@Test
+	public void whatOnlyShowsAnEmptySliceIsNotRefused() throws Exception {
+		Losing l = new Losing("a folder", "shows");
+		ImagePlus imp = l.imp;
+		show(imp);
+		l.lose();
+		drag('z', 21);
+		WindowManager.setTempCurrentImage(imp);
+		new ij.plugin.LutLoader().run("fire");
+		imp.setDisplayRange(3, 300);
+		imp.updateAndDraw();
+		imp.getImage();
+		assertEquals(40, imp.getStack().getSize());
+		imp.getFileInfo();
+		imp.setRoi(1, 1, 3, 3);
+		settle();
+		assertTrue(isEmpty(held(imp)));
+		assertEquals("300.0", "" + held(imp).getMax());
+		wheel(1);
+		assertArrayEquals((short[]) imp.getStack().getPixels(22), pixels(imp));
+		assertEquals(ended.toString(), 0, ended.size());
+	}
+
+	/** A plugin that ImageJ tells of each change of the image, and that measures it then: a plot of it that follows the slices, say. ImageJ calls it on the event thread, with nothing but Java before it. */
+	@Test
+	public void aPluginThatMeasuresAtEachChangeGetsTheErrorOrTheSlice() throws Exception {
+		Losing l = new Losing("a folder", "listens");
+		show(l.imp);
+		l.lose();
+		drag('z', 21);
+		String[] got = other.Plugin.listens(l.imp);
+		l.imp.updateAndDraw();
+		settle();
+		assertEquals("IllegalStateException", got[0]);
+		l.back();
+		got = other.Plugin.listens(l.imp);
+		l.imp.updateAndDraw();
+		settle();
+		assertEquals("" + (float) (((short[]) l.imp.getStack().getPixels(21))[0] & 0xffff), got[0]);
+		assertEquals(ended.toString(), 0, ended.size());
+	}
+
+	/** Where ImageJ's second step to the lost slice brings no error, the slice is no data all the same. */
+	@Test
+	public void theSecondStepLeavesNothingToMeasure() throws Exception {
+		for (String kind : KINDS) for (boolean two : new boolean[] { false, true }) {
+			String what = kind + (two ? ", two images on one stack" : ", setSliceWithoutUpdate");
+			Losing l = new Losing(kind, what.replaceAll("[^a-zA-Z]", ""));
+			l.imp.setDimensions(1, 40, 1);
+			l.imp.setOpenAsHyperStack(true);
+			show(l.imp);
+			StackWindow first = window, second = two ? windowOf(new ImagePlus("two", l.imp.getStack())) : null;
+			l.lose();
+			assertFails(what, "", () -> {
+				if (two) l.imp.setPosition(1, 21, 1);
+				else l.imp.setSliceWithoutUpdate(21);
+				return null;
+			});
+			try {
+				if (two) l.imp.setPosition(1, 21, 1);
+				else l.imp.setSliceWithoutUpdate(21);
+			}
+			catch (RuntimeException e) {
+				// (as well)
+			}
+			assertTakes(what, l.imp, null);
+			l.back();
+			assertTakes(what + ", the file is back", l.imp, (short[]) l.imp.getStack().getPixels(21));
+			if (two) end(second);
+			window = first;
+			again();
+		}
+	}
+
+	/** Slice 20 of a block of slices is damaged. Read alone its neighbours come without an error, and so might one that is damaged as well: they are shown under a line that says so, but nobody gets them as data. */
+	@Test
+	public void aSliceBesideDamageIsNoData() throws Exception {
+		int w = 300, h = 60;
+		File f = TiffFixture.writeZstd(new File(tmp.getRoot(), "beside.tif"), w, h, 40, 20);
+		byte[] b = Files.readAllBytes(f.toPath());
+		b[strip(b, 3 * 19) + 4] = 7;
+		b[strip(b, 3 * 19) + 5] = 7;
+		Files.write(f.toPath(), b);
+		ImagePlus imp = open(f);
+		ParallelVirtualStack its = (ParallelVirtualStack) imp.getStack();
+		its.setReadAhead(true); // (or no plane is read alone)
+		show(imp);
+		assertFails("the damaged one", "", () -> its.getProcessor(20));
+		for (int n : new int[] { 1, 38, 5, 23, 3, 36, 24 }) {
+			if (n < 17 || n > 32) assertArrayEquals("slice " + n, TiffFixture.plane(w, h, n - 1, 0), (short[]) its.getPixels(n));
+			else assertFails("slice " + n + " after a jump", "", () -> its.getPixels(n));
+		}
+		drag('z', 23);
+		short[] shown = pixels(imp), right = TiffFixture.plane(w, h, 22, 0);
+		assertEquals("its foot, below the line", right[w * h - 1], shown[w * h - 1]);
+		assertFalse("the line over it", java.util.Arrays.equals(right, shown));
+		assertTakes("beside damage", imp, null);
+		assertEquals(said.toString(), 1, messages());
 	}
 
 	private static List<?> noted(ImagePlus imp) throws Exception {
@@ -1658,7 +1945,7 @@ public class FailedStepTest {
 					imp.setSlice(21);
 					return null;
 				});
-				assertTrue(isEmpty(imp.getProcessor()));
+				assertTrue(isEmpty(held(imp)));
 			}
 		}
 		finally {
@@ -1755,7 +2042,7 @@ public class FailedStepTest {
 				current.set(null, before);
 			}
 			assertEquals(kind, 21, l.imp.getCurrentSlice());
-			assertTrue(kind, isEmpty(l.imp.getProcessor()));
+			assertTrue(kind, isEmpty(held(l.imp)));
 			assertEquals(kind + ": " + said, 0, messages());
 			again();
 		}
@@ -1806,19 +2093,19 @@ public class FailedStepTest {
 					return null;
 				});
 				assertEquals(what, 12, ((Opening.Shown) imp).shown());
-				assertTrue(what, isEmpty(imp.getProcessor()));
+				assertTrue(what, isEmpty(held(imp)));
 			}
 			// (from there to a place that is there: no error for the one it leaves)
 			imp.setPosition(2, 6, 3);
 			assertEquals(what, 60, ((Opening.Shown) imp).shown());
-			assertFalse(what, isEmpty(imp.getProcessor()));
+			assertFalse(what, isEmpty(held(imp)));
 			assertFails(what + ", back", "Reading the Zarr failed", () -> {
 				imp.setPosition(2, 6, 1);
 				return null;
 			});
 			Files.write(chunk.toPath(), was);
 			imp.setPosition(2, 6, 1);
-			assertFalse(what + ", the file is back", isEmpty(imp.getProcessor()));
+			assertFalse(what + ", the file is back", isEmpty(held(imp)));
 			if (!own) imp.unlock();
 			again();
 		}
@@ -1861,7 +2148,7 @@ public class FailedStepTest {
 				return null;
 			});
 			assertEquals(kind, false, field(ImagePlus.class, "noUpdateMode").get(l.imp));
-			assertTrue(kind, isEmpty(l.imp.getProcessor()));
+			assertTrue(kind, isEmpty(held(l.imp)));
 			l.back();
 			QuietCanvas canvas = (QuietCanvas) window.getCanvas();
 			int before = canvas.drawn;
@@ -1885,7 +2172,7 @@ public class FailedStepTest {
 			set(ij.gui.ImageCanvas.class, window.getCanvas(), "imp", imp);
 			imp.setRoi(roi);
 			imp.setOverlay(overlay);
-			ImageProcessor ip = imp.getProcessor();
+			ImageProcessor ip = held(imp);
 			ip.snapshot();
 			imp.changes = false;
 			l.lose();
@@ -1895,7 +2182,7 @@ public class FailedStepTest {
 			});
 			assertNull(kind + ", Undo", ip.getSnapshotPixels());
 			assertTrue(kind, isEmpty(ip));
-			assertSame(kind, ip, imp.getProcessor());
+			assertSame(kind, ip, held(imp));
 			assertSame(kind, roi, imp.getRoi());
 			assertSame(kind, overlay, imp.getOverlay());
 			assertFalse(kind, imp.changes);
@@ -1981,7 +2268,7 @@ public class FailedStepTest {
 			settle();
 			assertTrue(step + " told nothing: " + said + ended, (said.toString() + ended).contains("macro.tif cannot be read any more"));
 			assertEquals(step + " told as a step of the window's: " + said, 0, messages());
-			assertTrue(step + ", another slice's picture at " + imp.getCurrentSlice(), imp.getCurrentSlice() > 16 && isEmpty(imp.getProcessor()));
+			assertTrue(step + ", another slice's picture at " + imp.getCurrentSlice(), imp.getCurrentSlice() > 16 && isEmpty(held(imp)));
 			close();
 			listen();
 		}

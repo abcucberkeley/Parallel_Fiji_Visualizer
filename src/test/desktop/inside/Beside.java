@@ -70,6 +70,7 @@ abstract class Beside {
 				else if (group.equals("save")) Saves.all();
 				else if (group.equals("commands")) Saves.imageJs();
 				else if (group.equals("other")) Others.all();
+				else if (group.equals("lost")) Lost.all();
 				else check("group", "a group of this name", false, group);
 			}
 		}

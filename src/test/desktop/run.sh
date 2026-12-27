@@ -25,6 +25,6 @@ jar cfm "$(path "$out/classes/agent.jar")" "$(path "$out/classes/manifest")" -C 
 printf 'Plugins, "PFV Desktop Check", edu.abc.berkeley.DeskPlugin\n' > "$out/classes/inside/plugins.config"
 jar cf "$(path "$plugins/PFV_Desktop_Check.jar")" -C "$(path "$out/classes/inside")" .
 mkdir -p "$(dirname "$plugins")/scripts/Plugins"
-cp inside/PFV_Desktop_Script.groovy "$(dirname "$plugins")/scripts/Plugins/"
+cp inside/PFV_Desktop_*.groovy "$(dirname "$plugins")/scripts/Plugins/"
 if [ "$last" != - ]; then last=$(path "$last"); fi
 exec java -Xmx3g -Dapple.awt.UIElement=false -cp "$(path "$out/classes/outside")$sep$(path "$ij")" edu.abc.berkeley.Desk "$(path "$fiji")" "$(path "$jar")" "$last" "$(path "$out")" "$*"

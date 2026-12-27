@@ -24,6 +24,7 @@ final class Hand {
 	private final Robot robot;
 	/** What mouseWheel must be given for one step of the wheel towards the user (found by calibrate). */
 	private int notch = 1;
+	private boolean dragged;
 
 	Hand() throws Exception {
 		robot = new Robot();
@@ -146,8 +147,9 @@ final class Hand {
 		w.setBounds(tx, ty, 170, 60);
 		w.setAlwaysOnTop(true);
 		boolean[] began = { false }, taken = { false };
-		CountDownLatch ended = new CountDownLatch(1);
+		CountDownLatch under = new CountDownLatch(1), ended = new CountDownLatch(1);
 		DragSource source = new DragSource();
+		source.addDragSourceMotionListener(e -> under.countDown());
 		source.createDefaultDragGestureRecognizer(tile, DnDConstants.ACTION_COPY, g -> {
 			began[0] = true;
 			g.startDrag(DragSource.DefaultCopyDrop, new Held(files), new DragSourceAdapter() {
@@ -157,7 +159,28 @@ final class Hand {
 		});
 		EventQueue.invokeAndWait(() -> w.setVisible(true));
 		robot.delay(400);
-		drag(tx + 60, ty + 30, x, y, 40, 8, null, null);
+		// The first drag of a program can take Java more than the second that a drag takes here. A button let go before the
+		// system carries the files is a release that it never sees: it holds them for ever. So move on once it does, as a hand
+		// does that sees them hang on the pointer.
+		moveTo(tx + 60, ty + 30);
+		press();
+		robot.delay(200);
+		long pressed = System.nanoTime();
+		int from = tx + 60;
+		for (int k = 0; under.getCount() > 0 && ended.getCount() > 0 && System.nanoTime() - pressed < 10_000_000_000L; k++) {
+			from = tx + 70 + k % 40;
+			robot.mouseMove(from, ty + 30);
+			robot.delay(20);
+		}
+		long ms = (System.nanoTime() - pressed) / 1_000_000;
+		if (ms > 500 || !dragged) System.out.println("note " + (dragged ? "a" : "the first") + " drag was under way " + (under.getCount() > 0 ? "not even " : "") + "after " + ms + " ms");
+		dragged = true;
+		for (int k = 1; k <= 40; k++) {
+			robot.mouseMove(from + (x - from) * k / 40, ty + 30 + (y - ty - 30) * k / 40);
+			robot.delay(8);
+		}
+		robot.delay(250);
+		release();
 		if (atOnce != null) atOnce.run();
 		boolean over = ended.await(15, TimeUnit.SECONDS);
 		if (!over) key(KeyEvent.VK_ESCAPE);

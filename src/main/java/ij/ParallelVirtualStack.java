@@ -17,6 +17,7 @@ import edu.abc.berkeley.FastPlanes;
 import edu.abc.berkeley.FolderPlanes;
 import edu.abc.berkeley.HeapFit;
 import edu.abc.berkeley.TiffImage;
+import edu.abc.berkeley.UnreadPlane;
 import edu.abc.berkeley.ZarrImage;
 
 /**
@@ -615,15 +616,62 @@ public class ParallelVirtualStack extends VirtualStack {
 	/** Reads the block of plane z of channel c and time point t while the caller waits. */
 	private Object readOnRequest(int c, int z, int t) {
 		if (isHeld(c, z, t)) return readAlone(c, z, t);
-		Box b = boxFor(c, z, t);
+		Box b = damagedAt(c, z, t);
+		if (b == null) b = boxFor(c, z, t);
+		if (b.c1 - b.c0 > 1 || b.t1 - b.t0 > 1)
+			try {
+				return readOnRequest(c, z, t, b);
+			}
+			catch (RuntimeException e) {
+				// A chunk of another channel or time point may be the one that cannot be read
+				b = runAlongZ(c, c + 1, z, t, run);
+			}
 		try {
-			return readOnRequest(c, z, t, b);
+			Object pixels = readOnRequest(c, z, t, b);
+			damaged.remove(b);
+			return pixels;
 		}
 		catch (RuntimeException e) {
-			// A chunk of another channel or time point may be the one that cannot be read
-			if (b.c1 - b.c0 == 1 && b.t1 - b.t0 == 1) throw e;
-			return readOnRequest(c, z, t, runAlongZ(c, c + 1, z, t, run));
+			isDamaged(b, e);
+			throw e;
 		}
+	}
+
+	/**
+	 * The blocks, of one channel and time point, in which damage was seen. A plane of
+	 * such a block is only given with the whole block: read alone it may come without
+	 * an error though it is damaged itself, or with an error of its neighbour's lost.
+	 */
+	private final ArrayList<Box> damaged = new ArrayList<Box>();
+
+	private Box damagedAt(int c, int z, int t) {
+		for (Box b : damaged) if (b.holds(c, z, t)) return b;
+		return null;
+	}
+
+	/** Notes the block that could not be read because of e. Not of a folder, whose planes are read each for itself, nor if the file is gone or another one now, which TiffImage and ZarrImage tell by an IllegalStateException. */
+	private void isDamaged(Box b, Throwable e) {
+		if (folder != null || !(e instanceof RuntimeException) || e instanceof IllegalStateException || b.planes() == 1 || b.c1 - b.c0 > 1 || b.t1 - b.t0 > 1) return;
+		for (Box d : damaged) if (d.equals(b)) return;
+		damaged.add(b);
+	}
+
+	/** For the window to show, never as data: plane n of a block in which damage was seen, read alone, with a line over it that says so. Null if there is none. */
+	private ImageProcessor besideDamage(int n, String name) {
+		int i = planeOf(n) - 1, c = i % channels, z = (i / channels) % depth, t = i / (channels * depth);
+		Object pixels;
+		synchronized (this) {
+			if (damagedAt(c, z, t) == null) return null;
+			try {
+				pixels = readBox(c, c + 1, z, z + 1, t, t + 1, false)[0];
+			}
+			catch (RuntimeException | OutOfMemoryError e) {
+				return null;
+			}
+		}
+		if (pixels == null) return null;
+		ImageProcessor ip = UnreadPlane.processor(getWidth(), getHeight(), pixels, getColorModel());
+		return says(ip, "Damage beside it, may be wrong: " + name, Color.black);
 	}
 
 	/** Reads a plane that could not be read with those of its block, or says why it cannot be. */
@@ -833,6 +881,7 @@ public class ParallelVirtualStack extends VirtualStack {
 	private void readBoxAhead(Box b) {
 		Block block = null;
 		boolean outOfMemory = false, failed = false;
+		Throwable why = null;
 		try {
 			block = read(b, false);
 		}
@@ -843,10 +892,12 @@ public class ParallelVirtualStack extends VirtualStack {
 		catch (Throwable e) {
 			// The read on request will report it
 			failed = true;
+			why = e;
 		}
 		synchronized (this) {
 			if (outOfMemory) aheadFailed = true;
 			if (failed) failedAhead = b;
+			if (failed) isDamaged(b, why);
 			if (block != null) aheadBlock = block;
 			aheadThread = null;
 			notifyAll();
@@ -1061,6 +1112,7 @@ public class ParallelVirtualStack extends VirtualStack {
 			return;
 		if (n<1 || n>nSlices)
 			throw new IllegalArgumentException("Argument out of range: "+n);
+		deleted = n;
 		if (hasImage()) {
 			if (planeOfSlice == null) {
 				planeOfSlice = new int[nSlices];
@@ -1079,6 +1131,13 @@ public class ParallelVirtualStack extends VirtualStack {
 		nSlices--;
 	}
 	
+	private int deleted;
+
+	/** The slice that was deleted last: the one that has its number now was the next. */
+	public int deleted() {
+		return deleted;
+	}
+
 	/** Deletes the last slice in the stack. */
 	@Override
 	public void deleteLastSlice() {
@@ -1101,16 +1160,7 @@ public class ParallelVirtualStack extends VirtualStack {
 		were 1<=n<=nslices. */
 	@Override
 	public void setPixels(Object pixels, int n) {
-		left = Thread.currentThread().getId() << 32 | n;
-	}
-
-	/** The slice that this thread's ImageJ has just left for another one, for which it tells its pixels to the stack (0: not known), and the thread. */
-	private volatile long left;
-
-	/** See FailedStep. */
-	public int leftSlice() {
-		long l = left;
-		return l >>> 32 == (Thread.currentThread().getId() & 0xffffffffL) ? (int) l : 0;
+		UnreadPlane.handed(pixels, n);
 	}
 
    /** Returns an ImageProcessor for the specified slice,
@@ -1139,7 +1189,7 @@ public class ParallelVirtualStack extends VirtualStack {
 						ip.set(i,value++);
 				}
 			}
-			label(ip, ""+n, Color.white);
+			label(ip, ""+n, Color.white, null);
 			return ip;
 		}
 		int after = nSlices - n, slice = n;
@@ -1184,19 +1234,18 @@ public class ParallelVirtualStack extends VirtualStack {
 
 	/** Slice n, which could not be read because of e: an empty plane for a step of the window's; who else asked gets e, and the image that was to show it the empty plane (see FailedStep). */
 	public ImageProcessor failed(int n, Throwable e) {
-		if (n >= 1 && n <= nSlices) {
-			String name = nameOf(n);
-			ImageProcessor empty = failedStep.instead(this, n, name, e, () -> unread(folder != null ? name : "slice " + n + " of " + name));
+		if (n >= 1 && n <= nSlices && hasImage()) {
+			String name = folder != null ? folder.fileName(planeOf(n) - 1) : tiff != null ? tiff.title : zarr.title;
+			ImageProcessor empty = failedStep.instead(this, n, planeOf(n), name, e, () -> {
+				String what = folder != null ? name : "slice " + n + " of " + name;
+				ImageProcessor beside = besideDamage(n, what);
+				return beside != null ? beside : unread(what);
+			});
 			if (empty != null) return empty;
 			e = failedStep.toCaller(name, e);
 		}
 		if (e instanceof Error) throw (Error) e;
 		throw (RuntimeException) e;
-	}
-
-	/** The name of the file that slice n is read from (of a stack that is, not of an image's). */
-	public String nameOf(int n) {
-		return folder != null ? folder.fileName(planeOf(n) - 1) : tiff != null ? tiff.title : zarr.title;
 	}
 
 	/**
@@ -1206,11 +1255,14 @@ public class ParallelVirtualStack extends VirtualStack {
 	 */
 	private ImageProcessor unread(String name) {
 		int w = getWidth(), h = getHeight();
-		ImageProcessor ip = bitDepth == 8 ? new ByteProcessor(w, h) : bitDepth == 16 ? new ShortProcessor(w, h) : bitDepth == 24 ? new ColorProcessor(w, h) : new FloatProcessor(w, h);
-		if (bitDepth != 24) ip.setColorModel(getColorModel());
+		ImageProcessor ip = UnreadPlane.processor(w, h, bitDepth == 8 ? new byte[w * h] : bitDepth == 16 ? new short[w * h] : bitDepth == 24 ? new int[w * h] : new float[w * h], getColorModel());
+		return says(ip, "Cannot be read: " + name, null);
+	}
+
+	private ImageProcessor says(ImageProcessor ip, String msg, Color behind) {
 		// (the text is as bright as the range allows, and the window has its own)
 		if (bitDepth == 16 || bitDepth == 32) ip.setMinAndMax(0, bitDepth == 16 ? 65535 : Float.MAX_VALUE);
-		label(ip, "Cannot be read: " + name, Color.white);
+		label(ip, msg, Color.white, behind);
 		return ip;
 	}
 
@@ -1219,22 +1271,24 @@ public class ParallelVirtualStack extends VirtualStack {
 		ImageProcessor fast = FastPlanes.processor(w, h, pixels, cm, after);
 		if (fast != null)
 			return fast;
-		if (pixels instanceof byte[])
-			return new ByteProcessor(w, h, (byte[]) pixels, cm);
-		if (pixels instanceof short[])
-			return new ShortProcessor(w, h, (short[]) pixels, cm);
-		if (pixels instanceof int[])
-			return new ColorProcessor(w, h, (int[]) pixels);
-		return new FloatProcessor(w, h, (float[]) pixels, cm);
-	 }
-	 private void label(ImageProcessor ip, String msg, Color color) {
+		return UnreadPlane.processor(w, h, pixels, cm);
+	}
+
+	/** The pixels of the image's plane, read again; e if its slice was deleted since. */
+	public Object again(int plane, RuntimeException e) {
+		for (int n = 1; n <= nSlices; n++) if (planeOf(n) == plane) return UnreadPlane.raw(getProcessor(n));
+		throw e;
+	}
+
+	 private void label(ImageProcessor ip, String msg, Color color, Color behind) {
 		int size = getHeight()/20;
 		if (size<9) size=9;
 		Font font = new Font("Helvetica", Font.PLAIN, size);
 		ip.setFont(font);
 		ip.setAntialiasedText(true);
 		ip.setColor(color);
-		ip.drawString(msg, size, size*2);
+		if (behind == null) ip.drawString(msg, size, size*2);
+		else ip.drawString(msg, size, size*2, behind);
 	}
  
 	/** Currently not implemented */
@@ -1251,7 +1305,7 @@ public class ParallelVirtualStack extends VirtualStack {
 
 	@Override
 	public int getSize() {
-		if (failedStep != null && failedStep.hasEmpty()) failedStep.asked(this);
+		asked();
 		return nSlices;
 	}
 
@@ -1287,8 +1341,13 @@ public class ParallelVirtualStack extends VirtualStack {
 	/** Always return true. */
 	@Override
 	public boolean isVirtual() {
-		if (failedStep.hasEmpty()) failedStep.asked(this);
+		asked();
 		return true;
+	}
+
+	/** See FailedStep.asked. (ImageJ's constructors may ask before there is one.) */
+	private void asked() {
+		if (failedStep != null && failedStep.hasEmpty()) failedStep.asked(this);
 	}
 
    /** Does nothing. */

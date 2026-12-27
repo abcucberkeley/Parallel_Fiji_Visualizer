@@ -59,7 +59,7 @@ public final class FastPlanes {
 	 * reflection, which Java refuses for a class it cannot see.
 	 */
 	public static class Stack extends ImageStack {
-		private final boolean own;
+		private final boolean own, early;
 		private double min = Double.MAX_VALUE, max;
 		/** Whether min and max are the stack's. */
 		private boolean known = true;
@@ -68,12 +68,14 @@ public final class FastPlanes {
 		Stack(int width, int height, ColorModel cm, boolean own) {
 			super(width, height, cm);
 			this.own = own;
+			early = false;
 		}
 
 		/** Of size planes, none of them there yet (see Opening). */
 		Stack(int width, int height, int size) {
 			super(width, height, size);
-			this.own = false;
+			own = false;
+			early = true; // (its image may turn virtual, and then come to a plane that cannot be read)
 		}
 
 		@Override
@@ -100,12 +102,15 @@ public final class FastPlanes {
 
 		@Override
 		public ImageProcessor getProcessor(int n) {
-			if (!(own || checked) || !known || n < 1 || n > getSize()) return super.getProcessor(n);
+			if (!(own || checked || early) || !known || n < 1 || n > getSize()) return super.getProcessor(n);
 			Object pixels = getPixels(n);
-			ImageProcessor ip = FastDrawing.empty(getWidth(), getHeight(), pixels, getColorModel(), own);
-			if (ip == null) return super.getProcessor(n);
-			ip.setPixels(pixels);
-			FastDrawing.after(ip, getSize() - n);
+			ImageProcessor ip = own || checked ? FastDrawing.empty(getWidth(), getHeight(), pixels, getColorModel(), own) : null;
+			if (ip != null) {
+				ip.setPixels(pixels);
+				FastDrawing.after(ip, getSize() - n);
+			}
+			else if (early) ip = UnreadPlane.processor(getWidth(), getHeight(), pixels, getColorModel());
+			else return super.getProcessor(n);
 			if (min != Double.MAX_VALUE) ip.setMinAndMax(min, max);
 			if (cTable != null) ip.setCalibrationTable(cTable);
 			if (numbered) ip.setSliceNumber(n);

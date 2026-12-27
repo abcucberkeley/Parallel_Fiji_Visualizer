@@ -1322,7 +1322,7 @@ final class ByHand {
 		}
 		is(i, p, slice, plane);
 		if (told != message) throw new Wrong(message ? "a message why" : "no message again", said.isEmpty() ? "none" : said);
-		if (message && !said.contains("The window shows an empty plane in its place: do not measure in it")) throw new Wrong("that the window shows an empty plane", said);
+		if (message && !said.contains("The window shows an empty plane in its place")) throw new Wrong("that the window shows an empty plane", said);
 		return said;
 	}
 
