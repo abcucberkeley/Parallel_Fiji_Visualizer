@@ -365,6 +365,8 @@ final class Opening implements ProgressEstimator.Follower {
 			if (stack.at(n) == null) stack.put(planes[n - 1], n);
 		state = State.WHOLE;
 		stack.opening = null;
+		stack.early = false;
+		UnreadPlane.free(image);
 		notifyAll();
 	}
 

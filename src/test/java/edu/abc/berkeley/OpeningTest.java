@@ -136,6 +136,21 @@ public class OpeningTest {
 	}
 
 	/** What changes the stack waits, and changes the complete one. */
+	/** Its processors ask at each pixel whether theirs is an empty slice (see UnreadPlane) only until every plane is there: from then on they are as fast as those of any image in memory. */
+	@Test
+	public void theGuardEndsWithTheRead() throws Exception {
+		HeldOpening o = held();
+		assertTrue(raw(o.imp).getProcessor(1) instanceof UnreadPlane.Plane);
+		assertNotNull(((UnreadPlane.Plane) o.imp.getProcessor()).guard());
+		o.go();
+		assertNull(((UnreadPlane.Plane) o.imp.getProcessor()).guard());
+		ImageProcessor next = raw(o.imp).getProcessor(2);
+		assertTrue(!(next instanceof UnreadPlane.Plane) || ((UnreadPlane.Plane) next).guard() == null);
+		o.imp.setSlice(30);
+		assertEquals(29, id(o.imp.getProcessor()));
+		o.close();
+	}
+
 	@Test
 	public void changesWait() throws Exception {
 		HeldOpening o = held();

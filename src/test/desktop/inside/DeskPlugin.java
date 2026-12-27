@@ -172,6 +172,9 @@ public class DeskPlugin implements PlugIn {
 		case "images": return edt(DeskPlugin::images);
 		case "canvas": return edt(() -> on(image(a[0]).getCanvas()));
 		case "paint": return edt(() -> { ImagePlus i = image(a[0]); if (a[1].equals("canvas")) i.getCanvas().repaint(); else i.getWindow().repaint(); return ""; });
+		// (a line, and the slider at once at a slice that a hand cannot be sure to hit)
+		case "line": return edt(() -> { image(a[0]).setRoi(new Line(20, 20, 80, 60)); return ""; });
+		case "jump": return edt(() -> { for (Component c : bar(image(a[0]), "z").getComponents()) if (c instanceof Scrollbar) { ((Scrollbar) c).setValue(number(a[1])); c.dispatchEvent(new java.awt.event.AdjustmentEvent((Scrollbar) c, java.awt.event.AdjustmentEvent.ADJUSTMENT_VALUE_CHANGED, java.awt.event.AdjustmentEvent.TRACK, number(a[1]))); } return ""; });
 		case "slider": return edt(() -> slider(image(a[0]), a[1]));
 		case "play": return edt(() -> { for (Component c : bar(image(a[0]), a[1]).getComponents()) if (!(c instanceof Scrollbar)) return on(c); return ""; });
 		case "shown": return edt(() -> shown(image(a[0]), Pictures.of(a[1])));

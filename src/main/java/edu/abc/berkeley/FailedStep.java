@@ -84,12 +84,9 @@ public final class FailedStep {
 		try {
 			Supplier<ImageProcessor> empty = () -> UnreadPlane.empty(unread.get(), new Lost(stack, n, plane, file, e, false));
 			Boolean finishes = FINISHES.get();
-			if (ProgressEstimator.isQuietThread()) return null; // (Opening's own reads: the step tells)
+			// (Opening's own reads: the step tells. Of a slice tried again: Lost.again does)
+			if (ProgressEstimator.isQuietThread() || Boolean.FALSE.equals(finishes)) return null;
 			StackTraceElement[] trace = trace();
-			if (Boolean.FALSE.equals(finishes)) {
-				if (isDropped(trace) && log(why(file, e), true)) logged.set(e); // (its message: see asked)
-				return null;
-			}
 			String asks = asks(trace);
 			// (of an image that turned virtual, see Opening, ImageJ takes the plane at each drawing: it has the empty one.
 			// So also as a macro has it go to the slice where it is, which else reads nothing, see asked)
@@ -194,7 +191,11 @@ public final class FailedStep {
 
 	/** Not for a command or a macro, whose failure ImageJ shows itself; and in batch mode a message would stop what runs. */
 	private static boolean mayTell(ImagePlus imp, StackTraceElement[] trace) {
-		return !GraphicsEnvironment.isHeadless() && imp.getWindow() != null && !has(trace, "ij.Executer", null) && !has(trace, "ij.macro.Interpreter", null) && !Interpreter.isBatchMode();
+		return !has(trace, "ij.Executer", null) && isSeen(imp, trace);
+	}
+
+	private static boolean isSeen(ImagePlus imp, StackTraceElement[] trace) {
+		return !GraphicsEnvironment.isHeadless() && imp.getWindow() != null && !has(trace, "ij.macro.Interpreter", null) && !Interpreter.isBatchMode();
 	}
 
 	/** Once for each cause, whichever file it is, or again; not if the image's window is closed by then. */
@@ -277,12 +278,18 @@ public final class FailedStep {
 
 	/** The images with this stack that can be found. */
 	private Set<ImagePlus> with(ImageStack stack) {
+		Set<ImagePlus> all = images();
+		all.removeIf(imp -> Opening.source((ImageStack) get(ImagePlus.class, imp, "stack")) != stack);
+		return all;
+	}
+
+	private Set<ImagePlus> images() {
 		Set<ImagePlus> all = Collections.newSetFromMap(new IdentityHashMap<ImagePlus, Boolean>());
 		for (Window w : Window.getWindows()) if (w instanceof ImageWindow && !((ImageWindow) w).isClosed()) all.add(((ImageWindow) w).getImagePlus());
 		for (int id : Interpreter.getBatchModeImageIDs()) all.add(Interpreter.getBatchModeImage(id));
 		all.add(WindowManager.getTempCurrentImage());
 		for (WeakReference<ImagePlus> r : made) all.add(r.get());
-		all.removeIf(imp -> imp == null || Opening.source((ImageStack) get(ImagePlus.class, imp, "stack")) != stack);
+		all.remove(null);
 		return all;
 	}
 
@@ -403,7 +410,7 @@ public final class FailedStep {
 		/** Shown by the image of a stack that a plugin has around this one, and that may give out other pixels than the file's: they are not read for it. */
 		private final boolean around;
 		/** Until when nobody tries again (System.nanoTime) after a read that took more than a second to fail: three times as long as it took. A disk that cannot be reached can take a minute to say so, on the event thread and with the image's lock. */
-		private long until = System.nanoTime();
+		private volatile long until = System.nanoTime();
 
 		Lost(ParallelVirtualStack stack, int n, int plane, String file, Throwable e, boolean around) {
 			this.stack = new WeakReference<ParallelVirtualStack>(stack);
@@ -419,10 +426,15 @@ public final class FailedStep {
 			if (FINISHES.get() != null || ProgressEstimator.isQuietThread()) return;
 			StackTraceElement[] trace = trace();
 			if (!takesData(trace)) return;
-			ParallelVirtualStack its = stack.get();
 			ImagePlus imp = null;
-			if (its != null) for (ImagePlus i : with(its)) if (processors(i).contains(by.get())) imp = i;
+			// (also one whose stack a plugin has around this one, or that a plugin gave the processor: the ROI Manager locks that as well)
+			for (ImagePlus i : images()) if (processors(i).contains(by.get()) && (imp == null || isOfStack(i))) imp = i;
 			again(by, imp, trace);
+		}
+
+		private boolean isOfStack(ImagePlus imp) {
+			ImageStack its = (ImageStack) get(ImagePlus.class, imp, "stack");
+			return its != null && Opening.source(its) == stack.get();
 		}
 
 		/** Whether the image is at its z and time: a composite gets the other channels of its new place only as it is drawn there. */
@@ -437,33 +449,41 @@ public final class FailedStep {
 			empties.removeIf(r -> r.get() != null && processors(r.get()).contains(by.get()) && emptyOf(r.get()) == null);
 		}
 
-		/** Has the processor's plane read again, and shown; or the caller gets the exception. As ImageJ's own step has it, from the read to the drawing: another thread's step must not come between. */
+		/**
+		 * Has the processor's plane read again, and shown; or the caller gets the exception. As ImageJ's own step has it, from the read to the
+		 * drawing: another thread's step must not come between. Every error goes out by the one catch here, whether something was read or not:
+		 * a run(...) and a macro's roiManager("Measure") have to end by each, and what ImageJ drops is to be told.
+		 */
 		private void again(UnreadPlane.Guard by, ImagePlus imp, StackTraceElement[] trace) {
 			synchronized (imp != null ? imp : by) {
 				ImageProcessor ip = by.get();
 				if (by.empty != this || ip == null) return;
 				ParallelVirtualStack its = stack.get();
-				// (who presses its Measure, say, there would see nothing happen else. Asked before, as a macro's end is that of its batch mode)
-				boolean tells = imp != null && (has(trace, ROIS, "multiMeasure") || isDropped(trace)) && mayTell(imp, trace), anew = mayComeAgain(trace);
+				// (who presses the ROI Manager's Measure, say, would see nothing happen else: also as that, or a plugin's button, has a run(...) measure,
+				// which hands the exception on to them, see OfCommand. Asked before, as a macro's end is that of its batch mode)
+				boolean dropped = isDropped(trace), tells = imp != null && (dropped && commandsRun(trace) >= 0 ? isSeen(imp, trace) : (dropped || has(trace, ROIS, "multiMeasure")) && mayTell(imp, trace));
+				boolean anew = mayComeAgain(trace);
 				Object pixels;
 				long from = System.nanoTime();
-				boolean soon = from - until < 0;
-				RuntimeException gone = new IllegalStateException(why + (around || soon ? " (Go to another slice and back to read it again.)" : ""));
+				boolean waits = around || from - until < 0;
+				RuntimeException gone = new IllegalStateException(why + (waits ? " (Go to another slice and back to read it again.)" : ""));
 				FINISHES.set(Boolean.FALSE);
 				try {
-					if (its == null || around || soon) {
-						if (isDropped(trace)) log(why, true); // (as instead has it where it is read)
-						throw gone;
-					}
+					if (its == null || waits) throw gone;
 					pixels = its.again(plane, gone);
 				}
-				catch (RuntimeException | OutOfMemoryError still) {
+				catch (RuntimeException | Error still) {
 					long to = System.nanoTime();
-					if (to - from > 1_000_000_000L) until = to + 3 * (to - from);
+					// (gone: nothing was read)
+					if (still != gone && to - from > 1_000_000_000L) until = to + 3 * (to - from);
 					if (imp != null) unlocks(imp, trace);
 					if (imp != null && isFilters(trace) && !imp.isLockedByAnotherThread()) imp.unlock();
-					if (tells) tell(imp, n, file, still == gone ? why : why(file, still), anew && open.get() == 0);
-					throw still;
+					String is = still == gone ? why : why(file, still);
+					if (dropped && log(is, true)) logged.set(still);
+					Throwable e = out(file, still);
+					if (tells) tell(imp, isOfStack(imp) ? n : (Integer) get(ImagePlus.class, imp, "currentSlice"), file, is, anew && open.get() == 0);
+					if (e instanceof Error) throw (Error) e;
+					throw (RuntimeException) e;
 				}
 				finally {
 					FINISHES.remove();
@@ -477,7 +497,7 @@ public final class FailedStep {
 	}
 
 	/** The image's processors: ImageJ's own of the slice, and a composite's of the channels. */
-	private static List<Object> processors(ImagePlus imp) {
+	static List<Object> processors(ImagePlus imp) {
 		List<Object> all = new ArrayList<Object>();
 		all.add(get(ImagePlus.class, imp, "ip"));
 		Object[] channels = imp instanceof CompositeImage ? (Object[]) get(CompositeImage.class, imp, "cip") : null;
@@ -542,8 +562,7 @@ public final class FailedStep {
 		}
 		if (k == trace.length) return outside;
 		String by = trace[k].getClassName();
-		// (Fiji asks for it before each of ImageJ2's commands and scripts, whether that wants an image or not: it is they who take the pixels)
-		if (handed && by.equals("net.imagej.legacy.plugin.ActiveImagePlusPreprocessor")) return false;
+		if (handed && LOOKS.contains(by.equals("fiji.tool.AbstractTrackingTool") && k + 1 < trace.length ? trace[k + 1].getClassName() : by)) return false;
 		if (handed && by.startsWith("ij.") && !READS.contains(by) && !(by.equals("ij.macro.Functions") && trace[k].getMethodName().equals("getProcessor") && trace[k + 1].getMethodName().equals("getPixel"))
 			&& !(by.equals("ij.plugin.filter.PlugInFilterRunner") && has(trace, "ij.IJ", "runUserPlugIn"))) return false;
 		for (; k < trace.length; k++) {
@@ -554,6 +573,15 @@ public final class FailedStep {
 		}
 		return outside;
 	}
+
+	/**
+	 * Classes of Fiji's that ask for the processor and take no pixels. The first does so before each of ImageJ2's commands and
+	 * scripts, whether that wants an image or not: it is they who take them. The others follow an image, for a tool say, and only
+	 * look whether it is another processor: also at each turn of the wheel before ImageJ's window has it, which would never leave the slice.
+	 * The three tools hand it to a method of their own that makes no use of it, by AbstractTrackingTool, which other plugins' tools can read it by.
+	 */
+	private static final Set<String> LOOKS = new HashSet<String>(Arrays.asList("net.imagej.legacy.plugin.ActiveImagePlusPreprocessor", "fiji.tool.SliceObserver", "fiji.util.CurrentSlice",
+		"sc.fiji.timelapse.LOI_Interpolator_Tool", "sc.fiji.timelapse.Peak_Counter_Tool", "selection.Select_Points"));
 
 	/** ImageJ's commands that read the processor they are handed by methods that cannot be overridden (get, getf, getInterpolatedValue), or by createMask. */
 	private static final Set<String> READS = new HashSet<String>(Arrays.asList("ij.plugin.Thresholder", "ij.plugin.Straightener", "ij.plugin.Binner", "ij.plugin.PNM_Writer", "ij.gui.ProfilePlot", "ij.gui.Line"));
@@ -808,10 +836,15 @@ public final class FailedStep {
 
 	/** e, the failure of a plane, for who asked for it: if that is a command of a run(...), so that it ends the caller too. A macro whose roiManager("Measure") it is ends here. */
 	public Throwable toCaller(String file, Throwable e) {
+		// (of a slice tried again: Lost.again sees to it)
+		return Boolean.FALSE.equals(FINISHES.get()) ? e : out(file, e);
+	}
+
+	private Throwable out(String file, Throwable e) {
 		try {
 			StackTraceElement[] trace = trace();
 			endWaiting(trace, why(file, e), logged.get() == e);
-			if (e instanceof RuntimeException && !(e instanceof OfCommand) && commandsRun(trace) >= 0) return new OfCommand(why(file, e), (RuntimeException) e, told);
+			if (e instanceof RuntimeException && !(e instanceof OfCommand) && commandsRun(trace) >= 0) return new OfCommand(why(file, e), (RuntimeException) e, told, logged.get() == e);
 		}
 		catch (Throwable none) {
 			// (no memory for it: e itself)
@@ -841,11 +874,12 @@ public final class FailedStep {
 		private final Set<String> told;
 		private boolean isLogged;
 
-		OfCommand(String why, RuntimeException e, Set<String> told) {
+		OfCommand(String why, RuntimeException e, Set<String> told, boolean isLogged) {
 			super(e.getMessage(), e);
 			this.why = why;
 			this.e = e;
 			this.told = told;
+			this.isLogged = isLogged;
 			setStackTrace(e.getStackTrace());
 		}
 

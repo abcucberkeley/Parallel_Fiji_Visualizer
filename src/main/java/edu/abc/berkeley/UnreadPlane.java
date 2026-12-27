@@ -6,6 +6,7 @@ import java.lang.ref.WeakReference;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+import ij.ImagePlus;
 import ij.process.ByteProcessor;
 import ij.process.ColorProcessor;
 import ij.process.FloatProcessor;
@@ -69,6 +70,9 @@ public final class UnreadPlane {
 	interface Plane {
 		Guard guard();
 
+		/** Without its guard from now on: its image is in memory (see Opening). */
+		void free();
+
 		/** Its pixels, whoever asks. */
 		Object raw();
 	}
@@ -76,6 +80,11 @@ public final class UnreadPlane {
 	/** The pixels of ip, whoever asks: also an empty plane. */
 	public static Object raw(ImageProcessor ip) {
 		return ip instanceof Plane ? ((Plane) ip).raw() : ip.getPixels();
+	}
+
+	/** The image's planes are all in memory now, and none of them is an empty one: its processor, which it keeps, is as fast as ImageJ's own again. */
+	static void free(ImagePlus imp) {
+		for (Object ip : FailedStep.processors(imp)) if (ip instanceof Plane && emptyOf((ImageProcessor) ip) == null) ((Plane) ip).free();
 	}
 
 	/** The guard of ip if it has an empty plane, else null. Known by the array for one that a plugin put into the image in the place of ours. */
@@ -198,6 +207,7 @@ public final class UnreadPlane {
 		}
 
 		@Override public final Guard guard() { return guard; }
+		@Override public final void free() { guard = null; }
 
 		@Override public final Object raw() { return super.getPixels(); }
 
@@ -248,6 +258,7 @@ public final class UnreadPlane {
 		}
 
 		@Override public final Guard guard() { return guard; }
+		@Override public final void free() { guard = null; }
 
 		@Override public final Object raw() { return super.getPixels(); }
 
@@ -299,6 +310,7 @@ public final class UnreadPlane {
 		}
 
 		@Override public final Guard guard() { return guard; }
+		@Override public final void free() { guard = null; }
 
 		@Override public final Object raw() { return super.getPixels(); }
 
@@ -352,6 +364,7 @@ public final class UnreadPlane {
 		}
 
 		@Override public final Guard guard() { return guard; }
+		@Override public final void free() { guard = null; }
 
 		@Override public final Object raw() { return super.getPixels(); }
 

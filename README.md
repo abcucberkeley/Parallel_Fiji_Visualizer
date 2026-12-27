@@ -170,10 +170,9 @@ Virtual stacks are ordinary ImageJ images: you can measure, project, duplicate
 and save them. What to take care with is under "Virtual stacks" below. If a TIFF
 that ImageJ saved is replaced by one of another size or type while it is open as
 a virtual stack, open it again. If the window comes to a slice that can no
-longer be read, it shows an empty slice that says so, and a message says why: do
-not measure in it. Go to another slice and back to read it again. A macro or
-script that goes to such a slice stops with an error; the exceptions are under
-"Virtual stacks".
+longer be read, it shows an empty slice that says so, and a message says why.
+Measuring there, or a macro or script that goes there, reads the slice again, or
+stops with an error; the exceptions are under "Virtual stacks".
 
 Large planes (131,072 pixels or more, such as 512 × 256) of 8, 16 and 32 bits
 are drawn with every core, pixel for pixel as ImageJ draws them, which makes
@@ -215,7 +214,7 @@ you come to them.
   for each cause, and the Log lists every such file. (The ROI Manager's Measure
   and its buttons that go over slices say so each time, also in the Log, as
   rows, a plot or files are missing then. A plugin's button does so too if its
-  own handler moves the image; what else a plugin does on Java's event thread
+  own handler moves the image or measures the slice shown; what else a plugin does on Java's event thread
   has a line in the Log each time, but one message for each cause. A plugin
   that works on a thread of its own is told of only once for each cause, and
   one that reads the stack without moving the image not at all: check for
@@ -227,8 +226,10 @@ you come to them.
   or script that goes to it). Lookup tables, the B&C window and the zoom go on
   working; Enhance Contrast, Edit LUT, Fit Ellipse and Fit Circle need the
   pixels, and stop. A disk that takes more than a second to fail is not tried
-  again for three times as long, unless you go to another slice and back. All
-  this holds for the slices of a single TIFF or Zarr too, but the Log names a
+  again for three times as long, unless you go to another slice and back. In a
+  stack that another plugin has put around the opened one the error stays, also
+  when the file is back, until you go to another slice and back. All this holds
+  for the slices of a single TIFF or Zarr too, but the Log names a
   TIFF once for all its slices, except where it is said each time. One damaged
   part there makes good slices around it unreadable too: slices are read up to
   16 at a time. The window shows what can be read of those under a line that
@@ -255,8 +256,14 @@ you come to them.
     the Pixel Inspector, the value under the mouse and the automatic threshold of
     the Threshold window, for as long as the window is there.
   - Saving as JPEG and a screenshot take the picture in the window: the empty
-    slice, with the text over it. With ImageJ's Undo switched off a filter changes
-    that picture.
+    slice, with the text over it. With ImageJ's Undo switched off
+    (`Prefs.disableUndo`) a filter changes that picture without an error.
+
+  A plugin that reads the pixels at each turn of the wheel, and is told of it
+  before ImageJ is (starting one of Fiji's tools puts ImageJ last), gets the error
+  and keeps the wheel at the empty slice, with a message at each turn: go on by
+  the slider, the arrow keys or Play. The same holds for keys and the slider.
+  Plugins that listen behind one that got the error are not told of that slice.
 
   In these an error is easy to miss:
   - `setAutoThreshold` in a macro or script sets no threshold there and goes on:

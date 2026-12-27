@@ -1179,6 +1179,27 @@ final class ByHand {
 			lines(damaged ? "plane_049.tif" : "plane_039.tif", 1);
 			return said;
 		});
+		step(name + ", a line drawn, over a file that is gone", "the wheel goes over the empty slice and back; a jump of the slider to it and on, with a line on the slice before: the empty slice, then the next, and no error", none, () -> {
+			started(name);
+			Fiji.Image i = holed(p, false);
+			slide(i, "z", 34, 20, 10, null);
+			int at = again(i).position()[1];
+			while (++at < 40) wheel(i, p, 1, at, "" + at, false);
+			fiji.ask("line", i.id);
+			String said = wheel(i, p, 1, 40, "empty with a text", true);
+			wheel(i, p, 1, 41, "41", false);
+			wheel(i, p, -1, 40, "empty with a text", false);
+			for (int from : new int[] { 36, 44 }) {
+				fiji.ask("jump", i.id, "" + from);
+				comes(i, p, from, "" + from, false);
+				fiji.ask("line", i.id);
+				fiji.ask("jump", i.id, "40");
+				comes(i, p, 40, "empty with a text", false);
+				wheel(i, p, 1, 41, "41", false);
+			}
+			lines("plane_039.tif", 1);
+			return said;
+		});
 		if (early[0]) step(name + ", the setting off", "a click on its box takes it back", null, () -> tick(box, false));
 		quit("with the " + name);
 	}

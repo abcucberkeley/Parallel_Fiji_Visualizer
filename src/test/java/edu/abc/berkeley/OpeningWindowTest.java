@@ -12,6 +12,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.fail;
 import static org.junit.Assume.assumeFalse;
 
+import java.awt.ActiveEvent;
 import java.awt.Adjustable;
 import java.awt.Button;
 import java.awt.Color;
@@ -24,14 +25,17 @@ import java.awt.Graphics;
 import java.awt.GraphicsEnvironment;
 import java.awt.KeyboardFocusManager;
 import java.awt.Rectangle;
+import java.awt.Scrollbar;
 import java.awt.TextField;
 import java.awt.Toolkit;
 import java.awt.Window;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.awt.event.AdjustmentEvent;
+import java.awt.event.AdjustmentListener;
 import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
+import java.awt.event.KeyListener;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseWheelEvent;
 import java.awt.event.MouseWheelListener;
@@ -51,6 +55,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -73,6 +78,8 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import fiji.tool.AbstractTool;
+import fiji.tool.SliceObserver;
+import sc.fiji.timelapse.LOI_Interpolator_Tool;
 import ij.CompositeImage;
 import ij.Executer;
 import ij.IJ;
@@ -89,6 +96,7 @@ import ij.gui.MessageDialog;
 import ij.gui.MultiLineLabel;
 import ij.gui.Overlay;
 import ij.gui.Roi;
+import ij.gui.ScrollbarWithLabel;
 import ij.gui.StackWindow;
 import ij.io.FileSaver;
 import ij.macro.Interpreter;
@@ -201,6 +209,9 @@ public class OpeningWindowTest {
 			run("Delete Slice beside a lost slice", dir.getPath(), InWindows::lostBesideTheDeleted);
 			run("Add and Delete Slice that stay at a lost slice", dir.getPath(), InWindows::lostWhereItStays);
 			run("a plugin's stack around one with a lost slice", dir.getPath(), InWindows::lostWithinAnother);
+			run("every way to an empty slice and every reason that it stays one", dir.getPath(), InWindows::lostByEveryWay);
+			run("Fiji's tools that follow a lost slice", dir.getPath(), InWindows::lostToFijisTools);
+			run("plugins' listeners that read a lost slice", dir.getPath(), InWindows::lostToReaders);
 			run("ImageJ's own window that follows a lost slice", dir.getPath(), InWindows::lostToImageJsListener);
 			run("pictures from a lost first place", dir.getPath(), InWindows::lostFirstPlace);
 			run("a lost slice without memory for an empty one", dir.getPath(), InWindows::lostWithoutMemory);
@@ -2669,6 +2680,292 @@ public class OpeningWindowTest {
 			}
 			finally {
 				Thread.setDefaultUncaughtExceptionHandler(before);
+			}
+		}
+
+		/**
+		 * Who takes the pixels of an empty slice (across) and why it stays empty (down): the file read again and still gone,
+		 * the pause after a read that was slow to fail, a stack that a plugin has around ours, the slice deleted from the stack
+		 * since, and the stack itself gone. Only the first reads anything, but each has to end as it does: the macro, script
+		 * or plugin ended, as many lines in the Log and messages, no lock left, nothing measured or made. Each of the 40 can
+		 * exist: the last by an image that a plugin made of the processor alone.
+		 */
+		private static void lostByEveryWay() throws Exception {
+			String[] ways = { "getValue(\"Mean\");", "run(\"Measure\");", "run(\"Duplicate...\", \"title=copy\");", "run(\"Invert\", \"slice\");", "roiManager(\"Measure\");",
+				"a script's IJ.run", "a plugin's getProcessor()", "a plugin's button" };
+			String[] first = new String[ways.length];
+			Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
+			Thread.setDefaultUncaughtExceptionHandler((t, e) -> ENDED.add(t.getName() + ": " + e));
+			RoiManager rm = new RoiManager();
+			rm.addRoi(new Roi(1, 1, 5, 5)); // (of no slice: it is measured where the image is)
+			try {
+				for (String reason : new String[] { "read again", "the pause", "a stack around", "the slice deleted", "the stack gone" }) {
+					File dir = new File(path, "ways" + losts++);
+					ImagePlus opened = forty("a folder", dir);
+					ij.ParallelVirtualStack its = (ij.ParallelVirtualStack) opened.getStack();
+					its.setReadAhead(false);
+					ImagePlus steps = reason.equals("a stack around") ? new ImagePlus("around", new Plugin.Around(its, 0)) : opened;
+					EventQueue.invokeAndWait(steps::show);
+					steps.setSlice(20);
+					settle();
+					Files.delete(new File(dir, "fca.tif").toPath()); // (slice 21)
+					tick(steps, 1);
+					check(reason + ", the step's message", 1, answered(its, true).size());
+					ImageProcessor ip = (ImageProcessor) FailedStepTest.field(ImagePlus.class, "ip").get(steps);
+					Object lost = UnreadPlane.emptyOf(ip).empty;
+					if (reason.equals("the pause")) FailedStepTest.field(lost.getClass(), "until").set(lost, System.nanoTime() + 3_600_000_000_000L);
+					if (reason.equals("the slice deleted")) its.deleteSlice(21);
+					ImagePlus imp = steps;
+					if (reason.equals("the stack gone")) {
+						((java.lang.ref.WeakReference<?>) FailedStepTest.field(lost.getClass(), "stack").get(lost)).clear();
+						imp = new ImagePlus("alone", ip);
+						EventQueue.invokeAndWait(imp::show);
+						settle();
+					}
+					for (int k = 0; k < ways.length; k++) {
+						String end = endOf(ways[k], imp, its);
+						if (first[k] == null) first[k] = end;
+						check(reason + ", " + ways[k], first[k], end);
+						check(reason + ", " + ways[k] + ", nothing taken", true, end.contains(", 0 rows, 0 images more, unlocked, empty"));
+						check(reason + ", " + ways[k] + ", went on", false, end.startsWith("went on"));
+					}
+					closed(imp);
+					if (imp != steps) closed(steps);
+				}
+				System.out.println(String.join("\n", first));
+				check("a macro's run", "ended, 1 lines, 1 of a macro's end, messages []", first[1].split(", dropped")[0]);
+				check("a macro's roiManager", true, first[4].startsWith("ended, 1 lines, 1 of a macro's end, messages [Slice N: "));
+				check("a plugin's button", true, first[7].startsWith("pressed, 1 lines, 0 of a macro's end, messages [Slice N: ") && first[7].contains("dropped 1"));
+			}
+			finally {
+				Thread.setDefaultUncaughtExceptionHandler(before);
+				EventQueue.invokeAndWait(() -> {
+					rm.reset();
+					rm.close();
+				});
+			}
+		}
+
+		/** What becomes of it, and of all that it could leave behind. */
+		private static String endOf(String way, ImagePlus imp, ij.ParallelVirtualStack its) throws Exception {
+			clearLog();
+			ENDED.clear();
+			ResultsTable.getResultsTable().reset();
+			imp.deleteRoi();
+			WindowManager.setCurrentWindow(imp.getWindow());
+			int images = WindowManager.getImageCount();
+			Object end;
+			if (way.endsWith(";")) end = within(macro(imp, way), 10000);
+			else if (way.endsWith("IJ.run")) end = within(later(() -> {
+				IJ.run(imp, "Measure", "");
+				return "went on";
+			}), 10000);
+			else if (way.endsWith("getProcessor()")) end = within(later(() -> "went on with " + Plugin.first(imp)), 10000);
+			else {
+				Plugin.pressHere(imp);
+				settle();
+				end = "pressed";
+			}
+			// (what ImageJ drops has its message as that is asked for on the event thread)
+			List<String> messages = new ArrayList<String>();
+			for (String m : answered(its, false)) messages.add(m.replaceAll("(?s).*?Slice \\d+: ", "Slice N: ").replaceAll("\\s+", " "));
+			linesCame();
+			String log = String.valueOf(IJ.getLog());
+			for (Frame x : Frame.getFrames()) if (x instanceof TextWindow && x.getTitle().equals("Exception")) EventQueue.invokeAndWait(x::dispose);
+			short[] pixels = (short[]) UnreadPlane.raw((ImageProcessor) FailedStepTest.field(ImagePlus.class, "ip").get(imp));
+			String is = (end instanceof Throwable ? "an exception" : end == null || way.endsWith(";") && !"went on".equals(end) ? "ended" : end) + ", " + (log.split("cannot be read any more", -1).length - 1) + " lines, "
+				+ (log.split("was ended\\.", -1).length - 1) + " of a macro's end, messages " + messages + ", dropped " + ENDED.size() + ", " + ResultsTable.getResultsTable().size() + " rows, "
+				+ (WindowManager.getImageCount() - images) + " images more, " + (imp.isLocked() ? "locked" : "unlocked") + ", " + (pixels[2399] == 0 ? "empty" : "changed");
+			if (imp.isLocked()) imp.unlock(); // (or the next would wait)
+			imp.changes = false;
+			return is;
+		}
+
+		/** Fiji's tools follow an image by a wheel listener that comes before ImageJ's and asks for the processor: it takes no pixels, and gets no error, which would keep the wheel at the slice. */
+		private static void lostToFijisTools() throws Exception {
+			File dir = new File(path, "followed");
+			ImagePlus imp = forty("a folder", dir);
+			ij.ParallelVirtualStack its = (ij.ParallelVirtualStack) imp.getStack();
+			its.setReadAhead(false);
+			EventQueue.invokeAndWait(imp::show);
+			imp.setSlice(19);
+			settle();
+			ScrollbarWithLabel slider = (ScrollbarWithLabel) FailedStepTest.field(StackWindow.class, "zSelector").get(imp.getWindow());
+			SliceObserver follows = new SliceObserver(imp, (Scrollbar) FailedStepTest.field(ScrollbarWithLabel.class, "bar").get(slider));
+			AbstractTool.start(imp.getWindow(), e -> { });
+			Files.delete(new File(dir, "fca.tif").toPath()); // (slice 21)
+			StringBuilder at = new StringBuilder();
+			int messages = 0;
+			for (int by : new int[] { 1, 1, 1, 1, -1, -1, -1 }) {
+				tick(imp, by);
+				settle();
+				at.append(imp.getCurrentSlice()).append(' ');
+				// (a message keeps the window from the next turn)
+				if (imp.getCurrentSlice() == 21) messages += answered(its, messages == 0).size();
+			}
+			// (with a ROI drawn, after a jump)
+			tick(imp, 1);
+			check("at the lost slice", true, FailedStepTest.until(() -> imp.getCurrentSlice() == 21));
+			settle();
+			LOI_Interpolator_Tool loi = new LOI_Interpolator_Tool();
+			String reads = "none";
+			try {
+				loi.sliceChanged(imp);
+				new Plugin.Tracks().sliceChanged(imp);
+			}
+			catch (IllegalStateException e) {
+				reads = "" + e.getMessage();
+			}
+			check("the LOI Interpolator Tool", "one ", loi.seen.toString());
+			check("a plugin's tool that reads", true, reads.startsWith("fca.tif cannot be read"));
+			messages += answered(its, false).size();
+			check("the wheel", "20 21 22 23 22 21 20 ", at.toString());
+			FailedStepTest.until(() -> follows.seen.length() >= 27);
+			check("the tool saw", "19 20 21 22 23 22 21 20 21 ", follows.seen.toString());
+			check("the messages", 1, messages);
+			closed(imp);
+		}
+
+		/**
+		 * A plugin's listener that reads the pixels as the window goes over a lost slice gets the error, and no zeros. The window goes on by
+		 * the wheel, the slider, a key and Play, and the image is not left locked. But one that is told before ImageJ is (of the wheel, once a
+		 * tool of Fiji's has started) keeps ImageJ from that event: this one way stays, with a message each time, and the others leave. Nor is a
+		 * second listener behind it told of that slice.
+		 */
+		private static void lostToReaders() throws Exception {
+			Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
+			Thread.setDefaultUncaughtExceptionHandler((t, e) -> ENDED.add(t.getName() + ": " + e));
+			try {
+				for (String kind : new String[] { "an image listener", "the wheel, behind", "the wheel, before", "the slider, behind", "the slider, before", "a key, behind", "a key, before", "a mouse listener", "a ROI listener" }) {
+					File dir = new File(path, "readers" + losts++);
+					ImagePlus imp = forty("a folder", dir);
+					ij.ParallelVirtualStack its = (ij.ParallelVirtualStack) imp.getStack();
+					its.setReadAhead(false);
+					EventQueue.invokeAndWait(imp::show);
+					imp.setSlice(20);
+					settle();
+					Scrollbar slider = (Scrollbar) FailedStepTest.field(ScrollbarWithLabel.class, "bar").get(FailedStepTest.field(StackWindow.class, "zSelector").get(imp.getWindow()));
+					Plugin.Reader reads = new Plugin.Reader(imp, true), second = new Plugin.Reader(imp, false);
+					listens(kind, imp, slider, reads, second);
+					Files.delete(new File(dir, "fca.tif").toPath()); // (slice 21)
+					told(kind, imp, slider, reads, second, "20");
+					tick(imp, 1);
+					check(kind + ", at the lost slice", true, FailedStepTest.until(() -> imp.getCurrentSlice() == 21));
+					settle();
+					answered(its, true);
+					told(kind, imp, slider, reads, second, "error");
+					answered(its, false);
+					for (String by : new String[] { "the wheel", "the slider", "a key" }) {
+						boolean stays = kind.equals(by + ", before");
+						imp.setSlice(19);
+						settle();
+						StringBuilder at = new StringBuilder();
+						int messages = 0;
+						for (int step : new int[] { 1, 1, 1, 1, -1, -1, -1 }) {
+							int from = imp.getCurrentSlice(), to = from + step;
+							boolean stuck = stays && from == 21;
+							if (by.equals("the wheel")) tick(imp, step);
+							else if (by.equals("the slider")) slides(slider, to);
+							else presses(imp, step > 0 ? KeyEvent.VK_PERIOD : KeyEvent.VK_COMMA, step > 0 ? '.' : ',');
+							FailedStepTest.until(() -> imp.getCurrentSlice() == to, stuck ? 300 : 5000);
+							// (ImageJ has the slice's number before it reads the slice, with the image's lock, by a key and the slider in a thread of its own)
+							synchronized (imp) { }
+							settle();
+							at.append(imp.getCurrentSlice()).append(' ');
+							if (kind.endsWith("mouse listener") || kind.endsWith("ROI listener")) tells(kind, imp, slider);
+							settle();
+							// (a message keeps the window from the next event)
+							if (stuck || isToCome(its)) messages += answered(its, stuck).size();
+						}
+						check(kind + ", " + by + ", it got " + reads.got, stays ? "20 21 21 21 21 21 21 " : "20 21 22 23 22 21 20 ", at.toString());
+						if (stays) check(kind + ", messages of " + messages, true, messages >= 5);
+						check(kind + ", " + by + ", locked", false, imp.isLocked());
+					}
+					// Play, over the lost slice and on
+					imp.setSlice(19);
+					IJ.doCommand(imp, "Start Animation [\\]");
+					check(kind + ", Play", true, FailedStepTest.until(() -> imp.getCurrentSlice() > 23));
+					((StackWindow) imp.getWindow()).setAnimate(false);
+					settle();
+					check(kind + ", no zeros: " + reads.got, false, reads.got.contains("0"));
+					ImagePlus.removeImageListener(reads);
+					ImagePlus.removeImageListener(second);
+					Roi.removeRoiListener(reads);
+					Roi.removeRoiListener(second);
+					answered(its, false);
+					closed(imp);
+				}
+			}
+			finally {
+				Thread.setDefaultUncaughtExceptionHandler(before);
+			}
+		}
+
+		/** Has the two listen, the second behind the first, both behind ImageJ's own listener or before it. */
+		private static void listens(String kind, ImagePlus imp, Scrollbar slider, Plugin.Reader reads, Plugin.Reader second) {
+			boolean first = kind.endsWith("before");
+			AdjustmentListener[] sliders = slider.getAdjustmentListeners();
+			KeyListener[] keys = imp.getCanvas().getKeyListeners();
+			check("ImageJ's own listeners", true, sliders.length > 0 && Arrays.asList(keys).contains(IJ.getInstance()));
+			if (first && kind.startsWith("the slider")) for (AdjustmentListener l : sliders) slider.removeAdjustmentListener(l);
+			if (first && kind.startsWith("a key")) for (KeyListener l : keys) imp.getCanvas().removeKeyListener(l);
+			for (Plugin.Reader r : new Plugin.Reader[] { reads, second }) {
+				if (kind.equals("an image listener")) ImagePlus.addImageListener(r);
+				else if (kind.startsWith("the wheel")) imp.getWindow().addMouseWheelListener(r);
+				else if (kind.startsWith("the slider")) slider.addAdjustmentListener(r);
+				else if (kind.startsWith("a key")) imp.getCanvas().addKeyListener(r);
+				else if (kind.equals("a mouse listener")) imp.getCanvas().addMouseMotionListener(r);
+				else Roi.addRoiListener(r);
+			}
+			if (first && kind.startsWith("the wheel")) AbstractTool.start(imp.getWindow(), e -> { });
+			if (first && kind.startsWith("the slider")) for (AdjustmentListener l : sliders) slider.addAdjustmentListener(l);
+			if (first && kind.startsWith("a key")) for (KeyListener l : keys) imp.getCanvas().addKeyListener(l);
+		}
+
+		/** An event of the kind that leaves the image where it is, so that the slice at which the listener reads is certain: what it gets, and whether the second one is told. */
+		private static void told(String kind, ImagePlus imp, Scrollbar slider, Plugin.Reader reads, Plugin.Reader second, String expected) throws Exception {
+			settle();
+			reads.got.clear();
+			second.got.clear();
+			tells(kind, imp, slider);
+			check(kind + ", asked", true, FailedStepTest.until(() -> !reads.got.isEmpty()));
+			settle();
+			check(kind + ", it gets", "[" + expected + "]", new TreeSet<String>(reads.got).toString());
+			check(kind + ", the second is told after " + expected, !expected.equals("error"), !second.got.isEmpty());
+		}
+
+		private static void tells(String kind, ImagePlus imp, Scrollbar slider) {
+			if (kind.equals("an image listener")) EventQueue.invokeLater(imp::updateAndDraw);
+			else if (kind.startsWith("the wheel")) tick(imp, 0);
+			else if (kind.startsWith("the slider")) slides(slider, imp.getCurrentSlice());
+			else if (kind.startsWith("a key")) presses(imp, KeyEvent.VK_F13, KeyEvent.CHAR_UNDEFINED);
+			else if (kind.equals("a mouse listener")) Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new MouseEvent(imp.getCanvas(), MouseEvent.MOUSE_MOVED, System.currentTimeMillis(), 0, 5, 5, 0, false));
+			else EventQueue.invokeLater(() -> imp.setRoi(new Roi(5, 5, 9, 9)));
+		}
+
+		private static void slides(Scrollbar slider, int to) {
+			EventQueue.invokeLater(() -> {
+				slider.setValue(to);
+				slider.dispatchEvent(new AdjustmentEvent(slider, AdjustmentEvent.ADJUSTMENT_VALUE_CHANGED, AdjustmentEvent.TRACK, to));
+			});
+		}
+
+		private static void presses(ImagePlus imp, int code, char c) {
+			WindowManager.setCurrentWindow(imp.getWindow());
+			Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new Key(imp.getCanvas(), code, c));
+		}
+
+		/** A key's event, and the current one as it is handled, that goes to its component whether that has the focus or not (without a window manager none has it after a message). */
+		private static final class Key extends KeyEvent implements ActiveEvent {
+			private static final long serialVersionUID = 1L;
+
+			Key(Component to, int code, char c) {
+				super(to, KEY_PRESSED, System.currentTimeMillis(), 0, code, c);
+			}
+
+			@Override
+			public void dispatch() {
+				KeyboardFocusManager.getCurrentKeyboardFocusManager().redispatchEvent((Component) getSource(), this);
 			}
 		}
 

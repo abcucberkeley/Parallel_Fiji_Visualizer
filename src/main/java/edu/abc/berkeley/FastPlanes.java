@@ -59,7 +59,9 @@ public final class FastPlanes {
 	 * reflection, which Java refuses for a class it cannot see.
 	 */
 	public static class Stack extends ImageStack {
-		private final boolean own, early;
+		private final boolean own;
+		/** Its image may turn virtual yet, and then come to a plane that cannot be read (see UnreadPlane). */
+		volatile boolean early;
 		private double min = Double.MAX_VALUE, max;
 		/** Whether min and max are the stack's. */
 		private boolean known = true;
@@ -68,14 +70,13 @@ public final class FastPlanes {
 		Stack(int width, int height, ColorModel cm, boolean own) {
 			super(width, height, cm);
 			this.own = own;
-			early = false;
 		}
 
 		/** Of size planes, none of them there yet (see Opening). */
 		Stack(int width, int height, int size) {
 			super(width, height, size);
 			own = false;
-			early = true; // (its image may turn virtual, and then come to a plane that cannot be read)
+			early = true;
 		}
 
 		@Override

@@ -8,12 +8,17 @@ import java.awt.Scrollbar;
 import java.awt.Toolkit;
 import java.awt.event.ActionEvent;
 import java.awt.event.AdjustmentEvent;
+import java.awt.event.AdjustmentListener;
 import java.awt.event.ItemEvent;
 import java.awt.event.KeyEvent;
+import java.awt.event.KeyListener;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.awt.event.MouseWheelEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.swing.JButton;
@@ -25,6 +30,7 @@ import ij.ImagePlus;
 import ij.ImageStack;
 import ij.VirtualStack;
 import ij.gui.ImageCanvas;
+import ij.gui.RoiListener;
 import ij.plugin.filter.PlugInFilter;
 import ij.process.ImageProcessor;
 
@@ -44,6 +50,13 @@ public final class Plugin {
 			imp.setSlice(n);
 			IJ.run(imp, "Measure", "");
 		}
+	}
+
+	/** Presses a button that measures the slice shown. */
+	public static void pressHere(ImagePlus imp) {
+		Button b = new Button();
+		b.addActionListener(e -> IJ.run(imp, "Measure", ""));
+		Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new ActionEvent(b, ActionEvent.ACTION_PERFORMED, "go"));
 	}
 
 	/** The same by a choice, a slider, or a Swing button and the space bar, at whose release it works. */
@@ -136,6 +149,11 @@ public final class Plugin {
 		return imp.getStatistics().mean;
 	}
 
+	/** By the method that no processor can override. */
+	public static int first(ImagePlus imp) {
+		return imp.getProcessor().get(0);
+	}
+
 	/** A filter that reads the first pixel of the last row. */
 	public static final class Reads implements PlugInFilter {
 		/** What it read, or null. */
@@ -176,6 +194,87 @@ public final class Plugin {
 			public void imageClosed(ImagePlus i) { }
 		});
 		return got;
+	}
+
+	/** A plugin's tool that reads the pixels it is handed. */
+	public static final class Tracks extends fiji.tool.AbstractTrackingTool {
+		@Override
+		protected void optimizeRoi(ij.process.ImageProcessor ip) {
+			ip.getPixel(1, 1);
+		}
+
+		@Override
+		public void sliceChanged(ImagePlus image) {
+			super.sliceChanged(image);
+		}
+	}
+
+	/** Notes each time it is told of something, and what it got if it reads a pixel then. */
+	public static final class Reader extends MouseAdapter implements ImageListener, AdjustmentListener, KeyListener, RoiListener {
+		private final ImagePlus imp;
+		private final boolean reads;
+		public final List<String> got = new CopyOnWriteArrayList<String>();
+
+		public Reader(ImagePlus imp, boolean reads) {
+			this.imp = imp;
+			this.reads = reads;
+		}
+
+		private void reads() {
+			if (!reads) {
+				got.add("told");
+				return;
+			}
+			try {
+				got.add("" + imp.getProcessor().getPixel(1, 1));
+			}
+			catch (RuntimeException e) {
+				got.add("error");
+				throw e;
+			}
+		}
+
+		@Override
+		public void mouseWheelMoved(MouseWheelEvent e) {
+			reads();
+		}
+
+		@Override
+		public void mouseMoved(MouseEvent e) {
+			reads();
+		}
+
+		@Override
+		public void adjustmentValueChanged(AdjustmentEvent e) {
+			reads();
+		}
+
+		@Override
+		public void imageUpdated(ImagePlus i) {
+			if (i == imp) reads();
+		}
+
+		@Override
+		public void roiModified(ImagePlus i, int id) {
+			if (i == imp) reads();
+		}
+
+		@Override
+		public void keyPressed(KeyEvent e) {
+			reads();
+		}
+
+		@Override
+		public void keyReleased(KeyEvent e) { }
+
+		@Override
+		public void keyTyped(KeyEvent e) { }
+
+		@Override
+		public void imageOpened(ImagePlus i) { }
+
+		@Override
+		public void imageClosed(ImagePlus i) { }
 	}
 
 	/** A stack of its own around another: it hands on what that one gives (0), copies of it (1) or 8-bit ones (2). */

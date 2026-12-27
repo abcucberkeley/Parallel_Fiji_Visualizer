@@ -266,7 +266,11 @@ public class FailedStepTest {
 	}
 
 	static boolean until(Condition c) throws Exception {
-		for (long end = System.nanoTime() + 5000000000L; System.nanoTime() < end; Thread.sleep(2))
+		return until(c, 5000);
+	}
+
+	static boolean until(Condition c, long ms) throws Exception {
+		for (long end = System.nanoTime() + ms * 1000000L; System.nanoTime() < end; Thread.sleep(2))
 			if (c.holds()) return true;
 		return false;
 	}
