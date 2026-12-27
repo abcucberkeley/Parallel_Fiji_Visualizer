@@ -4,7 +4,7 @@
 > anything stated here updates it in the same commit, and `python3 .github/scripts/check_agents_md.py` must pass.
 > If something here is wrong, fix it; do not work around it.
 >
-> Checked against release `1.8.0`.
+> Checked against release `1.8.1`.
 
 ## What this is
 
