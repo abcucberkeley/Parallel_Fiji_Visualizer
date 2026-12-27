@@ -19,14 +19,17 @@ import java.awt.Component;
 import java.awt.Container;
 import java.awt.Dialog;
 import java.awt.EventQueue;
+import java.awt.Frame;
 import java.awt.Graphics;
 import java.awt.GraphicsEnvironment;
 import java.awt.KeyboardFocusManager;
+import java.awt.Rectangle;
 import java.awt.Toolkit;
 import java.awt.Window;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.awt.event.AdjustmentEvent;
+import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseWheelEvent;
@@ -43,6 +46,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -56,6 +60,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 import javax.swing.JLabel;
+import javax.swing.JList;
 
 import org.junit.BeforeClass;
 import org.junit.Rule;
@@ -74,14 +79,25 @@ import ij.Prefs;
 import ij.WindowManager;
 import ij.gui.GenericDialog;
 import ij.gui.ImageWindow;
+import ij.gui.MessageDialog;
+import ij.gui.MultiLineLabel;
+import ij.gui.Overlay;
+import ij.gui.Roi;
 import ij.gui.StackWindow;
 import ij.io.FileSaver;
 import ij.macro.Interpreter;
+import ij.measure.ResultsTable;
 import ij.plugin.Duplicator;
+import ij.plugin.OverlayCommands;
 import ij.plugin.ParallelFolderOpener;
 import ij.plugin.frame.ContrastAdjuster;
+import ij.plugin.frame.RoiManager;
+import ij.plugin.frame.SyncWindows;
 import ij.process.ColorProcessor;
 import ij.process.LUT;
+import ij.process.ShortProcessor;
+import ij.text.TextPanel;
+import ij.text.TextWindow;
 
 /**
  * Images shown with their first plane while the rest is read (Opening), in
@@ -164,6 +180,8 @@ public class OpeningWindowTest {
 			run("composites dropped beside the adjuster", dir.getPath(), InWindows::compositesDroppedBesideTheAdjuster);
 			run("the menu bar", null, InWindows::menuBar);
 			run("shown in batch mode", stack, InWindows::batchMode);
+			run("ways to a plane that is lost", dir.getPath(), InWindows::lostPlanes);
+			run("a composite's other channel that is lost", dir.getPath(), InWindows::lostChannel);
 			run("a save beside the wheel", stack, InWindows::saveBesideTheWheel);
 			// (the last: the two threads never let go of each other if one of these fails)
 			run("the wheel beside a command", deep, InWindows::wheelBesideACommand);
@@ -1547,6 +1565,347 @@ public class OpeningWindowTest {
 			check("where the wheel is", "21 0", imp.getCurrentSlice() + " " + ((short[]) imp.getProcessor().getPixels())[1]);
 			check("the Log's line: " + IJ.getLog(), true, FailedStepTest.until(() -> String.valueOf(IJ.getLog()).contains("f20.tif cannot be read any more")));
 			closed(imp);
+		}
+
+		/** What ends in the event thread, or in another that nobody asks. */
+		private static final List<String> ENDED = Collections.synchronizedList(new ArrayList<String>());
+
+		/**
+		 * The user's ways to a slice whose file is lost, in ImageJ's own windows. Those that are a step of the image's window show a folder's empty
+		 * slice, with a message and a line in the Log; after the others the picture before stays, and a message says so. So it does for a
+		 * single file, always, and beside the exception that a macro or a script gets. Reading alone, without going to the slice, says nothing.
+		 */
+		private static void lostPlanes() throws Exception {
+			Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
+			Thread.setDefaultUncaughtExceptionHandler((t, e) -> ENDED.add(t.getName() + ": " + e));
+			try {
+				String[] steps = { "the wheel", "a ROI in the ROI Manager's list", "Synchronize Windows", "a window that steps itself", "a window that calls ImageJ's step" };
+				for (String kind : new String[] { "a folder", "a TIFF", "a Zarr" }) {
+					boolean folder = kind.equals("a folder");
+					String stays = "the picture before, 1 message, that it stays" + (folder ? ", 1 line in the Log" : "") + ", 1 exception";
+					for (String way : steps) lost(kind, way, folder ? "an empty picture, 1 message, that it is empty, 1 line in the Log" : stays);
+					for (String way : new String[] { "the list of an overlay", "a plugin's button" }) lost(kind, way, stays);
+					lost(kind, "a plugin's button in batch mode", stays); // (told once it ends)
+					lost(kind, "a script's select in the ROI Manager", stays.replace("1 exception", "the script got it"));
+					lost(kind, "a macro", stays.replace("1 exception", "the macro ended"));
+					lost(kind, "a thread of a plugin's own", stays);
+					lost(kind, "a plugin's button that reads the slice alone", "the picture before, 1 exception");
+					lost(kind, "a script, and the image is closed", "closed, the script got it");
+					// (it goes from the first ROI's slice, which it measures, to the second's)
+					lost(kind, "the ROI Manager's Measure", stays + ", measured slices [" + (kind.equals("a TIFF") ? 16 : 20) + "]");
+					lost(kind, "the ROI Manager's Multi Measure", stays.replace("the picture before", "stopped") + ", measured slices []");
+				}
+				lost("a folder", "a plugin's button that goes through all slices", "the picture before");
+				lost("a folder", "a plugin's button that goes to all slices", "another picture, 1 message, that it stays, 1 line in the Log");
+			}
+			finally {
+				Thread.setDefaultUncaughtExceptionHandler(before);
+			}
+		}
+
+		private static int losts;
+
+		private static void lost(String kind, String way, String expected) throws Exception {
+			File dir = new File(path, "lost" + losts++);
+			boolean many = way.contains("all slices"), through = way.contains("through");
+			int at = kind.equals("a TIFF") ? 16 : 20; // (the slice before the lost one; a TIFF's first 16 are read together)
+			Frame[] others = { null };
+			Roi[] rois = { new Roi(1, 1, 5, 5), new Roi(2, 2, 5, 5) };
+			for (int k = 0; k < 2; k++) rois[k].setPosition(at + k);
+			RoiManager rm = way.contains("ROI Manager") || way.equals("a macro") ? new RoiManager() : null;
+			if (rm != null) {
+				// (before the image is there: ImageJ goes to a new ROI's slice and back, and the stack would keep that plane)
+				for (Roi roi : rois) rm.addRoi(roi);
+				others[0] = rm;
+			}
+			ImagePlus imp;
+			if (kind.equals("a folder")) {
+				check("a folder", true, dir.mkdir());
+				for (int i = 0; i < 40; i++) {
+					short[] p = new short[2400];
+					Arrays.fill(p, (short) (i + 1));
+					// (names that differ by letters)
+					new FileSaver(new ImagePlus("", new ShortProcessor(60, 40, p, null))).saveAsTiff(new File(dir, "f" + (char) ('a' + i / 10) + (char) ('a' + i % 10) + ".tif").getPath());
+				}
+				imp = ParallelFolderOpener.open(dir.getPath(), "virtual", null);
+			}
+			else {
+				if (kind.equals("a TIFF")) TiffFixture.write(dir = new File(dir.getPath() + ".tif"), 60, 40, 40, 1, true);
+				else ZarrFixture.writeV2Zstd(dir, new long[] { 40, 40, 60 }, new long[] { 4, 40, 60 }, "{\"_ARRAY_DIMENSIONS\": [\"z\", \"y\", \"x\"]}");
+				System.setProperty("pfv.forceVirtual", "true");
+				imp = kind.equals("a TIFF") ? new PRT(dir.getPath(), false).getImp() : new PRZ(dir.getPath(), false).getImp();
+				System.clearProperty("pfv.forceVirtual");
+			}
+			ij.ParallelVirtualStack its = (ij.ParallelVirtualStack) imp.getStack();
+			its.setReadAhead(false);
+			if (kind.equals("a Zarr")) its.setMaxBlockPlanes(4);
+			EventQueue.invokeAndWait(imp::show);
+			String what = kind + ", " + way;
+			ImagePlus lead = way.equals("Synchronize Windows") ? HeldOpening.made(40, 60, 40) : null;
+			TextPanel list = null;
+			if (way.contains("window that")) EventQueue.invokeAndWait(() -> new OwnWindow(imp, way.contains("itself")));
+			imp.setSlice(at);
+			settle();
+			if (way.contains("overlay")) {
+				Overlay o = new Overlay();
+				for (Roi roi : rois) o.add(roi);
+				imp.setOverlay(o);
+				EventQueue.invokeAndWait(() -> {
+					WindowManager.setTempCurrentImage(imp);
+					new OverlayCommands().run("list");
+					WindowManager.setTempCurrentImage(null);
+				});
+				for (Frame f : Frame.getFrames()) if (f instanceof TextWindow && f.isShowing() && f.getTitle().startsWith("Overlay Elements of ")) others[0] = f;
+				list = ((TextWindow) others[0]).getTextPanel();
+			}
+			else if (lead != null) {
+				EventQueue.invokeAndWait(lead::show);
+				lead.setSlice(at);
+				WindowManager.setCurrentWindow(lead.getWindow());
+				SyncWindows sync = new SyncWindows();
+				others[0] = sync;
+				Object all = FailedStepTest.field(SyncWindows.class, "bSyncAll").get(sync);
+				EventQueue.invokeAndWait(() -> sync.actionPerformed(new ActionEvent(all, ActionEvent.ACTION_PERFORMED, "Synchronize All")));
+				WindowManager.setCurrentWindow(lead.getWindow());
+			}
+			else WindowManager.setCurrentWindow(imp.getWindow());
+			settle();
+			short[] was = ((short[]) imp.getProcessor().getPixels()).clone();
+			if (kind.equals("a Zarr")) Files.write(new File(dir, "5/0/0").toPath(), new byte[9]);
+			else for (int i = many ? 11 : at / 2; i <= (many ? 19 : at / 2); i += 2) // (many: beyond what is read around the slice shown)
+				Files.delete((kind.equals("a TIFF") ? dir : new File(dir, "f" + (char) ('a' + 2 * i / 10) + (char) ('a' + 2 * i % 10) + ".tif")).toPath());
+			IJ.log("\\Clear");
+			ENDED.clear();
+			ResultsTable.getResultsTable().reset();
+			StringBuilder caller = new StringBuilder();
+			if (lead != null) tick(lead, 1);
+			else if (way.equals("the wheel") || way.contains("window that")) tick(imp, 1);
+			else if (way.equals("a ROI in the ROI Manager's list")) {
+				JList<?> l = (JList<?>) FailedStepTest.field(RoiManager.class, "list").get(rm);
+				Rectangle cell = l.getCellBounds(1, 1);
+				click(l, cell.x + 5, cell.y + 5);
+			}
+			else if (list != null) {
+				Component rows = (Component) FailedStepTest.field(TextPanel.class, "tc").get(list);
+				check(what + ", its rows are drawn", true, FailedStepTest.until(() -> rowHeight(others[0]) > 0));
+				for (int k = 0; k < 2; k++) click(rows, 10, rowHeight(others[0]) * 2 + 3); // (below the headings and the first)
+			}
+			else if (way.contains("button")) {
+				Button b = new Button();
+				b.addActionListener(e -> {
+					if (way.contains("alone")) imp.getStack().getProcessor(at + 1);
+					else if (!many) imp.setSlice(at + 1);
+					else for (int n = 1; n < 40; n++) try { // (39 is lost, and the last)
+						if (through) imp.getStack().getProcessor(n);
+						else imp.setSlice(n);
+					}
+					catch (RuntimeException lost) { }
+				});
+				Interpreter.batchMode = way.contains("batch");
+				Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new ActionEvent(b, ActionEvent.ACTION_PERFORMED, "go"));
+				settle();
+				if (Interpreter.batchMode) check(what + ", a message while it lasts", null, dialog(700));
+				Interpreter.batchMode = false;
+			}
+			else if (way.contains("thread")) {
+				Thread t = new Thread(() -> imp.setSlice(at + 1), "a linked viewer");
+				t.start();
+				t.join(10000);
+			}
+			else if (way.contains("closed")) {
+				// (the event thread is held, so that the windows are looked at only once this one is closed)
+				EventQueue.invokeAndWait(() -> {
+					try {
+						imp.setSlice(at + 1);
+					}
+					catch (RuntimeException e) {
+						caller.append(", the script got it");
+					}
+					imp.changes = false;
+					imp.getWindow().close();
+				});
+			}
+			else if (way.contains("script")) within(later(() -> {
+				try {
+					rm.select(1);
+				}
+				catch (RuntimeException e) {
+					caller.append(", the script got it");
+				}
+				return null;
+			}), 10000);
+			else if (way.equals("a macro")) {
+				Object end = within(later(() -> {
+					try {
+						return IJ.runMacro("roiManager(\"select\", 1); return \"went on\";");
+					}
+					catch (RuntimeException e) {
+						return "ended";
+					}
+				}), 10000);
+				caller.append("went on".equals(end) ? ", the macro went on" : ", the macro ended");
+			}
+			else {
+				boolean multi = way.contains("Multi");
+				rm.setSelectedIndexes(new int[] { 0, 1 });
+				IJ.run("Set Measurements...", "mean stack redirect=None decimal=3");
+				EventQueue.invokeLater(() -> rm.actionPerformed(new ActionEvent(rm, ActionEvent.ACTION_PERFORMED, multi ? "Multi Measure" : "Measure")));
+				if (multi) {
+					Dialog d = dialog(5000);
+					check(what + ", its dialog", true, d instanceof GenericDialog);
+					GenericDialog gd = (GenericDialog) d;
+					// (all slices, and not one row for each: that one has a thread of its own)
+					inItsLoop(() -> {
+						((java.awt.Checkbox) gd.getCheckboxes().get(0)).setState(true);
+						((java.awt.Checkbox) gd.getCheckboxes().get(1)).setState(false);
+						gd.actionPerformed(new ActionEvent(gd.getButtons()[0], ActionEvent.ACTION_PERFORMED, "OK"));
+					});
+					FailedStepTest.until(() -> !gd.isShowing());
+				}
+			}
+			settle();
+			List<String> messages = new ArrayList<String>();
+			for (Dialog d; (d = dialog(700)) != null; settle()) {
+				Dialog one = d;
+				messages.add(one.getTitle() + ": " + textOf(one));
+				inItsLoop(one::dispose);
+				FailedStepTest.until(() -> !one.isShowing());
+			}
+			short[] is = way.contains("closed") ? was : (short[]) imp.getProcessor().getPixels();
+			StringBuilder found = new StringBuilder(way.contains("Multi") ? "stopped" : way.contains("closed") ? "closed" : Arrays.equals(is, was) ? "the picture before" : is[is.length - 1] == 0 ? "an empty picture" : "another picture");
+			if (!messages.isEmpty()) {
+				String m = messages.get(0);
+				boolean ours = m.startsWith("Parallel Fiji Visualizer: ");
+				found.append(", ").append(messages.size()).append(messages.size() > 1 ? " messages" : " message")
+					.append(ours && m.contains("may still show the plane before, under the new slice number: do not measure in it") ? ", that it stays" : ours && m.contains("shows an empty plane in its place: do not measure in it") ? ", that it is empty" : ": " + messages);
+			}
+			String log = String.valueOf(IJ.getLog());
+			int lines = log.split("cannot be read any more", -1).length - 1;
+			if (lines > 0) found.append(", ").append(lines).append(lines > 1 ? " lines in the Log" : " line in the Log");
+			if (!ENDED.isEmpty()) found.append(", ").append(ENDED.size()).append(ENDED.size() > 1 ? " exceptions" : " exception");
+			found.append(caller);
+			if (way.endsWith("Measure")) {
+				ResultsTable t = ResultsTable.getResultsTable();
+				List<Integer> measured = new ArrayList<Integer>();
+				for (int k = 0; k < t.size(); k++) measured.add((int) t.getValue("Slice", k));
+				found.append(", measured slices ").append(measured);
+				t.reset();
+				imp.unlock(); // (ImageJ leaves it locked)
+			}
+			check(what, expected, found.toString());
+			if (!many) check(what + ", the slice", way.contains("Multi") || way.contains("alone") || way.contains("closed") ? imp.getCurrentSlice() : at + 1, imp.getCurrentSlice());
+			if (way.contains("thread")) again(what, imp, its, at);
+			EventQueue.invokeAndWait(() -> {
+				if (others[0] instanceof TextWindow) ((TextWindow) others[0]).close(false);
+				else if (others[0] instanceof SyncWindows) ((SyncWindows) others[0]).close();
+				else if (others[0] != null) {
+					((RoiManager) others[0]).reset();
+					((RoiManager) others[0]).close();
+				}
+			});
+			if (lead != null) closed(lead);
+			closed(imp);
+			settle();
+		}
+
+		/** As plugins have them: a stack window with a step of its own for the wheel, as VIB's, or that calls ImageJ's and then does something, as the Segmentation Editor's. */
+		private static final class OwnWindow extends StackWindow {
+			private static final long serialVersionUID = 1L;
+			private final boolean itself;
+
+			OwnWindow(ImagePlus imp, boolean itself) {
+				super(imp);
+				this.itself = itself;
+			}
+
+			@Override
+			public void mouseWheelMoved(MouseWheelEvent e) {
+				if (itself) imp.setSlice(imp.getCurrentSlice() + e.getWheelRotation());
+				else super.mouseWheelMoved(e);
+				repaint();
+			}
+		}
+
+		/** The same slice again: nothing within 10 s of the message, one later; and one for another slice at once. */
+		private static void again(String what, ImagePlus imp, ij.ParallelVirtualStack its, int at) throws Exception {
+			check(what + ", the slice again at once", "none", fails(imp, at + 1));
+			Object step = FailedStepTest.field(ij.ParallelVirtualStack.class, "failedStep").get(its);
+			boolean kept = Arrays.stream(FailedStep.class.getDeclaredFields()).anyMatch(f -> f.getName().equals("toldAt"));
+			check(what + ", when it was told", true, kept);
+			if (!kept) return;
+			@SuppressWarnings("unchecked")
+			Map<Integer, Long> told = (Map<Integer, Long>) FailedStepTest.field(FailedStep.class, "toldAt").get(step);
+			told.replaceAll((n, t) -> t - 11_000_000_000L);
+			check(what + ", the slice again after 11 s", "stays", fails(imp, at + 1));
+			if (its.isFolder()) {
+				Files.delete(new File(path, "lost" + (losts - 1) + "/fdc.tif").toPath());
+				check(what + ", another slice", "stays", fails(imp, 33));
+			}
+			check(what + ", a good slice", "none", fails(imp, at));
+		}
+
+		/** A thread of a plugin's goes from another slice to n: what is said. */
+		private static String fails(ImagePlus imp, int n) throws Exception {
+			imp.setSlice(1);
+			Thread t = new Thread(() -> imp.setSlice(n), "a linked viewer");
+			t.start();
+			t.join(10000);
+			String said = "none";
+			for (Dialog d; (d = dialog(700)) != null; settle()) {
+				Dialog one = d;
+				said = (said.equals("none") ? "" : said + ", ") + (textOf(one).contains("may still show the plane before") ? "stays" : textOf(one));
+				inItsLoop(one::dispose);
+				FailedStepTest.until(() -> !one.isShowing());
+			}
+			return said;
+		}
+
+		/** A composite at a z where only the other channel cannot be read: it keeps the picture before. */
+		private static void lostChannel() throws Exception {
+			Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
+			Thread.setDefaultUncaughtExceptionHandler((t, e) -> ENDED.add(t.getName() + ": " + e));
+			try {
+				File f = new File(path, "channel.zarr");
+				ZarrFixture.writeV2Zstd(f, new long[] { 2, 12, 40, 60 }, new long[] { 1, 4, 40, 60 }, "{\"_ARRAY_DIMENSIONS\": [\"c\", \"z\", \"y\", \"x\"]}");
+				System.setProperty("pfv.forceVirtual", "true");
+				ImagePlus read = new PRZ(f.getPath(), false).getImp();
+				System.clearProperty("pfv.forceVirtual");
+				ij.ParallelVirtualStack its = (ij.ParallelVirtualStack) read.getStack();
+				its.setReadAhead(false);
+				its.setMaxBlockPlanes(4);
+				ImagePlus imp = read instanceof CompositeImage ? read : new CompositeImage(read, IJ.COMPOSITE);
+				imp.setDisplayMode(IJ.COMPOSITE);
+				EventQueue.invokeAndWait(imp::show);
+				settle();
+				Files.write(new File(f, "1/1/0/0").toPath(), new byte[9]); // (channel 2, z 5 to 8)
+				Thread t = new Thread(() -> imp.setPosition(1, 6, 1), "a linked viewer");
+				t.start();
+				t.join(10000);
+				Dialog d = dialog(5000);
+				check("a message", true, d != null && textOf(d).contains("may still show the plane before"));
+				if (d != null) inItsLoop(d::dispose);
+				check("the channel", 1, imp.getChannel());
+				settle();
+				closed(imp);
+			}
+			finally {
+				Thread.setDefaultUncaughtExceptionHandler(before);
+			}
+		}
+
+		private static int rowHeight(Frame table) throws Exception {
+			return FailedStepTest.field(TextPanel.class, "iRowHeight").getInt(((TextWindow) table).getTextPanel());
+		}
+
+		private static void click(Component on, int x, int y) {
+			for (int id : new int[] { MouseEvent.MOUSE_PRESSED, MouseEvent.MOUSE_RELEASED, MouseEvent.MOUSE_CLICKED })
+				Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new MouseEvent(on, id, System.currentTimeMillis(),
+					id == MouseEvent.MOUSE_PRESSED ? InputEvent.BUTTON1_DOWN_MASK : 0, x, y, 1, false, MouseEvent.BUTTON1));
+		}
+
+		/** What ImageJ's message says. */
+		private static String textOf(Dialog d) throws Exception {
+			return d instanceof MessageDialog ? String.join(" ", (String[]) FailedStepTest.field(MultiLineLabel.class, "lines").get(FailedStepTest.field(MessageDialog.class, "label").get(d))) : d.toString();
 		}
 
 		private static String titleOf(ImagePlus imp) throws Exception {

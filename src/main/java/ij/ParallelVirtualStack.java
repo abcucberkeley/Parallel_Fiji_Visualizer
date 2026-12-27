@@ -1005,9 +1005,9 @@ public class ParallelVirtualStack extends VirtualStack {
 		}
 	}
 
-	/** After a plane could not be read, because of e: tells the user, if it was for a step of the window's (see FailedStep). */
-	public void tellFailedStep(Throwable e) {
-		if (hasImage()) failedStep.tell(folder != null ? folder.title : tiff != null ? tiff.title : zarr.title, e);
+	/** After slice n could not be read, because of e: tells the user, if it was for a step of the window's or a window may be left with another's picture (see FailedStep). */
+	public void tellFailedStep(int n, Throwable e) {
+		if (hasImage()) failedStep.tell(this, n, folder != null ? folder.title : tiff != null ? tiff.title : zarr.title, e);
 	}
 
 	/** Adds an image to the end of the stack. The argument 
@@ -1132,7 +1132,7 @@ public class ParallelVirtualStack extends VirtualStack {
 			label(ip, ""+n, Color.white);
 			return ip;
 		}
-		int after = nSlices - n;
+		int after = nSlices - n, slice = n;
 		n = planeOf(n);
 		Object pixels;
 		try {
@@ -1142,8 +1142,8 @@ public class ParallelVirtualStack extends VirtualStack {
 			}
 		}
 		catch (RuntimeException | OutOfMemoryError e) {
-			if (folder != null && e instanceof RuntimeException) return failedPlane(n, (RuntimeException) e);
-			tellFailedStep(e);
+			if (folder != null && e instanceof RuntimeException) return failedPlane(slice, n, (RuntimeException) e);
+			tellFailedStep(slice, e);
 			throw e;
 		}
 		ColorModel own = folder != null ? folder.colors(n-1) : null;
@@ -1176,12 +1176,15 @@ public class ParallelVirtualStack extends VirtualStack {
 
 	/** Plane n (1-based) of a folder, which could not be read because of e: an empty one for a step of the window's; who else asked gets e. */
 	public ImageProcessor failed(int n, RuntimeException e) {
-		return failedPlane(planeOf(n), e);
+		return failedPlane(n, planeOf(n), e);
 	}
 
-	private ImageProcessor failedPlane(int plane, RuntimeException e) {
+	private ImageProcessor failedPlane(int n, int plane, RuntimeException e) {
 		String name = folder.fileName(plane - 1);
-		if (!failedStep.tellOfOne(name, e)) throw FailedStep.toCaller(name, e);
+		if (!failedStep.tellOfOne(n, name, e)) {
+			failedStep.left(this, n, name, e);
+			throw FailedStep.toCaller(name, e);
+		}
 		return unread(name);
 	}
 

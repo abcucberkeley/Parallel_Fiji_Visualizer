@@ -396,7 +396,7 @@ final class Opening implements ProgressEstimator.Follower {
 				// (closed while a command works on it: this stack goes on for that)
 				if (imp.getWindow() != null && imp.getWindow().isClosed()) return;
 				try {
-					early.getPixels(imp.getCurrentSlice());
+					ProgressEstimator.quietly(() -> early.getPixels(imp.getCurrentSlice())); // (see FailedStep.left)
 				}
 				catch (RuntimeException | OutOfMemoryError e) {
 					// (setStack would fail. This stack goes on, as it reads from the virtual one,
@@ -533,7 +533,7 @@ final class Opening implements ProgressEstimator.Follower {
 		catch (RuntimeException | OutOfMemoryError e) {
 			if (alone) {
 				// (of a folder's file, the stack tells: see failed)
-				if (e instanceof OutOfMemoryError || !source.isFolder()) source.tellFailedStep(e);
+				if (e instanceof OutOfMemoryError || !source.isFolder()) source.tellFailedStep(n, e);
 				throw e;
 			}
 			return awaitWhole(leaves) ? plane(n, leaves) : null;
@@ -561,6 +561,15 @@ final class Opening implements ProgressEstimator.Follower {
 		ParallelVirtualStack source = virtualFolder();
 		if (source == null || isCancelled(e)) throw e;
 		return source.failed(n, e);
+	}
+
+	/** The stack that an image's planes are read from: its own, or while it is read, and until it has that for its own, the virtual one behind it. */
+	static ImageStack source(ImageStack stack) {
+		Opening o = stack instanceof Planes ? ((Planes) stack).opening : null;
+		if (o == null) return stack;
+		synchronized (o) {
+			return o.early;
+		}
 	}
 
 	/** The virtual stack that a folder's image has become, or null. */

@@ -214,9 +214,10 @@ you come to them.
   for data. What reads the slice from the files (a projection over the folder, a
   save, a macro or script that goes to it) stops with an error instead. A macro
   that runs beside another one, calls another macro or uses `doCommand` can go on
-  all the same: look into the Log. After a macro stopped at such a file, its
-  window still shows the slice before under the file's name, until you step to
-  another slice and back.
+  all the same: look into the Log. After a macro stopped at such a file, or
+  another window or plugin took the image to it (the side views of Orthogonal
+  Views, the list of an overlay), its window can still show the slice before under
+  the file's name, until you step to another slice and back: a message says so.
 - If the first file cannot be read, the folder does not open. A TIFF that is empty
   or was cut short, or a Zarr without valid metadata, can keep the folder from
   opening wherever it is: move it away. Two such TIFFs can also show wrong data

@@ -1,15 +1,32 @@
 package edu.abc.berkeley;
 
+import java.awt.AWTEvent;
+import java.awt.Component;
 import java.awt.EventQueue;
+import java.awt.GraphicsEnvironment;
+import java.awt.Window;
+import java.awt.event.MouseWheelEvent;
 import java.io.PrintWriter;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 
 import ij.IJ;
+import ij.ImagePlus;
+import ij.ImageStack;
 import ij.Macro;
+import ij.ParallelVirtualStack;
 import ij.WindowManager;
+import ij.gui.ImageWindow;
+import ij.gui.StackWindow;
 import ij.macro.Interpreter;
 
 /**
@@ -22,18 +39,25 @@ import ij.macro.Interpreter;
  */
 public final class FailedStep {
 	private static final String OPENING = Opening.class.getName();
+	private static final String STAYS = "\n \nThe window may still show the plane before, under the new slice number: do not measure in it.";
 
 	private final Set<String> told = new HashSet<String>();
 
-	/** After a plane of the file could not be read, because of e: a message, once for each cause, if a window's slider or the wheel asked for it. */
-	public void tell(String file, Throwable e) {
+	/**
+	 * After slice n of the stack could not be read from the file, because of e,
+	 * which goes to the caller: a message, once for each cause, if a window's slider
+	 * or the wheel asked for it. Else, or of the same cause again, see left.
+	 */
+	public void tell(ImageStack stack, int n, String file, Throwable e) {
 		try {
-			if (!isTheWindows(false)) return;
 			String why = why(file, e);
+			if (!isTheWindows(false) || !isNew(why)) {
+				left(stack, n, file, e);
+				return;
+			}
 			String then = isOpenings() ? "The slider still goes to other planes. If they fail too, open the file again."
 				: "Its slider may not move the image any more. Open the file again.";
-			if (isNew(why)) show(why + "\n \nThe window may still show the plane before, under the new slice number: do not measure in it."
-				+ "\n" + then);
+			show(n, why + STAYS + "\n" + then);
 		}
 		catch (Throwable none) {
 			// (no memory for the message either: the caller throws e)
@@ -41,20 +65,17 @@ public final class FailedStep {
 	}
 
 	/**
-	 * The same of one file of a folder's stack. True if the window asked for
+	 * The same of slice n, one file of a folder's stack. True if the window asked for
 	 * the plane, or a key or Play did for it, which then is to show an empty one in
 	 * its place: the other files can still be shown. The Log names each such file.
 	 * Else e is to be thrown as toCaller gives it.
 	 */
-	public boolean tellOfOne(String file, Throwable e) {
+	public boolean tellOfOne(int n, String file, Throwable e) {
 		try {
 			if (!isTheWindows(true)) return false;
 			String why = why(file, e);
-			synchronized (told) {
-				if (!told.add("Log: " + why)) return true;
-			}
-			FolderPrefetch.logUnlocked(why);
-			if (isNew(why)) show(why + "\n \nThe window shows an empty plane in its place: do not measure in it."
+			if (!logOnce(why)) return true;
+			if (isNew(why)) show(n, why + "\n \nThe window shows an empty plane in its place: do not measure in it."
 				+ "\nThe Log lists other files of which this is so. The rest of the folder can be shown.");
 			return true;
 		}
@@ -69,6 +90,15 @@ public final class FailedStep {
 		return is.contains(file) ? is : file + ": " + is;
 	}
 
+	/** A line for the Log; false if it is there. */
+	private boolean logOnce(String why) {
+		synchronized (told) {
+			if (!told.add("Log: " + why)) return false;
+		}
+		FolderPrefetch.logUnlocked(why);
+		return true;
+	}
+
 	private boolean isNew(String why) {
 		synchronized (told) {
 			// (a Zarr's errors name the chunk's file, another one a few planes on)
@@ -77,8 +107,94 @@ public final class FailedStep {
 	}
 
 	/** Later, as the step holds the image's lock and the message waits for the user. And not by IJ.error, which would abort a macro that has nothing to do with it. */
-	private static void show(String message) {
-		EventQueue.invokeLater(() -> IJ.showMessage("Parallel Fiji Visualizer", message));
+	private void show(int n, String message) {
+		toldAt.put(n, System.nanoTime());
+		open.incrementAndGet();
+		EventQueue.invokeLater(() -> {
+			try {
+				IJ.showMessage("Parallel Fiji Visualizer", message);
+			}
+			finally {
+				toldAt.put(n, System.nanoTime());
+				open.decrementAndGet();
+			}
+		});
+	}
+
+	// --- The picture before, which a window keeps ---
+
+	/** The slices whose exception went to the caller since the last look at the windows, and their files' errors. */
+	private final Map<Integer, String> lost = new TreeMap<Integer, String>();
+	private boolean looks;
+	/** The messages that are asked for or open, on any stack. */
+	private static final AtomicInteger open = new AtomicInteger();
+	/** When a message on a slice was last there (System.nanoTime): who asks for it on and on has one in 10 s. */
+	private final Map<Integer, Long> toldAt = new ConcurrentHashMap<Integer, Long>();
+
+	/**
+	 * The exception for slice n of the stack goes to the caller, whoever that is: a
+	 * macro, a plugin, another window or a thread of theirs. ImageJ's image has the
+	 * new slice number by then, and keeps the picture before. So a little later,
+	 * when the caller may have gone on to another slice, the windows are looked
+	 * at, and a message says so if one is at it still; not once for each cause, as
+	 * each such picture is wrong. Whether the window does have another's is not
+	 * asked: the message says that it may. Nothing waits for it. Opening's own
+	 * reads ahead of a step are quiet: the step tells.
+	 */
+	public void left(ImageStack stack, int n, String file, Throwable e) {
+		try {
+			if (GraphicsEnvironment.isHeadless() || ProgressEstimator.isQuietThread()) return;
+			synchronized (lost) {
+				lost.put(n, why(file, e));
+				if (looks) return;
+				looks = true;
+			}
+			lookLater(new WeakReference<ImageStack>(stack));
+		}
+		catch (Throwable none) {
+			// (no memory for it: the caller throws e)
+		}
+	}
+
+	private void lookLater(WeakReference<ImageStack> stack) {
+		Timer t = new Timer(200, e -> look(stack));
+		t.setRepeats(false);
+		t.start();
+	}
+
+	/** On the event thread, and without the image's lock, which a reader may have for long, and ImageJ's of its list of windows. */
+	private void look(WeakReference<ImageStack> its) {
+		// (one message at a time; and in batch mode an image has its window only at the end)
+		if (its.get() != null && (open.get() > 0 || Interpreter.isBatchMode())) {
+			lookLater(its);
+			return;
+		}
+		Map<Integer, String> now;
+		synchronized (lost) {
+			now = new TreeMap<Integer, String>(lost);
+			lost.clear();
+			looks = false;
+		}
+		ImageStack stack = its.get();
+		if (stack == null) return;
+		for (Window w : Window.getWindows()) {
+			if (!(w instanceof ImageWindow) || ((ImageWindow) w).isClosed()) continue;
+			ImagePlus imp = ((ImageWindow) w).getImagePlus();
+			if (imp == null || imp.getWindow() != w || Opening.source((ImageStack) get(ImagePlus.class, imp, "stack")) != stack) continue;
+			for (Map.Entry<Integer, String> e : now.entrySet()) {
+				Long at = toldAt.get(e.getKey());
+				if (!isAt(imp, e.getKey()) || at != null && System.nanoTime() - at < 10_000_000_000L) continue;
+				if (stack instanceof ParallelVirtualStack && ((ParallelVirtualStack) stack).isFolder()) logOnce(e.getValue());
+				show(e.getKey(), e.getValue() + STAYS);
+				return;
+			}
+		}
+	}
+
+	/** Whether the image is at slice n, or a composite at its z and t: it reads every channel there. */
+	private static boolean isAt(ImagePlus imp, int n) {
+		int channels = imp.getDisplayMode() == IJ.COMPOSITE ? imp.getNChannels() : 1;
+		return (n - 1) / channels == (imp.getCurrentSlice() - 1) / channels;
 	}
 
 	/** e, the failure of a file of a folder's stack, for who asked for the plane: if that is a command of a run(...), so that it ends the caller too. */
@@ -195,10 +311,14 @@ public final class FailedStep {
 
 	/** A field that ImageJ keeps to itself; null if it cannot be read. */
 	private static Object get(String field) {
+		return get(IJ.class, null, field);
+	}
+
+	private static Object get(Class<?> c, Object of, String field) {
 		try {
-			Field f = IJ.class.getDeclaredField(field);
+			Field f = c.getDeclaredField(field);
 			f.setAccessible(true);
-			return f.get(null);
+			return f.get(of);
 		}
 		catch (ReflectiveOperationException | RuntimeException e) {
 			return null;
@@ -235,20 +355,42 @@ public final class FailedStep {
 	/**
 	 * Whether the slider's thread or the wheel of ImageJ's window asked for the
 	 * plane, or that of an image that was shown while it was read (see Opening),
-	 * or for a folder's also a key or Play (ImageJ's Animator), with nothing but
-	 * ImageJ's own way there between: with a macro, another command or a plugin
-	 * on the way, that one gets the exception and tells.
+	 * or for a folder's also a key or Play (ImageJ's Animator), or a click in the
+	 * ROI Manager's list, with nothing but ImageJ's own way there between: with a
+	 * macro, another command or a plugin on the way, that one gets the exception.
 	 */
 	private static boolean isTheWindows(boolean ofAFolder) {
 		boolean window = false;
 		for (StackTraceElement f : new Throwable().getStackTrace()) {
 			String c = f.getClassName(), m = f.getMethodName();
 			if (c.equals("ij.gui.StackWindow")) window |= m.equals("run") || m.equals("mouseWheelMoved");
+			else if (m.equals("mouseWheelMoved") && isTurned(c)) window = true;
 			else if (c.equals(OPENING + "$Steps")) window |= m.equals("run"); // (the wheel's own thread)
 			else if (ofAFolder && c.equals("ij.plugin.Animator")) window = true;
+			// (that it went to a ROI's slice: not its Measure and Multi Measure, which go through the slices on the
+			// same thread, and would take an empty plane for data)
+			else if (c.equals("ij.plugin.frame.RoiManager")) window |= m.equals("valueChanged");
 			else if (!isOnTheWay(c) && !(ofAFolder && (c.equals("ij.IJ") || c.equals("ij.Executer")))) return false;
 		}
 		return window;
+	}
+
+	/**
+	 * Whether c is a class of the window that the wheel is turned over now: some
+	 * plugins have a stack window of their own (VIB's Scrollable StackWindow, the
+	 * Segmentation Editor's, Sync Win's), which makes the step itself, or has
+	 * ImageJ's make it and then does more. A plugin's listener that is no such
+	 * window gets the exception.
+	 */
+	private static boolean isTurned(String c) {
+		AWTEvent e = EventQueue.getCurrentEvent();
+		if (!(e instanceof MouseWheelEvent)) return false;
+		// (over the picture the event is the canvas's)
+		Component at = ((MouseWheelEvent) e).getComponent();
+		Window w = at instanceof Window ? (Window) at : SwingUtilities.getWindowAncestor(at);
+		if (!(w instanceof StackWindow)) return false;
+		for (Class<?> k = w.getClass(); k != StackWindow.class; k = k.getSuperclass()) if (k.getName().equals(c)) return true;
+		return false;
 	}
 
 	/** Whether the step is one of an image that was shown while it was read, by a thread of ours: the next movement starts another. */
@@ -264,6 +406,8 @@ public final class FailedStep {
 		if (lambda > 0) c = c.substring(0, lambda);
 		// (Background's listener takes the wheel to ImageJ's window once the image was saved, and that of Fiji's tools once one was started)
 		if (c.equals(Background.class.getName()) || c.equals(Background.MouseWheelProxyIfNotConsumed.class.getName()) || c.equals(Background.TOOLS_WHEEL)) return true;
+		// (it has the other windows make the step of the one that is moved)
+		if (c.equals("ij.plugin.frame.SyncWindows")) return true;
 		// (not ProgressEstimator, through which Opening reads a plane itself: while the image is read a failure there is none yet)
 		if (c.equals(OPENING) || c.equals(OPENING + "$Image") || c.equals(OPENING + "$Composite") || c.equals(OPENING + "$Planes")) return true;
 		return c.equals(FailedStep.class.getName()) || c.equals("ij.ParallelVirtualStack") || c.equals("ij.ImagePlus") || c.equals("ij.CompositeImage") || c.equals("ij.gui.ImageWindow")
