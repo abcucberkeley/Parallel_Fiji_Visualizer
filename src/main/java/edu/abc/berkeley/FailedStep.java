@@ -5,8 +5,12 @@ import java.awt.Component;
 import java.awt.EventQueue;
 import java.awt.GraphicsEnvironment;
 import java.awt.Window;
+import java.awt.event.ActionEvent;
+import java.awt.event.FocusEvent;
+import java.awt.event.InputEvent;
 import java.awt.event.MouseWheelEvent;
 import java.awt.event.PaintEvent;
+import java.awt.event.WindowEvent;
 import java.io.PrintWriter;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
@@ -100,10 +104,7 @@ public final class FailedStep {
 			ImagePlus imp = of(stack, n, composite, stacks);
 			// (it makes its channels from the first place's planes, and then reads those of the place where it is)
 			if (sets && imp != null && (imp.getZ() != 1 || imp.getT() != 1)) return empty.get();
-			// (Delete Slice shows the slice that moved up only on its way to the one before, and in a hyperstack's
-			// window to the first. After the last one was deleted it stays)
-			if (stacks && imp != null && n > 1 && has(trace, "ij.plugin.StackEditor", null) && (has(trace, "ij.plugin.StackEditor", "deleteHyperstackChannelSliceOrFrame") ? imp.getWindow() != null : n < stack.getSize()))
-				return inRangeOf(imp, empty.get());
+			if (stacks && imp != null && passes(imp, stack, n, trace)) return inRangeOf(imp, empty.get());
 			String why = why(file, e);
 			if (isTheWindows(trace, composite)) {
 				ImageProcessor ip = stacks ? inRangeOf(imp, empty.get()) : empty.get();
@@ -137,6 +138,18 @@ public final class FailedStep {
 		}
 	}
 
+	/**
+	 * Whether Delete Slice shows slice n, which moved up, only on its way: to the one before, or, as the window
+	 * is made anew for a hyperstack's other dimensions, to the first. Else the window stays at it: after the
+	 * last one was deleted, or with Add Slice, which adds nothing to a virtual stack.
+	 */
+	private static boolean passes(ImagePlus imp, ImageStack stack, int n, StackTraceElement[] trace) {
+		String editor = "ij.plugin.StackEditor";
+		if (n < 2) return false;
+		if (!has(trace, editor, "deleteHyperstackChannelSliceOrFrame")) return has(trace, editor, "deleteSlice") && n < stack.getSize();
+		return imp.getWindow() instanceof StackWindow && (imp.isDisplayedHyperStack() || imp instanceof CompositeImage) && !((StackWindow) imp.getWindow()).validDimensions();
+	}
+
 	/** The ROI Manager takes the image's lock to measure, and has no way to give it back after an exception: nobody could move the image any more. */
 	private static void unlocks(ImagePlus imp, StackTraceElement[] trace) {
 		if (!imp.isLocked() || imp.isLockedByAnotherThread()) return;
@@ -157,7 +170,12 @@ public final class FailedStep {
 	 */
 	private static boolean isDropped(StackTraceElement[] trace) {
 		if (has(trace, ROIS, "measure") || has(trace, ROIS + "$MultiMeasureRunner", "run")) return true;
-		return EventQueue.isDispatchThread() && !(EventQueue.getCurrentEvent() instanceof PaintEvent) && (has(trace, ROIS, "actionPerformed") || has(trace, ROIS, "multiMeasure") || Arrays.stream(trace).anyMatch(FailedStep::isAnothers));
+		return EventQueue.isDispatchThread() && !comesOfTheMessage(EventQueue.getCurrentEvent()) && (has(trace, ROIS, "actionPerformed") || has(trace, ROIS, "multiMeasure") || Arrays.stream(trace).anyMatch(FailedStep::isAnothers));
+	}
+
+	/** Whether closing a message brings such an event: the window is painted again, and is the active one again. */
+	private static boolean comesOfTheMessage(AWTEvent e) {
+		return e instanceof PaintEvent || e instanceof FocusEvent || e instanceof WindowEvent;
 	}
 
 	/** Whether it is neither Java's, nor ImageJ's, nor this plugin's: ImageJ's own steps have none such on the way. */
@@ -171,10 +189,10 @@ public final class FailedStep {
 		return !GraphicsEnvironment.isHeadless() && imp.getWindow() != null && !has(trace, "ij.Executer", null) && !has(trace, "ij.macro.Interpreter", null) && !Interpreter.isBatchMode();
 	}
 
-	/** Once for each cause, whichever file it is, or again if no message is open; not if the image's window is closed by then. */
+	/** Once for each cause, whichever file it is, or again (see mayComeAgain); not if the image's window is closed by then. */
 	private void tell(ImagePlus imp, int n, String file, String why, boolean again) {
 		String cause = why.replace(file, "");
-		if (!isNew(cause) && !(again && open.get() == 0)) return;
+		if (!isNew(cause) && !(again && mayComeAgain())) return;
 		WeakReference<ImagePlus> its = imp == null ? null : new WeakReference<ImagePlus>(imp);
 		show(n, "Slice " + n + ": " + why + EMPTY, () -> {
 			if (its == null || isInWindow(its.get())) return true;
@@ -183,6 +201,16 @@ public final class FailedStep {
 			}
 			return false;
 		});
+	}
+
+	/** Whether a message may come that was there before: none is open, and the last was not closed just now. What comes back within a second was brought by the closing (a plugin's listener), not by a hand, and would come for ever. */
+	private static boolean mayComeAgain() {
+		if (open.get() > 0) return false;
+		// (a hand's press, however soon it comes)
+		AWTEvent e = EventQueue.isDispatchThread() ? EventQueue.getCurrentEvent() : null;
+		if (e instanceof ActionEvent || e instanceof InputEvent) return true;
+		Long at = closed; // (set before open goes down)
+		return at == null || System.nanoTime() - at > 1_000_000_000L;
 	}
 
 	private static boolean isInWindow(ImagePlus imp) {
@@ -447,7 +475,7 @@ public final class FailedStep {
 			synchronized (imp) {
 				if (!e.is()) return;
 				// (who presses its Measure, say, there would see nothing happen else. Asked before, as a macro's end is that of its batch mode)
-				boolean tells = (all || isDropped(trace)) && mayTell(imp, trace);
+				boolean tells = (all || isDropped(trace)) && mayTell(imp, trace) && mayComeAgain();
 				FINISHES.set(Boolean.FALSE);
 				Object pixels;
 				try {
@@ -512,7 +540,14 @@ public final class FailedStep {
 		try {
 			EventQueue.invokeLater(() -> {
 				try {
-					if (stillThere.get()) IJ.showMessage("Parallel Fiji Visualizer", message);
+					if (stillThere.get()) {
+						try {
+							IJ.showMessage("Parallel Fiji Visualizer", message);
+						}
+						finally {
+							closed = System.nanoTime(); // (before open goes down; also as Esc ends a macro)
+						}
+					}
 				}
 				finally {
 					open.decrementAndGet();
@@ -538,6 +573,8 @@ public final class FailedStep {
 	private boolean looks;
 	/** The messages that are asked for or open, on any stack. */
 	private static final AtomicInteger open = new AtomicInteger();
+	/** When the last message was closed (System.nanoTime), or null. */
+	private static volatile Long closed;
 	/** When a message on a slice was last there (System.nanoTime): who asks for it on and on has one in 10 s. */
 	private final Map<Integer, Long> toldAt = new ConcurrentHashMap<Integer, Long>();
 

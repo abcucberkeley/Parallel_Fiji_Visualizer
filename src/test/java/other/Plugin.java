@@ -1,9 +1,13 @@
 package other;
 
 import java.awt.Button;
+import java.awt.EventQueue;
 import java.awt.Graphics;
 import java.awt.Toolkit;
 import java.awt.event.ActionEvent;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import ij.IJ;
 import ij.ImagePlus;
@@ -23,6 +27,23 @@ public final class Plugin {
 			}
 		});
 		Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new ActionEvent(b, ActionEvent.ACTION_PERFORMED, "go"));
+	}
+
+	/** Goes to the slice shown each time the image's window becomes active, at once or by invokeLater; how often it did. */
+	public static AtomicInteger follow(ImagePlus imp, boolean later) {
+		AtomicInteger times = new AtomicInteger();
+		Runnable goes = () -> {
+			times.incrementAndGet();
+			imp.setSlice(imp.getCurrentSlice());
+		};
+		imp.getWindow().addWindowListener(new WindowAdapter() {
+			@Override
+			public void windowActivated(WindowEvent e) {
+				if (later) EventQueue.invokeLater(goes);
+				else goes.run();
+			}
+		});
+		return times;
 	}
 
 	/** A canvas that draws something over ImageJ's picture. */
