@@ -55,6 +55,8 @@ public final class FailedStep {
 		GOES_ON = "\nThe macro that came to it goes on, as others run beside it: do not use what it measures from here on.";
 
 	private final Set<String> told = new HashSet<String>();
+	/** The failure whose reason was the last line for the Log, until its caller has it (see endWaiting). */
+	private volatile Throwable logged;
 
 	/** While this thread has ImageJ's image finish a step (TRUE), a plane that cannot be read is an empty one; while a slice is tried again (FALSE), its failure is nobody's step. */
 	private static final ThreadLocal<Boolean> FINISHES = new ThreadLocal<Boolean>();
@@ -117,7 +119,7 @@ public final class FailedStep {
 			}
 			unlocks(imp, trace);
 			if (commandsRun(trace) >= 0) return null; // (see OfCommand, which logs it)
-			logOnce(why);
+			if (logOnce(why)) logged = e;
 			if (mayTell(imp, trace)) tell(imp, n, file, why);
 			return null;
 		}
@@ -331,7 +333,10 @@ public final class FailedStep {
 	private void keeps(ImagePlus imp, int n, Object pixels) {
 		if (imp == null) return;
 		empties.removeIf(e -> e.imp.get() == imp || e.imp.get() == null);
-		empties.add(new Empty(imp, n, pixels, n));
+		Empty e = new Empty(imp, n, pixels, n);
+		// (finish has given it already: if a plugin changes the pixels before anybody asks for the size, it would be waited for for ever)
+		e.seen = e.is();
+		empties.add(e);
 	}
 
 	/** By the thread that has the image's lock: what is noted of it here is through. Of another image that cannot be told. */
@@ -599,11 +604,14 @@ public final class FailedStep {
 	public Throwable toCaller(String file, Throwable e) {
 		try {
 			StackTraceElement[] trace = new Throwable().getStackTrace();
-			endWaiting(trace, why(file, e));
+			endWaiting(trace, why(file, e), logged == e);
 			if (e instanceof RuntimeException && !(e instanceof OfCommand) && commandsRun(trace) >= 0) return new OfCommand(why(file, e), (RuntimeException) e, told);
 		}
 		catch (Throwable none) {
 			// (no memory for it: e itself)
+		}
+		finally {
+			logged = null;
 		}
 		return e;
 	}
@@ -683,8 +691,9 @@ public final class FailedStep {
 	 * could measure the empty slice. So it is ended, as by a run(...). If several wait, it
 	 * cannot be told whose measurement this is: then none is, and the Log says so. A
 	 * script or plugin that waits is not touched: ImageJ has no way to tell it.
+	 * The line has the reason too, unless that is the line just before (isLogged).
 	 */
-	private void endWaiting(StackTraceElement[] trace, String why) {
+	private void endWaiting(StackTraceElement[] trace, String why, boolean isLogged) {
 		int k = 0;
 		while (k < trace.length && !(trace[k].getClassName().equals(ROIS) && trace[k].getMethodName().equals("measure"))) k++;
 		if (k + 1 >= trace.length || !trace[k + 1].getClassName().startsWith(ROIS + "$") || !EventQueue.isDispatchThread()) return;
@@ -702,11 +711,10 @@ public final class FailedStep {
 		}
 		if (macro == null) return;
 		String then = waiting == 1 && endMacro(why, macro) ? ENDED : GOES_ON;
-		boolean isNew;
 		synchronized (told) {
-			isNew = told.add("Log: " + why);
+			told.add("Log: " + why); // (see logOnce)
 		}
-		FolderPrefetch.logUnlocked(isNew ? why + then : then.substring(1));
+		FolderPrefetch.logUnlocked(isLogged ? then.substring(1) : why + then);
 	}
 
 	/** Ends the macro whose run(...) or roiManager(...) the thread is in, and no other; false if it cannot be told. */

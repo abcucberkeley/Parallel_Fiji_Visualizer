@@ -9,7 +9,9 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.File;
 import java.lang.ref.WeakReference;
+import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
@@ -17,6 +19,9 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntFunction;
+import java.util.function.IntPredicate;
+import java.util.function.Supplier;
 
 import org.junit.BeforeClass;
 import org.junit.Rule;
@@ -419,6 +424,7 @@ public class VirtualStackReadAheadTest {
 		final List<WeakReference<Object>> planes = Collections.synchronizedList(new ArrayList<WeakReference<Object>>());
 		final ParallelVirtualStack stack;
 		volatile int most = Integer.MAX_VALUE, broken = -1;   // the planes that fit in the heap; a plane that cannot be read
+		volatile boolean gone = true;   // it is as if its file were gone; else damaged
 		volatile long pause = 100;
 		final Semaphore pauseTaken = new Semaphore(0);   // a permit per thread that has taken the pause
 
@@ -436,7 +442,7 @@ public class VirtualStackReadAheadTest {
 					Object[] p = new Object[(c1 - c0) * (z1 - z0) * (t1 - t0)];
 					if (p.length > most) throw new OutOfMemoryError("test");
 					int bc = broken % c, bz = broken / c % z, bt = broken / c / z;
-					if (broken >= 0 && bc >= c0 && bc < c1 && bz >= z0 && bz < z1 && bt >= t0 && bt < t1) throw new IllegalStateException("a chunk that cannot be read");
+					if (broken >= 0 && bc >= c0 && bc < c1 && bz >= z0 && bz < z1 && bt >= t0 && bt < t1) throw gone ? new IllegalStateException("a chunk that cannot be read") : new RuntimeException("a damaged chunk");
 					int i = 0;
 					for (int ti = t0; ti < t1; ti++)
 						for (int zi = z0; zi < z1; zi++)
@@ -906,5 +912,174 @@ public class VirtualStackReadAheadTest {
 				assertArrayEquals("plane " + n, expected(isZarr, n), (short[]) stack.getPixels(n));
 			assertEquals("reads ahead after one was lost", 0, probe.ahead.get());
 		}
+	}
+
+	// --- A damaged part of a single file ---
+
+	private static final int SLICES = 40;
+	private static final int[] TCZYX = ZarrAxisOrder.roles("tczyx"), ZYX = ZarrAxisOrder.roles("zyx");
+
+	/** (t, c, z, y, x) with a chunk for so many slices. */
+	private File chunked(String name, int t, int c, int z, int slices) throws Exception {
+		return ZarrFixture.writeV2Zstd(new File(tmp.getRoot(), name), new long[] { t, c, z, H, W }, new long[] { 1, 1, slices, H, W }, "{\"_ARRAY_DIMENSIONS\": [\"t\", \"c\", \"z\", \"y\", \"x\"]}");
+	}
+
+	private static void damage(File dir, String chunk) throws Exception {
+		File f = new File(dir, chunk);
+		assertTrue(chunk, f.isFile());
+		Files.write(f.toPath(), new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9 });
+	}
+
+	/** Asks for the planes in this order: lost ones fail, and each other one is as the file has it. */
+	private static void assertLost(String what, ParallelVirtualStack stack, List<Integer> order, IntPredicate lost, IntFunction<short[]> plane) {
+		for (int n : order) {
+			short[] p;
+			try {
+				p = pixels(stack, n);
+			}
+			catch (RuntimeException e) {
+				assertTrue(what + ", slice " + n + ": " + e, lost.test(n) && String.valueOf(e.getMessage()).length() > 10);
+				continue;
+			}
+			assertFalse(what + ", slice " + n + " was read", lost.test(n));
+			assertArrayEquals(what + ", slice " + n, plane.apply(n), p);
+		}
+	}
+
+	/** One after another, back, at random, and each of them first. */
+	private static void inAnyOrder(String what, int planes, Supplier<ParallelVirtualStack> open, IntPredicate lost, IntFunction<short[]> plane) throws Exception {
+		List<Integer> up = new ArrayList<Integer>();
+		for (int n = 1; n <= planes; n++) up.add(n);
+		List<Integer> down = new ArrayList<Integer>(up), any = new ArrayList<Integer>(up);
+		Collections.reverse(down);
+		any.addAll(up);
+		Collections.shuffle(any, new Random(182));
+		for (boolean ahead : new boolean[] { true, false }) {
+			String how = what + (ahead ? "" : ", nothing read ahead");
+			ParallelVirtualStack stack = open.get();
+			stack.setReadAhead(ahead);
+			assertLost(how + ", up", stack, up, lost, plane);
+			assertLost(how + ", down after it", stack, down, lost, plane);
+			for (List<Integer> order : Arrays.asList(down, any)) {
+				stack = open.get();
+				stack.setReadAhead(ahead);
+				assertLost(how + (order == down ? ", down" : ", at random"), stack, order, lost, plane);
+			}
+		}
+		for (int n : up) assertLost(what + ", slice " + n + " first", open.get(), Arrays.asList(n), lost, plane);
+		assertTrue(readersEnd());
+	}
+
+	/** One damaged part of a single TIFF or Zarr fails the slices it holds, not the others that would have been read with them. */
+	@Test
+	public void aDamagedPartOfAFileFailsItsOwnSlicesOnly() throws Exception {
+		for (int at : new int[] { 1, 25 }) {
+			for (int slices : new int[] { 1, 4 }) {
+				File dir = chunked("c" + slices + "_" + at + ".zarr", 1, 1, SLICES, slices);
+				damage(dir, "0/0/" + (at - 1) / slices + "/0/0");
+				ZarrImage zarr = ZarrImage.open(dir);
+				inAnyOrder("a Zarr with " + slices + " slices a chunk, slice " + at + " damaged", SLICES, () -> new ParallelVirtualStack(zarr, 0, 0, 0, W, H, SLICES),
+					n -> n >= at && n < at + slices, n -> ZarrFixture.plane(new long[] { 1, 1, SLICES, H, W }, TCZYX, 0, n - 1, 0));
+			}
+			File f = TiffFixture.writeZstd(new File(tmp.getRoot(), "s" + at + ".tif"), W, H, SLICES, 3);
+			byte[] b = Files.readAllBytes(f.toPath());
+			Arrays.fill(b, FailedStepTest.strip(b, 2 * (at - 1) + 1), FailedStepTest.strip(b, 2 * (at - 1) + 1) + 8, (byte) 7); // (its second strip)
+			Files.write(f.toPath(), b);
+			TiffImage tiff = TiffImage.open(f.getPath());
+			inAnyOrder("a TIFF, slice " + at + " damaged", SLICES, () -> new ParallelVirtualStack(tiff), n -> n == at, n -> TiffFixture.plane(W, H, n - 1, 0));
+		}
+	}
+
+	/** So with channels and time points, whichever way blocks are read, and in a window of the image. */
+	@Test
+	public void aDamagedChunkOfAHyperstackFailsItsOwnSlicesOnly() throws Exception {
+		final int c = 3, z = 20, t = 5;
+		final long[] shape = { t, c, z, H, W };
+		File dir = chunked("hyper.zarr", t, c, z, 1);
+		damage(dir, "2/1/9/0/0");
+		ZarrImage zarr = ZarrImage.open(dir);
+		int lost = 1 + 1 + c * (9 + z * 2);
+		inAnyOrder("a hyperstack", c * z * t, () -> new ParallelVirtualStack(zarr, 0, 0, 0, W, H, z), n -> n == lost,
+			n -> ZarrFixture.plane(shape, TCZYX, (n - 1) % c, (n - 1) / c % z, (n - 1) / (c * z)));
+		// Along time, and along z in one channel
+		List<Integer> time = new ArrayList<Integer>(), slices = new ArrayList<Integer>();
+		for (int s : new int[] { 8, 9, 10 }) for (int k = 0; k < t; k++) for (int ci = 0; ci < c; ci++) time.add(1 + ci + c * (s + z * k));
+		for (int s = 0; s < z; s++) slices.add(1 + 1 + c * (s + z * 2));
+		for (List<Integer> order : Arrays.asList(time, slices))
+			assertLost(order == time ? "along time" : "along z", new ParallelVirtualStack(zarr, 0, 0, 0, W, H, z), order, n -> n == lost,
+				n -> ZarrFixture.plane(shape, TCZYX, (n - 1) % c, (n - 1) / c % z, (n - 1) / (c * z)));
+		// A window: columns 1 to 4 and rows 2 to 4 of slices 4 to 18
+		int its = 1 + 1 + c * (9 - 3 + 15 * 2);
+		inAnyOrder("a window", c * 15 * t, () -> new ParallelVirtualStack(zarr, 1, 2, 3, 4, 3, 15), n -> n == its, n -> {
+			short[] whole = ZarrFixture.plane(shape, TCZYX, (n - 1) % c, 3 + (n - 1) / c % 15, (n - 1) / (c * 15)), p = new short[12];
+			for (int y = 0; y < 3; y++) System.arraycopy(whole, 1 + W * (2 + y), p, 4 * y, 4);
+			return p;
+		});
+	}
+
+	private static String error(ParallelVirtualStack stack, int n) {
+		try {
+			pixels(stack, n);
+		}
+		catch (RuntimeException e) {
+			return String.valueOf(e.getMessage());
+		}
+		return "none";
+	}
+
+	/** Of several damaged chunks in a block each slice's error names its own. A file that has changed gives none of its slices for the old one's. */
+	@Test
+	public void aDamagedSliceNamesItsOwnError() throws Exception {
+		File dir = chunked("two.zarr", 1, 1, SLICES, 1);
+		damage(dir, "0/0/19/0/0");
+		damage(dir, "0/0/24/0/0");
+		ParallelVirtualStack stack = new ParallelVirtualStack(ZarrImage.open(dir), 0, 0, 0, W, H, SLICES);
+		stack.setReadAhead(false);
+		for (int n : new int[] { 25, 20, 25 }) {
+			String e = error(stack, n), its = "0/0/" + (n - 1) + "/0/0";
+			assertTrue(n + ": " + e, e.replace('\\', '/').contains(its));
+		}
+		assertEquals("none", error(stack, 21));
+		File meta = new File(dir, ".zarray");
+		String was = new String(Files.readAllBytes(meta.toPath()), "UTF-8"), now = was.replaceFirst("(\"shape\": *\\[1, *1, *)" + SLICES, "$130");
+		assertFalse(was, was.equals(now));
+		Files.write(meta.toPath(), now.getBytes("UTF-8"));
+		String e = error(stack, 22);
+		assertTrue(e, e.contains("two.zarr has changed since it was opened"));
+	}
+
+	/** What it costs: the block, and the slice alone, which is held then. No read more if the file is gone. */
+	@Test
+	public void aDamagedBlockCostsOneReadMore() throws Exception {
+		Boxes b = new Boxes(4, 1, 64, 1, 1L << 30);
+		b.stack.setReadAhead(false);
+		b.broken = 20;
+		b.read();
+		assertEquals("a chunk that cannot be read", error(b.stack, 19));
+		assertEquals("gone", "c0-0 z16-31 t0-0; ", b.read());
+		b.gone = false;
+		b.ask(0, 18, 0);
+		b.ask(0, 19, 0);
+		assertEquals("damaged", "c0-0 z16-31 t0-0; c0-0 z18-18 t0-0; c0-0 z16-31 t0-0; c0-0 z19-19 t0-0; ", b.read());
+		assertEquals("a damaged chunk", error(b.stack, 21));
+		assertEquals("the damaged one", "c0-0 z16-31 t0-0; c0-0 z20-20 t0-0; ", b.read());
+		for (int z : new int[] { 18, 19, 18 }) b.ask(0, z, 0);
+		assertEquals("held", "", b.read());
+		b.ask(0, 32, 0);
+		b.ask(0, 47, 0);
+		assertEquals("the next block", "c0-0 z32-47 t0-0; ", b.read());
+
+		b = new Boxes(4, 2, 64, 1, 1L << 30);
+		b.stack.setReadAhead(false);
+		for (int z = 0; z < 16; z++) for (int c = 0; c < 2; c++) b.ask(c, z, 0);
+		b.broken = 2 * 20;
+		b.gone = false;
+		b.read();
+		b.ask(0, 16, 0);
+		assertEquals("two channels", "c0-1 z16-31 t0-0; c0-0 z16-31 t0-0; c0-0 z16-16 t0-0; ", b.read());
+		b.ask(1, 16, 0);
+		assertEquals("the good one", "c0-1 z16-31 t0-0; c1-1 z16-31 t0-0; ", b.read());
+		b.ask(1, 17, 0);
+		assertEquals("its block is held", "", b.read());
 	}
 }

@@ -436,7 +436,7 @@ public class ParallelVirtualStack extends VirtualStack {
 		if (isHeld(0, 0, 0)) return readAlone(0, 0, 0);
 		int k = planesPerBlock();
 		boolean room = toC - fromC == 1 || usedKept - (toC - fromC) * run >= k;
-		return readOnRequest(0, 0, 0, runAlongZ(0, 1, 0, 0, room ? k : 1));
+		return readBlockOrAlone(0, 0, 0, runAlongZ(0, 1, 0, 0, room ? k : 1));
 	}
 
 	// --- The blocks held ---
@@ -616,13 +616,32 @@ public class ParallelVirtualStack extends VirtualStack {
 	private Object readOnRequest(int c, int z, int t) {
 		if (isHeld(c, z, t)) return readAlone(c, z, t);
 		Box b = boxFor(c, z, t);
+		if (b.c1 - b.c0 > 1 || b.t1 - b.t0 > 1)
+			try {
+				return readOnRequest(c, z, t, b);
+			}
+			catch (RuntimeException e) {
+				// A chunk of another channel or time point may be the one that cannot be read
+				b = runAlongZ(c, c + 1, z, t, run);
+			}
+		return readBlockOrAlone(c, z, t, b);
+	}
+
+	/**
+	 * Reads the block b, of one channel and time point. One damaged part of a
+	 * TIFF or Zarr fails the read of the whole block: then the plane is read
+	 * alone, as the others may be good. (A folder's block gives the planes that
+	 * could be read, see add.) Not if the file is gone or another one now, which
+	 * TiffImage and ZarrImage tell by an IllegalStateException: the plane fails
+	 * too, or is another image's.
+	 */
+	private Object readBlockOrAlone(int c, int z, int t, Box b) {
 		try {
 			return readOnRequest(c, z, t, b);
 		}
 		catch (RuntimeException e) {
-			// A chunk of another channel or time point may be the one that cannot be read
-			if (b.c1 - b.c0 == 1 && b.t1 - b.t0 == 1) throw e;
-			return readOnRequest(c, z, t, runAlongZ(c, c + 1, z, t, run));
+			if (folder != null || b.planes() == 1 || e instanceof IllegalStateException) throw e;
+			return readAlone(c, z, t);
 		}
 	}
 

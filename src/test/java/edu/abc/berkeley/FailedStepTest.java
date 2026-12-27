@@ -1704,6 +1704,35 @@ public class FailedStepTest {
 		}
 	}
 
+	/** So also if a plugin gives the image other pixels before anybody has asked for the size: nobody waits for the empty plane then. */
+	@Test
+	public void anEmptyPlaneThatAPluginReplacesIsForgotten() throws Exception {
+		Losing l = new Losing("a Zarr", "replaced");
+		ImagePlus imp = l.imp;
+		show(imp);
+		l.lose();
+		String[] error = { null };
+		int[] noted = { -1 };
+		EventQueue.invokeAndWait(() -> {
+			try {
+				imp.setSlice(21);
+			}
+			catch (RuntimeException e) {
+				error[0] = e.getMessage();
+			}
+			try {
+				((ImageProcessor) field(ImagePlus.class, "ip").get(imp)).setPixels(new short[W * H]);
+				imp.getStackSize();
+				noted[0] = noted(imp).size();
+			}
+			catch (Exception e) {
+				error[0] = e.toString();
+			}
+		});
+		assertTrue(error[0], error[0] != null && error[0].contains("Reading the Zarr failed"));
+		assertEquals(0, noted[0]);
+	}
+
 	/** A command that nobody in Java has called, as MATLAB's can be: its caller gets the error as any other. */
 	@Test
 	public void aCallerWithoutAClassGetsTheError() throws Exception {

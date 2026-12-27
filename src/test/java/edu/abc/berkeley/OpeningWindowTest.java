@@ -2142,6 +2142,7 @@ public class OpeningWindowTest {
 				Object end = within(macro(imp, measure), 10000);
 				check("a macro's Measure, time " + k, false, "went on".equals(end));
 				check("the Log, time " + k + ": " + IJ.getLog(), true, String.valueOf(IJ.getLog()).contains("The macro that came to it was ended."));
+				check("the reason in the Log, time " + k + ": " + IJ.getLog(), 1, String.valueOf(IJ.getLog()).split("Reading the Zarr failed", -1).length - 1);
 				check("locked, time " + k, false, imp.isLocked());
 				List<String> said = answered(its, k == 0);
 				check("messages, time " + k + ": " + said, k == 0 ? 1 : 0, said.size());
@@ -2154,6 +2155,7 @@ public class OpeningWindowTest {
 			FailedStepTest.until(() -> Interpreter.getInstance() != null);
 			check("beside another macro", "went on", within(macro(imp, measure), 10000));
 			check("the Log beside another: " + IJ.getLog(), true, String.valueOf(IJ.getLog()).contains("The macro that came to it goes on, as others run beside it"));
+			check("the reason beside another: " + IJ.getLog(), 1, String.valueOf(IJ.getLog()).split("Reading the Zarr failed", -1).length - 1);
 			Files.write(go.toPath(), new byte[1]);
 			check("the other macro", "went on", within(other, 10000));
 			answered(its, false);
