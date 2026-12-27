@@ -1080,7 +1080,7 @@ final class ByHand {
 			lines("plane_039.tif", 1);
 			return said;
 		});
-		step("a ROI chosen in the ROI Manager, its slice's file gone", "a click in the list shows the empty slice with one message and one line in the Log; Measure then leaves the image there", none, () -> {
+		step("a ROI chosen in the ROI Manager, its slice's file gone", "a click in the list shows the empty slice with one message and one line in the Log; Measure then says so again, measures nothing, and leaves the image free", none, () -> {
 			Fiji.Image i = holed(p, false);
 			near(i, p, 39);
 			try {
@@ -1092,9 +1092,9 @@ final class ByHand {
 				hand.click(fiji.place("roi", "1"));
 				String said = comes(i, p, 40, "empty with a text", true);
 				press("ROI Manager", "Measure");
-				Fiji.until("what is measured", 10, () -> !fiji.ask("measured").startsWith("0"));
+				comes(i, p, 40, "empty with a text", true);
 				String measured = fiji.ask("measured").replace('\t', ' ');
-				comes(i, p, 40, "empty with a text", false);
+				if (!measured.startsWith("0")) throw new Wrong("nothing measured in an empty slice", measured);
 				focus("ROI Manager");
 				hand.click(fiji.place("roi", "2"));
 				comes(i, p, 41, "41", false);

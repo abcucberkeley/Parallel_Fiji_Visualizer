@@ -147,6 +147,7 @@ final class Virtual extends Beside {
 		unreadable("damaged");
 		for (String mode : new String[] { "Color", "Composite" }) madeComposite(mode);
 		synced();
+		for (String kind : new String[] { "a TIFF that is gone", "a damaged Zarr" }) commanded(kind);
 	}
 
 	private static final File victim() { return new File(DIR, "victim.tif"); }
@@ -199,15 +200,25 @@ final class Virtual extends Beside {
 		if (!until(10000, () -> { System.gc(); return f.delete() || !f.exists(); })) throw new IOException(f.getName() + " cannot be deleted though its image is closed");
 	}
 
-	/** Which plane an image shows: "old 5", "new 5", "blank" or "?". */
-	private static String shown(ImagePlus i) {
-		Object p = i.getProcessor().getPixels();
+	/** Which plane an image shows: "old 5", "new 5", "empty" (but for the line of text at its top), "blank" or "?". */
+	private static String shown(ImagePlus i) { return shown(i.getProcessor()); }
+
+	private static String shown(ImageProcessor ip) {
+		Object p = ip.getPixels();
 		int k = TestFiles.which(p, W, H, 0, N);
 		if (k > 0) return "old " + k;
 		k = TestFiles.which(p, W, H, NEW, N);
 		if (k > 0) return "new " + k;
 		if (p instanceof short[]) { boolean blank = true; for (short v : (short[]) p) blank &= v == 0; if (blank) return "blank"; }
-		return "?";
+		for (int i = ip.getPixelCount() / 4; i < ip.getPixelCount(); i++) if (ip.getf(i) != 0) return "?";
+		return "empty";
+	}
+
+	/** Whether the window is dark below the text of an empty slice. */
+	private static boolean isDark(ImagePlus i) throws Exception {
+		int[] p = picture(i);
+		for (int k = p.length / 4; k < p.length; k++) if ((p[k] & 0xf8f8f8) != 0) return false;
+		return p.length > 1;
 	}
 
 	/** A macro or plugin asks for planes of a file that is another one now: none may be a mixture of both. */
@@ -233,7 +244,7 @@ final class Virtual extends Beside {
 
 	private static List<String> messages() {
 		List<String> m = new ArrayList<String>();
-		for (String s : said) if (s.contains("The window may still show") || s.contains("The window stays")) m.add(s);
+		for (String s : said) if (s.contains("The window shows an empty plane") || s.contains("The window may still show") || s.contains("The window stays")) m.add(s);
 		return m;
 	}
 
@@ -271,16 +282,9 @@ final class Virtual extends Beside {
 		String is = shown(i), windows = opened(before);
 		List<String> m = messages();
 		if (isNew()) {
-			// (a key's step is a command, whose error ImageJ itself shows, in a window for each)
-			String thrown = thrown();
-			boolean byImageJ = way.equals("key") && thrown.contains("has changed since it was opened");
-			// (since 1.8.1 each slice where the window rests is told of, as the picture there is another wrong one each
-			// time: the wheel and the key come to several. The slider's thread ends at the first. More than ten would be a flood)
-			boolean ours = !m.isEmpty() && m.size() <= (way.equals("slider") ? 1 : 10);
-			for (String s : m) ours &= s.contains("has changed since it was opened");
-			boolean told = ours || byImageJ && m.isEmpty() || !way.equals("key") && is.startsWith("new");
-			if (byImageJ) { windows = windows.replace("Exception; ", ""); m.add("ImageJ's window \"Exception\": " + cut(thrown.substring(Math.max(0, thrown.indexOf("has changed since") - 60)))); }
-			check(name, "no mixture, no window of an error, and one message that the file has changed (with the wheel or a key: one to ten)", !is.equals("?") && told && windows.isEmpty(), "shows " + is + ", messages " + m + ", windows " + windows);
+			// (planes that were read before the change, or whole ones of the new file, have no message)
+			boolean told = m.size() == 1 && m.get(0).contains("has changed since it was opened") && is.equals("empty") && isDark(i) || m.isEmpty() && !way.equals("key") && is.startsWith("new");
+			check(name, "no mixture, no window of an error, and one message that the file has changed, with an empty slice", told && windows.isEmpty(), "shows " + is + ", messages " + m + ", windows " + windows + ", " + cut(thrown()));
 		}
 		else skip(name, "not in this jar; shows " + is + ", messages " + said + ", windows " + windows);
 		close(i);
@@ -339,6 +343,14 @@ final class Virtual extends Beside {
 		Thread.sleep(900);
 		idle();
 		check(name + ", its time slider moved there", "one message, no window of an error", messages().size() == 1 && opened(before).isEmpty(), messages() + ", windows " + opened(before));
+		check(name + ", the slice there", "empty, on the screen too", shown(i).equals("empty") && isDark(i), shown(i) + ", dark " + isDark(i));
+		if (kind.equals("damaged")) {
+			slide(i, "t", 2);
+			Thread.sleep(900);
+			idle();
+			int good = i.getStackIndex(1, i.getSlice(), 2);
+			check(name + ", its time slider moved back", "the plane there", i.getFrame() == 2 && shown(i).equals("old " + good), "time point " + i.getFrame() + ", " + shown(i) + " for " + good);
+		}
 
 		// What computes or saves gets an error, and makes nothing
 		ResultsTable.getResultsTable().reset();
@@ -377,6 +389,15 @@ final class Virtual extends Beside {
 		Thread.sleep(900);
 		idle();
 		check(name, "one message", messages().size() == 1, String.valueOf(messages()));
+		boolean both = mode.equals("Composite");
+		String is = both ? shown(((CompositeImage) i).getProcessor(1)) + " and " + shown(((CompositeImage) i).getProcessor(2)) : shown(i);
+		check(name + ", the slice there", "empty, on the screen too", is.equals(both ? "empty and empty" : "empty") && isDark(i), is + ", dark " + isDark(i));
+		slide(i, "t", 2);
+		Thread.sleep(900);
+		idle();
+		int good = i.getStackIndex(1, i.getSlice(), 2);
+		is = both ? shown(((CompositeImage) i).getProcessor(1)) + " and " + shown(((CompositeImage) i).getProcessor(2)) : shown(i);
+		check(name + ", the slider moved back", "the planes there", i.getFrame() == 2 && is.equals("old " + good + (both ? " and old " + (good + 1) : "")), "time point " + i.getFrame() + ", " + is + " for " + good);
 		close(i);
 		closeTools();
 		Saves.delete(d);
@@ -407,8 +428,7 @@ final class Virtual extends Beside {
 			Thread.sleep(900);
 			idle();
 			check("synced windows, one file gone", "the first at 45 with its plane", a.getCurrentSlice() == 45 && shown(a).equals("old 45"), "at " + a.getCurrentSlice() + ", " + shown(a));
-			// (Sync Windows is a tool of its own between the slider and the other image: the plugin leaves its errors to it)
-			note("synced windows, one file gone: messages about the other", messages().toString());
+			check("synced windows, one file gone: the other", "at 45 too, empty, with one message", b.getCurrentSlice() == 45 && shown(b).equals("empty") && isDark(b) && messages().size() == 1, "at " + b.getCurrentSlice() + ", " + shown(b) + ", messages " + messages());
 		}
 		else skip("synced windows, one file gone", "the system does not let the file be deleted while it is open");
 		edt(() -> s[0].close());
@@ -417,5 +437,59 @@ final class Virtual extends Beside {
 		f.delete();
 		g.delete();
 		step("synced windows");
+	}
+
+	/** A macro whose command goes to a slice that cannot be read: ImageJ shows the error and would have the macro go on, and measure what is there. */
+	private static void commanded(String kind) throws Exception {
+		String name = "a macro's Next Slice, " + kind;
+		boolean tiff = kind.contains("TIFF");
+		File f = new File(DIR, tiff ? "victim_macro.tif" : "victim_macro.zarr"), away = new File(DIR, "away.tif");
+		ImagePlus i;
+		int n; // (the slice that is lost)
+		if (tiff) {
+			TestFiles.imageJ(f, W, H, N, 0, 16);
+			i = open(f);
+			// (or the slice would be read together with the one before it)
+			((ij.ParallelVirtualStack) i.getStack()).setReadAhead(false);
+			((ij.ParallelVirtualStack) i.getStack()).setMaxBlockPlanes(1);
+			place(i, null);
+			n = 45;
+		}
+		else {
+			i = zarr(f);
+			n = i.getStackIndex(1, 2, 3);
+		}
+		i.setSlice(n - 1);
+		idle();
+		// (Next Slice: in a hyperstack that would go to another channel)
+		if (!tiff) damage(f);
+		else try { Files.move(f.toPath(), away.toPath(), StandardCopyOption.REPLACE_EXISTING); }
+		catch (IOException e) {
+			if (!IJ.isWindows()) throw e;
+			skip(name, "Windows does not let the file be moved while it is open: " + e);
+			close(i);
+			return;
+		}
+		said.clear();
+		String select = "selectImage(" + i.getID() + "); ", step = tiff ? "run(\"Next Slice [>]\"); " : "Stack.setPosition(1, 2, 3); ", measure = "getStatistics(area, mean); return \"mean \" + mean;";
+		for (String m : new String[] { select + step + measure, select + "setSlice(" + n + "); " + measure }) {
+			String e = macro(m);
+			Thread.sleep(900);
+			idle();
+			closeTools();
+			check(name + (m.contains("Slice(") ? ", and one that goes to it again" : ""), "it ends, the slice is empty, no message of the plugin's", (e == null || !e.startsWith("mean")) && i.getCurrentSlice() == n && shown(i).equals("empty") && messages().isEmpty(), e + ", at " + i.getCurrentSlice() + ", " + shown(i) + ", messages " + messages());
+		}
+		if (tiff) {
+			Files.move(away.toPath(), f.toPath());
+			String e = macro(select + "setSlice(" + n + "); " + measure);
+			double mean = new ShortProcessor(W, H, TestFiles.deepPlane(W, H, n - 1), null).getStats().mean;
+			check(name + ", the file is back", "its plane is measured", ("mean " + mean).equals(e) || e != null && e.startsWith("mean ") && Math.abs(Double.parseDouble(e.substring(5)) - mean) < 1e-3, e + " for " + mean + ", " + shown(i));
+		}
+		close(i);
+		closeTools();
+		if (IJ.getLog() != null) IJ.log("\\Clear");
+		if (tiff) remove(f);
+		else Saves.delete(f);
+		step(name);
 	}
 }
