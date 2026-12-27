@@ -648,15 +648,17 @@ public class ParallelVirtualStack extends VirtualStack {
 
 	/**
 	 * What to read for plane z when its block b cannot be: the plane, but of a Zarr all planes of b in
-	 * its chunk. Of one plane blosc decompresses only a part of the chunk, and would not see the
-	 * damage beside it: the plane could come with wrong pixels and no error.
+	 * its chunk. One plane alone is decompressed on another path, only the parts of the chunk that hold
+	 * it, and the damage beside it is not seen: the plane could come as zeros and no error. So where
+	 * b has just one plane of a chunk of several, that one stays unread: b itself.
 	 */
 	private Box ownPart(Box b, int z) {
 		if (zarr == null) return new Box(b.c0, b.c1, z, z + 1, b.t0, b.t1);
 		int k = zarr.slicesPerChunk();
 		if (k == 0) return b;
 		long start = (z0 + z) / k * k - z0; // (the chunk's; the stack can be a window of the image)
-		return new Box(b.c0, b.c1, (int) Math.max(b.z0, start), (int) Math.min(b.z1, start + k), b.t0, b.t1);
+		Box own = new Box(b.c0, b.c1, (int) Math.max(b.z0, start), (int) Math.min(b.z1, start + k), b.t0, b.t1);
+		return k > 1 && own.z1 - own.z0 == 1 ? b : own;
 	}
 
 	/** Reads a plane that could not be read with those of its block, or says why it cannot be. */
@@ -690,6 +692,7 @@ public class ParallelVirtualStack extends VirtualStack {
 				used.clear();
 				aheadBlock = null;
 				int run = Math.max(b.z1 - b.z0, b.t1 - b.t0);
+				if (run > 1 && alone) throw e;   // (a smaller part of the chunk may not see its damage, see ownPart)
 				if (run > 1) {
 					int fewer = Integer.highestOneBit(run - 1);
 					maxBlockPlanes = Math.min(maxBlockPlanes, fewer);

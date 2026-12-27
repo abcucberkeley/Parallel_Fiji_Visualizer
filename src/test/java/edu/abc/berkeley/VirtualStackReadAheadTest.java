@@ -6,6 +6,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import java.io.File;
 import java.lang.ref.WeakReference;
@@ -425,6 +426,7 @@ public class VirtualStackReadAheadTest {
 		final ParallelVirtualStack stack;
 		volatile int most = Integer.MAX_VALUE, broken = -1;   // the planes that fit in the heap; a plane that cannot be read
 		volatile boolean gone = true;   // it is as if its file were gone; else damaged
+		volatile int mostAfter = Integer.MAX_VALUE;   // the planes that fit once a damaged one was met
 		volatile long pause = 100;
 		final Semaphore pauseTaken = new Semaphore(0);   // a permit per thread that has taken the pause
 
@@ -446,7 +448,10 @@ public class VirtualStackReadAheadTest {
 					Object[] p = new Object[(c1 - c0) * (z1 - z0) * (t1 - t0)];
 					if (p.length > most) throw new OutOfMemoryError("test");
 					int bc = broken % c, bz = broken / c % z, bt = broken / c / z;
-					if (broken >= 0 && bc >= c0 && bc < c1 && bz >= z0 && bz < z1 && bt >= t0 && bt < t1) throw gone ? new IllegalStateException("a chunk that cannot be read") : new RuntimeException("a damaged chunk");
+					if (broken >= 0 && bc >= c0 && bc < c1 && bz >= z0 && bz < z1 && bt >= t0 && bt < t1) {
+						if (!gone) most = Math.min(most, mostAfter);
+						throw gone ? new IllegalStateException("a chunk that cannot be read") : new RuntimeException("a damaged chunk");
+					}
 					int i = 0;
 					for (int ti = t0; ti < t1; ti++)
 						for (int zi = z0; zi < z1; zi++)
@@ -1087,6 +1092,97 @@ public class VirtualStackReadAheadTest {
 		assertEquals("its block is held", "", b.read());
 	}
 
+	/** The part of a chunk read again is all that the block has of it: not one slice alone, and no less where the memory is short. */
+	@Test
+	public void aChunksPartIsReadWholeOrNotAtAll() throws Exception {
+		Boxes b = new Boxes(4, 1, 64, 1, 1L << 30, 17);
+		b.stack.setReadAhead(false);
+		b.broken = 40;
+		b.gone = false;
+		b.read();
+		b.ask(0, 32, 0);
+		assertEquals("two slices of a chunk", "c0-0 z32-47 t0-0; c0-0 z32-33 t0-0; ", b.read());
+		b.broken = 20;
+		assertEquals("a damaged chunk", error(b.stack, 17));
+		assertEquals("one slice of a chunk", "c0-0 z16-31 t0-0; ", b.read());
+
+		b = new Boxes(4, 1, 64, 1, 1L << 30, 10);
+		b.stack.setReadAhead(false);
+		b.broken = 25;
+		b.gone = false;
+		b.mostAfter = 2;
+		b.read();
+		try {
+			pixels(b.stack, 18);
+			fail("a smaller part of the chunk was read");
+		}
+		catch (OutOfMemoryError e) {
+			assertEquals("test", e.getMessage());
+		}
+		assertEquals("no memory for the chunk's part", "c0-0 z16-31 t0-0; c0-0 z16-19 t0-0; ", b.read());
+	}
+
+	/** A stack whose blocks can be read as they are. */
+	private static final class Blocks extends ParallelVirtualStack {
+		Blocks(ZarrImage zarr, int from, int w, int h, int z) {
+			super(zarr, 0, 0, from, w, h, z);
+			setReadAhead(false);
+		}
+
+		boolean fails(int z0, int z1) {
+			try {
+				readBox(0, 1, z0, z1, 0, 1, false);
+				return false;
+			}
+			catch (RuntimeException e) {
+				return true;
+			}
+		}
+	}
+
+	/**
+	 * A slice whose block cannot be read comes right or not at all, also where it is the only one of its
+	 * chunk in the block: of chunks of 1 MB or more a slice alone is decompressed in other pieces than
+	 * several, and does not see the damage beside it.
+	 */
+	@Test
+	public void aSliceAloneInItsBlockIsNotReadPastItsChunksDamage() throws Exception {
+		final int w = 160, h = 64;
+		// Slices a chunk, the image's, where the stack begins, the damaged chunk
+		for (int[] c : new int[][] { { 55, 400, 0, 6 }, { 64, 112, 15, 0 } }) {
+			final int k = c[0], from = c[2], z = c[1] - from, last = (c[3] + 1) * k - 1 - from;
+			assertEquals("the chunk's last slice begins a block", 0, last % 16);
+			Random r = new Random(5);
+			short[][] planes = new short[c[1]][w * h];
+			for (int s = 0; s < planes.length; s++) for (int i = 0; i < w * h; i++) planes[s][i] = (short) (9 * (60 + (int) (30 * Math.sin(i % w / 17.0 + s)) + r.nextInt(12)));
+			File dir = new File(tmp.getRoot(), "alone" + k + ".zarr"), chunk = new File(dir, "0/0/" + c[3]);
+			new ParallelWriteNative().parallelWriteZarrArray(dir.getPath(), planes, new long[] { h, w, c[1] }, new long[] { h, w, k }, new long[] { w, 1, (long) w * h }, "zstd", 16);
+			ZarrImage zarr = ZarrImage.open(dir);
+			byte[] was = Files.readAllBytes(chunk.toPath());
+			int failed = 0;
+			for (int t = 0; t < 40; t++) {
+				byte[] b = was.clone();
+				Arrays.fill(b, (int) (was.length * (0.85 + 0.00375 * t)), b.length, (byte) 0);
+				Files.write(chunk.toPath(), b);
+				String what = k + " slices a chunk, zeros from place " + t + " on, slice ";
+				Blocks stack = new Blocks(zarr, from, w, h, z);
+				for (int n = last - 15; n <= last + 16; n++) {
+					short[] p;
+					try {
+						p = pixels(stack, n);
+					}
+					catch (RuntimeException e) {
+						if (n == last + 1) failed++;
+						continue;
+					}
+					int block = (n - 1) / 16 * 16;
+					if (!Arrays.equals(planes[from + n - 1], p)) assertFalse(what + n + " is wrong without an error", stack.fails(block, Math.min(z, block + 16)));
+				}
+			}
+			assertTrue(k + " slices a chunk: its last slice failed " + failed + " times", failed > 0);
+		}
+	}
+
 	/** A chunk that has lost its end (zeros there, as an interrupted copy leaves it) fails all its slices: one read alone would come as zeros, without an error. */
 	@Test
 	public void noSliceOfAChunkWithoutItsEndComesWithoutAnError() throws Exception {
@@ -1104,8 +1200,8 @@ public class VirtualStackReadAheadTest {
 			Files.write(chunk.toPath(), b);
 			ZarrImage zarr = ZarrImage.open(dir);
 			inAnyOrder(slices + " slices a chunk", z, () -> new ParallelVirtualStack(zarr, 0, 0, 0, w, h, z), n -> (n - 1) / slices == k, n -> planes[n - 1]);
-			// (a window that begins within a chunk)
-			inAnyOrder(slices + " slices a chunk, a window", z - 3, () -> new ParallelVirtualStack(zarr, 0, 0, 3, w, h, z - 3), n -> (n + 2) / slices == k, n -> planes[n + 2]);
+			// (a window that begins within a chunk: where its 17th slice is the last of the chunk before, it is alone in its block, and fails too)
+			inAnyOrder(slices + " slices a chunk, a window", z - 3, () -> new ParallelVirtualStack(zarr, 0, 0, 3, w, h, z - 3), n -> (n + 2) / slices == k || n == 17 && 19 / slices != 20 / slices, n -> planes[n + 2]);
 		}
 	}
 }
