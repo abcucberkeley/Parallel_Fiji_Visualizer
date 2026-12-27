@@ -47,10 +47,12 @@ import ij.process.ImageProcessor;
  * calls nothing here but hasEmpty.
  */
 public final class FailedStep {
-	private static final String OPENING = Opening.class.getName();
+	private static final String OPENING = Opening.class.getName(), ROIS = "ij.plugin.frame.RoiManager";
 	private static final String STAYS = "\n \nThe window may still show the plane before, under the new slice number: do not measure in it.";
 	private static final String EMPTY = "\n \nThe window shows an empty plane in its place: do not measure in it."
 		+ "\nThe Log lists what else cannot be read. Go to another slice and back to read this one again.";
+	private static final String ENDED = "\nThe macro that came to it was ended.",
+		GOES_ON = "\nThe macro that came to it goes on, as others run beside it: do not use what it measures from here on.";
 
 	private final Set<String> told = new HashSet<String>();
 
@@ -81,6 +83,8 @@ public final class FailedStep {
 				return imp == null || finishes == null && has(trace, "ij.ImagePlus", "setSlice") && !isTheWindows(trace, false) ? null : (ImageProcessor) get(ImagePlus.class, imp, "ip");
 			}
 			boolean stacks = asks.equals("ij.ImagePlus.setStack");
+			// (nobody else is to ask on this thread meanwhile: whoever did would take it for data)
+			if (finishes != null && !asks.startsWith("ij.ImagePlus.") && !asks.startsWith("ij.CompositeImage.")) return null;
 			if (finishes != null) return stacks ? inRangeOf(of(stack, n, false, true), empty.get()) : empty.get();
 			boolean sets = asks.equals("ij.CompositeImage.setup"), composite = sets || asks.equals("ij.CompositeImage.updateImage");
 			steps = composite || stacks || asks.equals("ij.ImagePlus.setSlice");
@@ -103,7 +107,7 @@ public final class FailedStep {
 				// window to the first. After the last one was deleted it stays)
 				if (n > 1 && has(trace, "ij.plugin.StackEditor", null) && (has(trace, "ij.plugin.StackEditor", "deleteHyperstackChannelSliceOrFrame") ? imp.getWindow() != null : n < stack.getSize()))
 					return inRangeOf(imp, empty.get());
-				finishStack(imp, stack, n);
+				finishStack(imp, stack, n, trace);
 				// (without its lock it cannot be told which of two has asked)
 				if (!imp.isLocked() && windowsOf(stack) > 1) left(stack, n, file, e);
 			}
@@ -126,7 +130,13 @@ public final class FailedStep {
 
 	/** The ROI Manager takes the image's lock to measure, and has no way to give it back after an exception: nobody could move the image any more. */
 	private static void unlocks(ImagePlus imp, StackTraceElement[] trace) {
-		if (has(trace, "ij.plugin.frame.RoiManager", null) && imp.isLocked() && !imp.isLockedByAnotherThread()) imp.unlock();
+		if (!imp.isLocked() || imp.isLockedByAnotherThread()) return;
+		// (those that take it, addRoi in ImageJ 1.54f. Not select: a plugin that calls it may have locked the image itself)
+		for (String m : new String[] { "measure", "multiMeasure", "multiPlot", "drawOrFill", "addRoi" })
+			if (has(trace, ROIS, m)) {
+				imp.unlock();
+				return;
+			}
 	}
 
 	/** Not for a command or a macro, whose failure ImageJ shows itself; and in batch mode a message would stop what runs. */
@@ -214,7 +224,10 @@ public final class FailedStep {
 				// take an empty plane for the slice. So the step has not been made: each next one reads, or fails, again.
 				if (composite) return allChannels(imp);
 				int before = get(ImagePlus.class, imp, "ip") == null ? 0 : stack.leftSlice();
-				if (before > 0 && put(ImagePlus.class, imp, "currentSlice", before)) return true;
+				if (before > 0 && put(ImagePlus.class, imp, "currentSlice", before)) {
+					at(imp, before);
+					return true;
+				}
 			}
 			if (composite) {
 				if (!allChannels(imp)) return false; // (some are the new ones, some the old)
@@ -227,11 +240,7 @@ public final class FailedStep {
 				if (imp.getWindow() instanceof StackWindow) ((StackWindow) imp.getWindow()).updateSliceSelector();
 			}
 			// (setPosition notes it only after its step)
-			if (has(trace, "ij.ImagePlus", "setPosition")) {
-				int[] at = imp.convertIndexToPosition((Integer) get(ImagePlus.class, imp, "currentSlice"));
-				if (imp instanceof Opening.Shown) ((Opening.Shown) imp).at(at);
-				else imp.updatePosition(at[0], at[1], at[2]);
-			}
+			if (has(trace, "ij.ImagePlus", "setPosition")) at(imp, (Integer) get(ImagePlus.class, imp, "currentSlice"));
 			if (imp.getWindow() != null) imp.updateAndRepaintWindow();
 			else if (composite) imp.updateImage();
 			else imp.updateAndDraw();
@@ -242,6 +251,13 @@ public final class FailedStep {
 		}
 	}
 
+	/** Notes the channel, slice and frame of slice n as the image's. */
+	private static void at(ImagePlus imp, int n) {
+		int[] at = imp.convertIndexToPosition(n);
+		if (imp instanceof Opening.Shown) ((Opening.Shown) imp).at(at);
+		else imp.updatePosition(at[0], at[1], at[2]);
+	}
+
 	/** The empty plane in the image's display range: ImageJ's setStack takes the plane's own for all slices. */
 	private static ImageProcessor inRangeOf(ImagePlus imp, ImageProcessor empty) {
 		ImageProcessor ip = (ImageProcessor) get(ImagePlus.class, imp, "ip");
@@ -250,13 +266,14 @@ public final class FailedStep {
 	}
 
 	/** ImageJ's setStack to its end, with an empty plane: slices were taken out of the stack, and the image would keep one of them under the number of the slice that moved up. */
-	private void finishStack(ImagePlus imp, ImageStack stack, int n) {
+	private void finishStack(ImagePlus imp, ImageStack stack, int n, StackTraceElement[] trace) {
 		FINISHES.set(Boolean.TRUE);
 		try {
 			imp.setStack(null, stack);
 			ImageProcessor ip = (ImageProcessor) get(ImagePlus.class, imp, "ip");
 			if (ip != null) keeps(imp, n, ip.getPixels());
-			imp.changes = true;
+			// (what Delete Slice notes last; a plugin that sets the same stack again has changed nothing)
+			if (has(trace, "ij.plugin.StackEditor", null)) imp.changes = true;
 		}
 		finally {
 			FINISHES.remove();
@@ -291,6 +308,8 @@ public final class FailedStep {
 		final WeakReference<ImagePlus> imp;
 		final WeakReference<Object> pixels;
 		final int n, lost;
+		/** Whether it was found to: a step of the window's is noted here before ImageJ has put the plane into the image. */
+		volatile boolean seen;
 
 		Empty(ImagePlus imp, int n, Object pixels, int lost) {
 			this.lost = lost;
@@ -299,7 +318,7 @@ public final class FailedStep {
 			this.n = n;
 		}
 
-		/** Whether it still does. */
+		/** Whether it does. */
 		boolean is() {
 			ImagePlus i = imp.get();
 			ImageProcessor ip = i == null ? null : (ImageProcessor) get(ImagePlus.class, i, "ip");
@@ -315,10 +334,17 @@ public final class FailedStep {
 		empties.add(new Empty(imp, n, pixels, n));
 	}
 
+	/** By the thread that has the image's lock: what is noted of it here is through. Of another image that cannot be told. */
 	private void keepsChannel(ImagePlus imp, int lost) {
 		if (imp == null) return;
-		empties.removeIf(e -> !e.is());
-		for (Empty e : empties) if (e.imp.get() == imp) return;
+		empties.removeIf(e -> e.imp.get() == null || e.imp.get() == imp && !e.is());
+		for (Empty e : empties)
+			if (e.imp.get() == imp) {
+				// (anew: another thread may just be about to forget that one, as the image had gone on for a moment)
+				empties.add(new Empty(imp, e.n, ((ImageProcessor) get(ImagePlus.class, imp, "ip")).getPixels(), e.lost));
+				empties.remove(e);
+				return;
+			}
 		ImageProcessor ip = (ImageProcessor) get(ImagePlus.class, imp, "ip");
 		Object n = get(ImagePlus.class, imp, "currentSlice");
 		if (ip != null && n != null) empties.add(new Empty(imp, (Integer) n, ip.getPixels(), lost));
@@ -330,20 +356,46 @@ public final class FailedStep {
 	}
 
 	/**
+	 * Whether an image shows an empty plane, or is about to: its step on another thread has noted it, and
+	 * who forgot it now would let the next script at that slice measure zeros without an error.
+	 * Forgets those that did and do no more, and of images that are gone; so there is one an image
+	 * at most, and none soon after the last went on, as ImageJ's own step asks for the stack's size.
+	 */
+	private boolean shows() {
+		boolean shows = false;
+		for (Empty e : empties) {
+			boolean did = e.seen; // (before the look, or another thread could see it come just between)
+			if (e.is()) shows = e.seen = true;
+			else if (did || e.imp.get() == null) empties.remove(e);
+			else shows = true;
+		}
+		return shows;
+	}
+
+	/**
 	 * ImageJ's setSlice and setPosition do nothing at the slice where the image is: a macro that is
 	 * started again there would measure the empty plane. But they ask the stack for its size, or
 	 * whether it is virtual, on their way: then the slice is read again, and shown, or the caller
 	 * gets the exception as the first time. Not for the window's own steps, which only show it.
+	 * The ROI Manager's Multi Measure too asks for the size, before its first step, which
+	 * would read nothing if the window rests at the first slice.
 	 */
 	public void asked(ImageStack stack) {
 		if (FINISHES.get() != null) return;
-		empties.removeIf(e -> !e.is());
-		if (empties.isEmpty()) return;
+		if (!shows()) return;
 		StackTraceElement[] trace = new Throwable().getStackTrace();
 		int k = 0;
-		while (k < trace.length && isOurs(trace[k])) k++;
-		boolean draws = false, again = false, position = false;
-		if (k + 2 < trace.length && trace[k + 1].getMethodName().equals("getCurrentSlice") && trace[k + 2].getClassName().equals("ij.gui.StackWindow") && trace[k + 2].getMethodName().equals("setPosition")) again = position = true;
+		while (k < trace.length && (isOurs(trace[k]) || trace[k].getClassName().equals("ij.ImageStack"))) k++; // (its size(), see Opening.Planes)
+		boolean draws = false, again = false, position = false, all = false;
+		if (k + 1 < trace.length && trace[k].getMethodName().equals("getStackSize")) {
+			int by = k + 1;
+			// (an image that was shown while it was read, see Opening, has a getCurrentSlice of its own before ImageJ's)
+			while (by < trace.length - 1 && trace[by].getMethodName().equals("getCurrentSlice")) by++;
+			String c = trace[by].getClassName(), m = trace[by].getMethodName();
+			position = by > k + 1 && c.equals("ij.gui.StackWindow") && m.equals("setPosition");
+			all = by == k + 1 && c.equals(ROIS) && m.equals("multiMeasure");
+			again = position || all;
+		}
 		for (int i = k; !again && i < trace.length; i++) {
 			String c = trace[i].getClassName(), m = trace[i].getMethodName();
 			if (!c.equals("ij.ImagePlus") && !c.equals("ij.CompositeImage") && !isOurs(trace[i])) break;
@@ -354,10 +406,10 @@ public final class FailedStep {
 			}
 		}
 		if (!again || isTheWindows(trace, false)) return;
-		if (position && windowsOf(stack) > 1) return; // (which one asks cannot be told)
+		if ((position || all) && windowsOf(stack) > 1) return; // (which one asks cannot be told)
 		for (Empty e : empties) {
 			ImagePlus imp = e.imp.get();
-			if (imp == null || (position ? imp.getStackIndex(imp.getC(), imp.getZ(), imp.getT()) != e.n : !Thread.holdsLock(imp))) continue;
+			if (imp == null || (position ? to(imp) != e.n : !all && !Thread.holdsLock(imp))) continue;
 			// (as ImageJ's own step has it, from the read to the drawing: another thread's step must not come between)
 			synchronized (imp) {
 				if (!e.is()) return;
@@ -369,7 +421,7 @@ public final class FailedStep {
 				catch (RuntimeException | OutOfMemoryError still) {
 					unlocks(imp, trace);
 					// (or who presses its Measure there would see nothing happen)
-					if (has(trace, "ij.plugin.frame.RoiManager", "measure") && mayTell(imp, trace) && open.get() == 0) show(e.lost, "Slice " + e.lost + ": " + still.getMessage() + EMPTY, () -> true);
+					if ((all || has(trace, ROIS, "measure")) && mayTell(imp, trace) && open.get() == 0) show(e.lost, "Slice " + e.lost + ": " + still.getMessage() + EMPTY, () -> true);
 					throw still;
 				}
 				finally {
@@ -378,10 +430,18 @@ public final class FailedStep {
 				empties.remove(e);
 				if (e.lost == e.n) give(imp, e.n, pixels);
 				if (imp instanceof CompositeImage) allChannels(imp);
-				if (position) imp.updateAndRepaintWindow();
+				if (position || all) imp.updateAndRepaintWindow();
 			}
 			return;
 		}
+	}
+
+	/** Where the image's window is to go, whose setPosition is under way: the image itself may not have noted it yet (see Opening). */
+	private static int to(ImagePlus imp) {
+		Object[] at = new Object[3];
+		for (int i = 0; i < 3; i++) at[i] = get(StackWindow.class, imp.getWindow(), new String[] { "c", "z", "t" }[i]);
+		for (Object i : at) if (i == null) return imp.getStackIndex(imp.getC(), imp.getZ(), imp.getT());
+		return imp.getStackIndex((Integer) at[0], (Integer) at[1], (Integer) at[2]);
 	}
 
 	private static String why(String file, Throwable e) {
@@ -535,10 +595,12 @@ public final class FailedStep {
 		return (n - 1) / channels == (imp.getCurrentSlice() - 1) / channels;
 	}
 
-	/** e, the failure of a plane, for who asked for it: if that is a command of a run(...), so that it ends the caller too. */
-	public RuntimeException toCaller(String file, RuntimeException e) {
+	/** e, the failure of a plane, for who asked for it: if that is a command of a run(...), so that it ends the caller too. A macro whose roiManager("Measure") it is ends here. */
+	public Throwable toCaller(String file, Throwable e) {
 		try {
-			if (!(e instanceof OfCommand) && commandsRun(new Throwable().getStackTrace()) >= 0) return new OfCommand(why(file, e), e, told);
+			StackTraceElement[] trace = new Throwable().getStackTrace();
+			endWaiting(trace, why(file, e));
+			if (e instanceof RuntimeException && !(e instanceof OfCommand) && commandsRun(trace) >= 0) return new OfCommand(why(file, e), (RuntimeException) e, told);
 		}
 		catch (Throwable none) {
 			// (no memory for it: e itself)
@@ -590,9 +652,9 @@ public final class FailedStep {
 				StackTraceElement[] here = new Throwable().getStackTrace();
 				int run = here[2].getClassName().equals("ij.Executer") ? commandsRun(here) : -1;
 				if (run < 0) return false; // (it only prints, or runs a command of the user's own)
-				boolean macro = here[run + 1].getClassName().equals("ij.macro.Functions");
-				String then = !macro ? "" : endMacro(why) ? "\nThe macro that came to it was ended."
-					: "\nThe macro that came to it goes on, as others run beside it: do not use what it measures from here on.";
+				// (called from outside Java, as MATLAB can, it has nobody before it)
+				boolean macro = run + 1 < here.length && here[run + 1].getClassName().equals("ij.macro.Functions");
+				String then = !macro ? "" : endMacro(why, Thread.currentThread()) ? ENDED : GOES_ON;
 				if (!isLogged) FolderPrefetch.log(why + then);
 				else if (macro) FolderPrefetch.log(then.substring(1));
 				isLogged = true;
@@ -615,36 +677,74 @@ public final class FailedStep {
 		}
 	}
 
-	/** Ends the macro whose run(...) this thread is in, and no other; false if it cannot be told. */
-	private static boolean endMacro(String why) {
-		Interpreter its = macroOfThisThread();
+	/**
+	 * A macro's roiManager("Measure") waits while the event thread measures, and ImageJ
+	 * drops what fails there: the macro would go on without the rest of the rows, and
+	 * could measure the empty slice. So it is ended, as by a run(...). If several wait, it
+	 * cannot be told whose measurement this is: then none is, and the Log says so. A
+	 * script or plugin that waits is not touched: ImageJ has no way to tell it.
+	 */
+	private void endWaiting(StackTraceElement[] trace, String why) {
+		int k = 0;
+		while (k < trace.length && !(trace[k].getClassName().equals(ROIS) && trace[k].getMethodName().equals("measure"))) k++;
+		if (k + 1 >= trace.length || !trace[k + 1].getClassName().startsWith(ROIS + "$") || !EventQueue.isDispatchThread()) return;
+		int waiting = 0;
+		Thread macro = null;
+		for (Map.Entry<Thread, StackTraceElement[]> t : Thread.getAllStackTraces().entrySet()) {
+			StackTraceElement[] its = t.getValue();
+			int i = 0;
+			while (i < its.length && !(its[i].getClassName().equals("java.awt.EventQueue") && its[i].getMethodName().equals("invokeAndWait"))) i++;
+			while (i < its.length && its[i].getClassName().equals("java.awt.EventQueue")) i++;
+			if (i >= its.length || !its[i].getClassName().equals(ROIS) || !its[i].getMethodName().equals("runCommand")) continue;
+			while (i < its.length && its[i].getClassName().equals(ROIS)) i++;
+			waiting++;
+			if (i < its.length && its[i].getClassName().equals("ij.macro.Functions")) macro = t.getKey();
+		}
+		if (macro == null) return;
+		String then = waiting == 1 && endMacro(why, macro) ? ENDED : GOES_ON;
+		boolean isNew;
+		synchronized (told) {
+			isNew = told.add("Log: " + why);
+		}
+		FolderPrefetch.logUnlocked(isNew ? why + then : then.substring(1));
+	}
+
+	/** Ends the macro whose run(...) or roiManager(...) the thread is in, and no other; false if it cannot be told. */
+	private static boolean endMacro(String why, Thread thread) {
+		Interpreter its = macroOf(thread);
 		if (its == null) return false;
 		its.setIgnoreErrors(true);
-		its.abort(why);
+		try {
+			its.abort(why);
+		}
+		catch (RuntimeException e) {
+			// (it is marked as ended before it draws what it has changed in an image, which can fail as well)
+		}
 		// (or a for (;;) would go round for ever: it ends by the errors that it makes now, which are not shown)
 		its.setIgnoreErrors(false);
 		return true;
 	}
 
 	/**
-	 * The interpreter of the run(...) that this thread is in. ImageJ keeps only that
+	 * The interpreter of the macro that the thread is in. ImageJ keeps only that
 	 * of the last run(...), or of the last macro started. So between two looks at it,
 	 * which must agree, no other thread's macro may be where it sets it; and
-	 * the last run(...) must be this thread's. Several times, as another one could come
+	 * the last run(...) must be this thread's. (Another thread that waits is in none: the
+	 * last may be long over.) Several times, as another one could come
 	 * and go just between. Null if it cannot be told.
 	 */
-	private static Interpreter macroOfThisThread() {
+	private static Interpreter macroOf(Thread thread) {
 		Interpreter its = null;
 		for (int k = 0; k < 4; k++) {
 			Object command = get("macroInterpreter"), last = Interpreter.getInstance();
 			boolean others = false, othersCommand = false;
 			for (Map.Entry<Thread, StackTraceElement[]> t : Thread.getAllStackTraces().entrySet()) {
-				if (t.getKey() == Thread.currentThread() || !has(t.getValue(), "ij.macro.Interpreter", null)) continue;
+				if (t.getKey() == thread || !has(t.getValue(), "ij.macro.Interpreter", null)) continue;
 				others = true;
 				othersCommand |= has(t.getValue(), "ij.IJ", "run") || has(t.getValue(), "ij.IJ", "getImage");
 			}
 			Object now = null;
-			if (command != null && !othersCommand && get("macroInterpreter") == command && get("previousThread") == Thread.currentThread()) now = command;
+			if (thread == Thread.currentThread() && command != null && !othersCommand && get("macroInterpreter") == command && get("previousThread") == thread) now = command;
 			else if (!others && Interpreter.getInstance() == last) now = last;
 			if (now == null || its != null && now != its) return null;
 			its = (Interpreter) now;
@@ -698,7 +798,7 @@ public final class FailedStep {
 		while (k < trace.length && !trace[k].getClassName().equals("ij.Executer")) k++;
 		while (k < trace.length && trace[k].getClassName().equals("ij.Executer")) k++;
 		int run = -1;
-		for (; k < trace.length - 1 && trace[k].getClassName().equals("ij.IJ"); k++) run = k;
+		for (; k < trace.length && trace[k].getClassName().equals("ij.IJ"); k++) run = k;
 		return run;
 	}
 
@@ -711,7 +811,8 @@ public final class FailedStep {
 	/**
 	 * Whether the slider's thread or the wheel of ImageJ's window asked for the
 	 * plane, or that of an image that was shown while it was read (see Opening),
-	 * or a key or Play (ImageJ's Animator), a click in the ROI Manager's list or
+	 * or a key or Play (ImageJ's Animator), a click in the ROI Manager's list or with the
+	 * point tool that goes on to the next slice, or
 	 * Delete Slice, with nothing but ImageJ's own way there between: with a
 	 * macro, another command or a plugin on the way, that one gets the exception.
 	 * A composite's channels are read only to be shown: also as the window is painted, and
@@ -724,11 +825,14 @@ public final class FailedStep {
 			if (c.equals("ij.gui.StackWindow")) window |= m.equals("run") || m.equals("mouseWheelMoved");
 			else if (m.equals("mouseWheelMoved") && isTurned(c)) window = true;
 			else if (c.equals(OPENING + "$Steps")) window |= m.equals("run"); // (the wheel's own thread)
-			else if (c.equals("ij.plugin.Animator") || c.equals("ij.plugin.StackEditor")) window = true;
+			// (a key and Play have a thread of their own, without a run(...). One that nobody here has called comes from outside
+			// Java, as MATLAB's can; the wheel over a hyperstack and the point tool have one too, and their own line)
+			else if (c.equals("ij.plugin.Animator") || c.equals("ij.plugin.StackEditor")) window |= commandsRun(trace) < 0;
+			else if (c.equals("ij.gui.ImageCanvas") && (composite || window || m.equals("handleRoiMouseDown"))) window = true;
 			// (that it went to a ROI's slice: not its Measure and Multi Measure, which go through the slices on the
 			// same thread, and would take an empty plane for data)
-			else if (c.equals("ij.plugin.frame.RoiManager")) window |= m.equals("valueChanged");
-			else if (composite && (c.equals("ij.gui.ImageCanvas") || c.equals("ij.plugin.frame.ContrastAdjuster") || c.equals("ij.plugin.frame.ThresholdAdjuster") || c.equals("ij.plugin.frame.Channels"))) window = true;
+			else if (c.equals(ROIS)) window |= m.equals("valueChanged");
+			else if (composite && (c.equals("ij.plugin.frame.ContrastAdjuster") || c.equals("ij.plugin.frame.ThresholdAdjuster") || c.equals("ij.plugin.frame.Channels"))) window = true;
 			else if (!isOnTheWay(c) && !c.equals("ij.IJ") && !c.equals("ij.Executer")) return false;
 		}
 		return window;
@@ -762,7 +866,7 @@ public final class FailedStep {
 		if (c.equals("ij.plugin.frame.SyncWindows")) return true;
 		// (not ProgressEstimator, through which Opening reads a plane itself: while the image is read a failure there is none yet)
 		if (c.equals(OPENING) || c.equals(OPENING + "$Image") || c.equals(OPENING + "$Composite") || c.equals(OPENING + "$Planes")) return true;
-		return c.equals(FailedStep.class.getName()) || c.equals("ij.ParallelVirtualStack") || c.equals("ij.ImagePlus") || c.equals("ij.CompositeImage") || c.equals("ij.gui.ImageWindow")
+		return c.equals(FailedStep.class.getName()) || c.equals("ij.ParallelVirtualStack") || c.equals("ij.ImagePlus") || c.equals("ij.CompositeImage") || c.equals("ij.ImageStack") || c.equals("ij.gui.ImageWindow")
 			|| c.startsWith("java.") || c.startsWith("javax.swing.") || c.startsWith("sun.") || c.startsWith("jdk.internal.");   // (the event thread)
 	}
 }

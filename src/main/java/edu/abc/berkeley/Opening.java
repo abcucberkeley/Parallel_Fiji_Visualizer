@@ -377,6 +377,7 @@ final class Opening implements ProgressEstimator.Follower {
 			early.liftMaxBlockPlanes();
 			early.isShownBy(imp);
 			state = State.VIRTUAL;
+			stack.virtual = early;
 			// (those that have arrived fill the heap: the virtual stack would have no room for its planes)
 			if (inTurn)
 				for (int n = 1; n <= stack.getSize(); n++) stack.put(null, n);
@@ -431,6 +432,7 @@ final class Opening implements ProgressEstimator.Follower {
 		if (state != State.READ) return false;
 		state = State.ENDED;
 		early = null;
+		stack.virtual = null;
 		notifyAll();
 		stop.raise();
 		return true;
@@ -693,10 +695,20 @@ final class Opening implements ProgressEstimator.Follower {
 	static final class Planes extends FastPlanes.Stack {
 		/** Null once every plane is there. */
 		private volatile Opening opening;
+		/** The virtual stack behind it, once the image has turned virtual and does not have that for its own yet. */
+		private volatile ParallelVirtualStack virtual;
 
 		private Planes(int width, int height, int planes, Opening opening) {
 			super(width, height, planes);
 			this.opening = opening;
+		}
+
+		/** The virtual stack is to know who asks: at a slice that cannot be read the image may keep this one for long (see FailedStep.asked). */
+		@Override
+		public int getSize() {
+			ParallelVirtualStack v = virtual;
+			if (v != null) v.getSize();
+			return super.getSize();
 		}
 
 		/** The plane if it is there, else null. */

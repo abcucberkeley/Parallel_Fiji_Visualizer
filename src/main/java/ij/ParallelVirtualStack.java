@@ -1188,7 +1188,7 @@ public class ParallelVirtualStack extends VirtualStack {
 			String name = folder != null ? folder.fileName(planeOf(n) - 1) : tiff != null ? tiff.title : zarr.title;
 			ImageProcessor empty = failedStep.instead(this, n, name, e, () -> unread(folder != null ? name : "slice " + n + " of " + name));
 			if (empty != null) return empty;
-			if (e instanceof RuntimeException) e = failedStep.toCaller(name, (RuntimeException) e);
+			e = failedStep.toCaller(name, e);
 		}
 		if (e instanceof Error) throw (Error) e;
 		throw (RuntimeException) e;

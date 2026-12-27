@@ -185,6 +185,7 @@ public class OpeningWindowTest {
 			run("the wheel over a damaged chunk and back", dir.getPath(), InWindows::lostChunk);
 			run("a composite's other channel that is lost", dir.getPath(), InWindows::lostChannel);
 			run("lost slices beside others", dir.getPath(), InWindows::lostBeside);
+			run("the ROI Manager at a lost slice", dir.getPath(), InWindows::lostToTheRoiManager);
 			run("a lost slice without memory for an empty one", dir.getPath(), InWindows::lostWithoutMemory);
 			run("a save beside the wheel", stack, InWindows::saveBesideTheWheel);
 			// (the last: the two threads never let go of each other if one of these fails)
@@ -2090,10 +2091,168 @@ public class OpeningWindowTest {
 				check(way + ", the picture", true, stays ? is[2399] == 0 : Arrays.equals(ZarrFixture.plane(shape, axes, 0, 18, 0), is));
 				check(way + ", the range", "5.0 5000.0", imp.getDisplayRangeMin() + " " + imp.getDisplayRangeMax());
 				check(way + ", locked", false, imp.isLocked());
+				check(way + ", to be saved", !plugin, imp.changes);
 				if (stays) check(way + ", the slice again", "exception", fails(() -> imp.setSlice(imp.getCurrentSlice())));
 				imp.changes = false;
 				closed(imp);
 			}
+		}
+
+		private static boolean waits(int threads) {
+			int n = 0;
+			for (StackTraceElement[] t : Thread.getAllStackTraces().values()) {
+				boolean waits = false, measures = false;
+				for (StackTraceElement e : t) {
+					waits |= e.getMethodName().equals("invokeAndWait");
+					measures |= e.getClassName().equals(RoiManager.class.getName());
+				}
+				if (waits && measures) n++;
+			}
+			return n == threads;
+		}
+
+		private static Future<?> macro(ImagePlus imp, String macro) {
+			return later(() -> IJ.runMacro("selectImage(" + imp.getID() + "); " + macro + " return \"went on\";"));
+		}
+
+		/** A macro's Measure ends the macro there, and no other; Multi Measure takes no empty first slice for data; a lock that is not the ROI Manager's stays; the point tool's step to the next slice is the user's own. */
+		private static void lostToTheRoiManager() throws Exception {
+			File f = new File(path, "measured.zarr");
+			long[] shape = { 40, 40, 60 };
+			ZarrFixture.writeV2Zstd(f, shape, new long[] { 1, 40, 60 }, "{\"_ARRAY_DIMENSIONS\": [\"z\", \"y\", \"x\"]}");
+			RoiManager rm = new RoiManager();
+			for (int n : new int[] { 20, 25, 27 }) {
+				Roi roi = new Roi(1, 1, 5, 5);
+				roi.setPosition(n);
+				rm.addRoi(roi);
+			}
+			ImagePlus imp = virtual(f), good = HeldOpening.made(12, 60, 40);
+			ij.ParallelVirtualStack its = (ij.ParallelVirtualStack) imp.getStack();
+			its.setMaxBlockPlanes(1);
+			EventQueue.invokeAndWait(imp::show);
+			EventQueue.invokeAndWait(good::show);
+			settle();
+			IJ.run("Set Measurements...", "mean stack redirect=None decimal=3");
+			byte[] whole = Files.readAllBytes(new File(f, "24/0/0").toPath());
+			Files.write(new File(f, "24/0/0").toPath(), new byte[9]); // (slice 25)
+			File go = new File(path, "go");
+			String measure = "roiManager(\"Deselect\"); roiManager(\"Measure\");", dir = path.replace('\\', '/');
+			for (int k = 0; k < 2; k++) {
+				IJ.log("\\Clear");
+				Object end = within(macro(imp, measure), 10000);
+				check("a macro's Measure, time " + k, false, "went on".equals(end));
+				check("the Log, time " + k + ": " + IJ.getLog(), true, String.valueOf(IJ.getLog()).contains("The macro that came to it was ended."));
+				check("locked, time " + k, false, imp.isLocked());
+				List<String> said = answered(its, k == 0);
+				check("messages, time " + k + ": " + said, k == 0 ? 1 : 0, said.size());
+				check("the slice, time " + k, "25, 0", imp.getCurrentSlice() + ", " + imp.getProcessor().get(2399));
+			}
+
+			// With another macro under way it cannot be told whose it is: neither ends, and the Log says so
+			IJ.log("\\Clear");
+			Future<?> other = macro(good, "while (!File.exists(\"" + dir + "/go\")) wait(5);");
+			FailedStepTest.until(() -> Interpreter.getInstance() != null);
+			check("beside another macro", "went on", within(macro(imp, measure), 10000));
+			check("the Log beside another: " + IJ.getLog(), true, String.valueOf(IJ.getLog()).contains("The macro that came to it goes on, as others run beside it"));
+			Files.write(go.toPath(), new byte[1]);
+			check("the other macro", "went on", within(other, 10000));
+			answered(its, false);
+
+			// Both wait for their measurements
+			IJ.log("\\Clear");
+			CountDownLatch free = new CountDownLatch(1);
+			EventQueue.invokeLater(() -> await(free));
+			Future<?> one = macro(imp, "roiManager(\"Measure\");");
+			check("the first waits", true, FailedStepTest.until(() -> waits(1)));
+			// (it is measured first: while the other waits)
+			Future<?> two = macro(good, "roiManager(\"Measure\");");
+			check("both wait", true, FailedStepTest.until(() -> waits(2)));
+			free.countDown();
+			check("two at once, the first", "went on", within(one, 10000));
+			check("two at once, the other", "went on", within(two, 10000));
+			check("the Log of two: " + IJ.getLog(), true, String.valueOf(IJ.getLog()).contains("The macro that came to it goes on, as others run beside it"));
+			answered(its, false);
+
+			// A script is told by the number of rows alone, and no macro is spoken of; also while a macro runs, which goes on
+			IJ.log("\\Clear");
+			check("deleted", true, go.delete());
+			other = macro(good, "while (!File.exists(\"" + dir + "/go\")) wait(5);");
+			FailedStepTest.until(() -> Interpreter.getInstance() != null);
+			ResultsTable.getResultsTable().reset();
+			check("a script", true, within(later(() -> rm.runCommand(imp, "Measure")), 10000));
+			check("its rows", 1, ResultsTable.getResultsTable().size());
+			check("the Log of a script: " + IJ.getLog(), false, String.valueOf(IJ.getLog()).contains("macro"));
+			Files.write(go.toPath(), new byte[1]);
+			check("the macro beside the script", "went on", within(other, 10000));
+			answered(its, false);
+
+			// The lock of who goes to a ROI's slice
+			check("free", true, imp.lock());
+			String got = "no exception";
+			try {
+				rm.select(imp, 1);
+			}
+			catch (RuntimeException e) {
+				got = "exception";
+			}
+			check("a plugin's select", "exception, true", got + ", " + imp.isLocked());
+			imp.unlock();
+
+			// Multi Measure, the window at the empty first slice
+			Files.write(new File(f, "24/0/0").toPath(), whole);
+			imp.setSlice(12);
+			for (int n = 20; n <= 40; n++) its.getProcessor(n); // (so that the first is not held)
+			whole = Files.readAllBytes(new File(f, "0/0/0").toPath());
+			Files.write(new File(f, "0/0/0").toPath(), new byte[9]);
+			tick(imp, -11);
+			answered(its, false);
+			check("the first slice", "1, 0", imp.getCurrentSlice() + ", " + imp.getProcessor().get(2399));
+			check("Multi Measure", "exception", fails(() -> rm.multiMeasure(imp)));
+			check("it says so", 1, answered(its, true).size());
+			check("locked by Multi Measure", false, imp.isLocked());
+			check("a macro's Multi Measure", false, "went on".equals(within(macro(imp, "roiManager(\"Multi Measure\");"), 10000)));
+			answered(its, true);
+			check("locked by a macro's Multi Measure", false, imp.isLocked());
+			Files.write(new File(f, "0/0/0").toPath(), whole);
+			double[] first = { 0 };
+			check("Multi Measure, the file back", "no exception", fails(() -> first[0] = rm.multiMeasure(imp).getValueAsDouble(0, 0)));
+			imp.setSlice(1);
+			imp.setRoi(new Roi(1, 1, 5, 5));
+			check("its first row", imp.getStatistics().mean, first[0]);
+			imp.deleteRoi();
+
+			// The point tool that goes on to the next slice
+			imp.setSlice(30);
+			for (int n = 1; n <= 20; n++) its.getProcessor(n);
+			Files.write(new File(f, "30/0/0").toPath(), new byte[9]);
+			Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
+			Thread.setDefaultUncaughtExceptionHandler((t, e) -> ENDED.add(t.getName() + ": " + e));
+			java.lang.reflect.Field tool = FailedStepTest.field(ij.gui.Toolbar.class, "current"), multi = FailedStepTest.field(ij.gui.Toolbar.class, "multiPointMode");
+			Object was = tool.get(null), many = multi.get(null);
+			ENDED.clear();
+			tool.set(null, ij.gui.Toolbar.POINT);
+			multi.set(null, false);
+			ij.Prefs.pointAutoNextSlice = true;
+			try {
+				click(imp.getCanvas(), 20, 20);
+				answered(its, false); // (its cause was told before)
+				check("the point tool: " + ENDED, "31, 0, false", imp.getCurrentSlice() + ", " + imp.getProcessor().get(2399) + ", " + ij.Prefs.reverseNextPreviousOrder);
+				check("its exceptions", 0, ENDED.size());
+			}
+			finally {
+				Thread.setDefaultUncaughtExceptionHandler(before);
+				tool.set(null, was);
+				multi.set(null, many);
+				ij.Prefs.pointAutoNextSlice = ij.Prefs.reverseNextPreviousOrder = false;
+			}
+			ResultsTable.getResultsTable().reset();
+			EventQueue.invokeAndWait(() -> {
+				rm.reset();
+				rm.close();
+			});
+			closed(good);
+			closed(imp);
+			settle();
 		}
 
 		/** Where the image cannot be given an empty slice, as there is no memory for one, a message says that the picture before may stay; also if that itself fails once. */

@@ -1619,6 +1619,7 @@ public class FailedStepTest {
 				}
 				// (nobody sees an image without a window: it stays where it was)
 				assertEquals(what, shown ? 21 : 16, imp.getCurrentSlice());
+				if (!shown) assertEquals(what + ", as noted", 16, imp.getSlice());
 				if (shown) assertTrue(what, isEmpty(imp.getProcessor()));
 				else assertArrayEquals(what, copy, (short[]) imp.getProcessor().getPixels());
 				assertArrayEquals(what + ", the array that a plugin may still have", copy, held);
@@ -1629,6 +1630,168 @@ public class FailedStepTest {
 			assertArrayEquals(what + ", the file is back", (short[]) imp.getStack().getPixels(21), (short[]) imp.getProcessor().getPixels());
 			assertFalse(what, isEmpty(imp.getProcessor()));
 			if (shown) again();
+		}
+	}
+
+	private static List<?> noted(ImagePlus imp) throws Exception {
+		return (List<?>) field(FailedStep.class, "empties").get(field(ParallelVirtualStack.class, "failedStep").get(Opening.source(imp.getStack())));
+	}
+
+	/** A plugin's thread that asks for the size on and on, also between the look for the plane and the moment the image has it: the script at that slice gets the error all the same. */
+	@Test
+	public void whoAsksForTheSizeLeavesTheScriptItsError() throws Exception {
+		Losing l = new Losing("a Zarr", "size");
+		ImagePlus imp = l.imp;
+		show(imp);
+		l.lose();
+		AtomicBoolean ends = new AtomicBoolean();
+		Thread asks = new Thread(() -> {
+			while (!ends.get()) imp.getStackSize();
+		}, "a plugin's");
+		asks.setDaemon(true);
+		asks.start();
+		try {
+			for (int k = 0; k < 20; k++) {
+				drag('z', 16);
+				drag('z', 21);
+				assertFails("time " + k, "Reading the Zarr failed", () -> {
+					imp.setSlice(21);
+					return null;
+				});
+				assertTrue(isEmpty(imp.getProcessor()));
+			}
+		}
+		finally {
+			ends.set(true);
+			asks.join(5000);
+		}
+	}
+
+	/** What is noted of an image that shows an empty plane is forgotten once it goes on, so that a step costs what it did; and there is one an image at most. */
+	@Test
+	public void theEmptyPlanesAreForgotten() throws Exception {
+		Losing l = new Losing("a Zarr", "forgotten");
+		ImagePlus imp = l.imp;
+		show(imp);
+		assertEquals(0, noted(imp).size());
+		l.lose();
+		for (int k = 0; k < 3; k++) {
+			drag('z', 20);
+			for (int n = 21; n <= 24; n++) {
+				wheel(1);
+				assertEquals("at slice " + n, 1, noted(imp).size());
+			}
+			wheel(1);
+			imp.getStackSize();
+			assertEquals("from slice 25", 0, noted(imp).size());
+		}
+		// (a composite's other channel, noted as it is drawn)
+		File f = zarr("forgotten2.zarr");
+		damage(new File(f, "0/1/1/0/0"));   // channel 2, z 5 to 8
+		CompositeImage two = new CompositeImage(open(f), IJ.COMPOSITE);
+		((ParallelVirtualStack) two.getStack()).setMaxBlockPlanes(4);
+		((ParallelVirtualStack) two.getStack()).isShownBy(two); // (this window is none that Java knows)
+		end(window);
+		show(two);
+		for (int k = 0; k < 3; k++) {
+			drag('z', 6);
+			two.updateAndDraw();
+			assertTrue(isEmpty(two.getProcessor(2)));
+			assertEquals(1, noted(two).size());
+			drag('z', 2);
+			two.getStackSize();
+			assertEquals(0, noted(two).size());
+		}
+	}
+
+	/** A command that nobody in Java has called, as MATLAB's can be: its caller gets the error as any other. */
+	@Test
+	public void aCallerWithoutAClassGetsTheError() throws Exception {
+		for (String kind : KINDS) {
+			Losing l = new Losing(kind, "outside" + kind.substring(2));
+			show(l.imp);
+			l.imp.setSlice(20);
+			l.lose();
+			Field current = field(WindowManager.class, "currentWindow");
+			Object before = current.get(null);
+			current.set(null, window);
+			try {
+				java.util.concurrent.CompletableFuture.completedFuture("Next Slice [>]").thenAcceptAsync(IJ::run).get(20, TimeUnit.SECONDS);
+				fail(kind + ": no error at slice " + l.imp.getCurrentSlice() + ": " + said);
+			}
+			catch (java.util.concurrent.ExecutionException e) {
+				assertTrue(kind + ": " + e, e.getCause() instanceof RuntimeException);
+			}
+			finally {
+				current.set(null, before);
+			}
+			assertEquals(kind, 21, l.imp.getCurrentSlice());
+			assertTrue(kind, isEmpty(l.imp.getProcessor()));
+			assertEquals(kind + ": " + said, 0, messages());
+			again();
+		}
+		// (without any line before ImageJ's own)
+		java.lang.reflect.Method run = FailedStep.class.getDeclaredMethod("commandsRun", StackTraceElement[].class);
+		run.setAccessible(true);
+		StackTraceElement executer = new StackTraceElement("ij.Executer", "run", null, 1), ij = new StackTraceElement("ij.IJ", "run", null, 1);
+		assertEquals(2, run.invoke(null, (Object) new StackTraceElement[] { executer, ij, ij }));
+		assertEquals("a key", -1, run.invoke(null, (Object) new StackTraceElement[] { executer, new StackTraceElement("java.lang.Thread", "run", null, 1) }));
+	}
+
+	/** While the image is given its empty plane, whoever else reads the stack on that thread gets no plane for data. */
+	@Test
+	public void nobodyElseGetsAnEmptyPlane() throws Exception {
+		Losing l = new Losing("a Zarr", "nobody");
+		l.lose();
+		@SuppressWarnings("unchecked")
+		ThreadLocal<Boolean> finishes = (ThreadLocal<Boolean>) field(FailedStep.class, "FINISHES").get(null);
+		finishes.set(Boolean.TRUE);
+		try {
+			assertFails("a listener", "Reading the Zarr failed", () -> l.imp.getStack().getProcessor(21));
+		}
+		finally {
+			finishes.remove();
+		}
+	}
+
+	/** An image that turned virtual, before and after it has the virtual stack for its own: its hyperstack's place asked for again fails again. */
+	@Test
+	public void aHyperstackThatTurnedVirtualIsAskedAgain() throws Exception {
+		for (boolean own : new boolean[] { true, false }) {
+			File f = zarr(own ? "again1.zarr" : "again2.zarr"), chunk = new File(f, "0/1/1/0/0");   // channel 2, z 5 to 8
+			byte[] was = Files.readAllBytes(chunk.toPath());
+			damage(chunk); // (before the first plane is read, and others with it)
+			ImagePlus imp;
+			if (own) imp = turnedVirtual(f);
+			else {
+				HeldOpening o = held(f, new HeapFit.DoesNotFit("held"));
+				assertTrue(o.imp.lock());
+				o.go();
+				imp = o.imp;
+			}
+			String what = own ? "with the virtual stack" : "with its first stack";
+			assertEquals(what, own, ((Opening.Shown) imp).raw() instanceof ParallelVirtualStack);
+			for (int k = 0; k < 3; k++) {
+				assertFails(what + ", time " + k, "Reading the Zarr failed", () -> {
+					imp.setPosition(2, 6, 1);
+					return null;
+				});
+				assertEquals(what, 12, ((Opening.Shown) imp).shown());
+				assertTrue(what, isEmpty(imp.getProcessor()));
+			}
+			// (from there to a place that is there: no error for the one it leaves)
+			imp.setPosition(2, 6, 3);
+			assertEquals(what, 60, ((Opening.Shown) imp).shown());
+			assertFalse(what, isEmpty(imp.getProcessor()));
+			assertFails(what + ", back", "Reading the Zarr failed", () -> {
+				imp.setPosition(2, 6, 1);
+				return null;
+			});
+			Files.write(chunk.toPath(), was);
+			imp.setPosition(2, 6, 1);
+			assertFalse(what + ", the file is back", isEmpty(imp.getProcessor()));
+			if (!own) imp.unlock();
+			again();
 		}
 	}
 
