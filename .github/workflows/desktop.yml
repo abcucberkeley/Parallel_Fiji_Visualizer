@@ -186,6 +186,11 @@ jobs:
           # (to ask Java where it drew a menu)
           echo "DESK_JAVA_OPTIONS=--add-opens=java.desktop/java.awt=ALL-UNNAMED --add-opens=java.desktop/sun.awt.X11=ALL-UNNAMED" >> "$GITHUB_ENV"
 
+      # (else macOS' box "quit unexpectedly" lies over the images of every later group; a crash still fails its group)
+      - name: No box after a crash (macOS)
+        if: runner.os == 'macOS'
+        run: defaults write com.apple.CrashReporter DialogType none
+
       - name: Try the plugin
         shell: bash
         run: src/test/desktop/run.sh "$RUNNER_TEMP/f" jar/*.jar last/*.jar "$RUNNER_TEMP/desk" ${{ matrix.part.groups }}

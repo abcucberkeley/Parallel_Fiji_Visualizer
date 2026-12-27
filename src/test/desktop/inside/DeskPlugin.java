@@ -25,12 +25,15 @@ import java.util.function.IntConsumer;
 
 import javax.swing.AbstractButton;
 import javax.swing.JLabel;
+import javax.swing.JList;
 import javax.swing.JTextField;
 import javax.swing.text.JTextComponent;
 
 import ij.*;
 import ij.gui.*;
+import ij.measure.ResultsTable;
 import ij.plugin.PlugIn;
+import ij.plugin.frame.RoiManager;
 import ij.text.TextWindow;
 
 /**
@@ -134,6 +137,12 @@ public class DeskPlugin implements PlugIn {
 		case "go": gate.countDown(); return "";
 		case "first planes from": { Field f = Class.forName("edu.abc.berkeley.Opening").getDeclaredField("least"); f.setAccessible(true); f.set(null, Long.parseLong(a[0])); return ""; }
 		case "plugin": new Thread(() -> IJ.runPlugIn(a[0], ""), "desk plugin").start(); return "";
+		// (between two of the rows by which Pictures.read knows a plane)
+		case "rois": return edt(() -> { RoiManager m = new RoiManager(); for (String slice : a) { Roi r = new Roi(20, 36, 60, 16); r.setPosition(number(slice)); m.addRoi(r); } return ""; });
+		case "roi": return edt(() -> row(number(a[0])));
+		case "measured": { ResultsTable t = ResultsTable.getResultsTable(); return t.size() + "\t" + (t.size() == 0 ? "" : t.getRowAsString(t.size() - 1).replace('\t', ' ')); }
+		// (without what it measured, or ImageJ would ask for it as it quits)
+		case "no rois": return edt(() -> { RoiManager m = RoiManager.getInstance(); if (m != null) { m.reset(); m.close(); } ResultsTable.getResultsTable().reset(); for (Window w : Window.getWindows()) if (w instanceof TextWindow && title(w).equals("Results")) ((TextWindow) w).close(false); return ""; });
 		case "tool": return Toolbar.getToolName();
 		case "as on a Mac": { Field f = IJ.class.getDeclaredField("isMac"); f.setAccessible(true); f.set(null, true); Prefs.setIJMenuBar = true; return ""; }
 		case "menu bar": return edt(DeskPlugin::menuBar);
@@ -265,6 +274,16 @@ public class DeskPlugin implements PlugIn {
 	private static String on(Component c) {
 		Point p = c.getLocationOnScreen();
 		return rect(new Rectangle(p.x, p.y, c.getWidth(), c.getHeight()));
+	}
+
+	/** Where a row of the ROI Manager's list is. */
+	private static String row(int k) throws Exception {
+		Field f = RoiManager.class.getDeclaredField("list");
+		f.setAccessible(true);
+		JList<?> list = (JList<?>) f.get(RoiManager.getInstance());
+		Rectangle r = list.getCellBounds(k, k);
+		Point p = list.getLocationOnScreen();
+		return rect(new Rectangle(p.x + r.x, p.y + r.y, Math.min(r.width, 60), r.height));
 	}
 
 	/** One line a window: its class, title and place. */

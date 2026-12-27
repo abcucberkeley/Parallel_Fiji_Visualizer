@@ -1077,6 +1077,41 @@ final class ByHand {
 			lines("plane_039.tif", 1);
 			return said;
 		});
+		step("a ROI chosen in the ROI Manager, its slice's file gone", "a click in the list shows the empty slice with one message and one line in the Log; Measure then leaves the image there", none, () -> {
+			Fiji.Image i = holed(p, false);
+			near(i, p, 39);
+			try {
+				fiji.ask("rois", "39", "40", "41");
+				Fiji.until("the ROI Manager", 10, () -> fiji.has("ROI Manager"));
+				fiji.ask("place", "ROI Manager", "760", "320");
+				Thread.sleep(500);
+				focus("ROI Manager");
+				hand.click(fiji.place("roi", "1"));
+				String said = comes(i, p, 40, "empty with a text", true);
+				press("ROI Manager", "Measure");
+				Fiji.until("what is measured", 10, () -> !fiji.ask("measured").startsWith("0"));
+				String measured = fiji.ask("measured").replace('\t', ' ');
+				comes(i, p, 40, "empty with a text", false);
+				focus("ROI Manager");
+				hand.click(fiji.place("roi", "2"));
+				comes(i, p, 41, "41", false);
+				lines("plane_039.tif", 1);
+				return said + "; Measure: " + measured;
+			}
+			finally { fiji.ask("no rois"); }
+		});
+		step("the wheel in Fiji's Scrollable StackWindow to a file that is gone", "the same as in ImageJ's own window", none, () -> {
+			Fiji.Image i = holed(p, false);
+			near(i, p, 39);
+			fiji.ask("plugin", "Scrollable_StackWindow");
+			Fiji.until("its window", 20, () -> fiji.ask("windows").contains("Scrollable_StackWindow$Window\t"));
+			show(i);
+			String said = wheel(i, p, 1, 40, "empty with a text", true);
+			wheel(i, p, 1, 41, "41", false);
+			wheel(i, p, -1, 40, "empty with a text", false);
+			lines("plane_039.tif", 1);
+			return said;
+		});
 		quit("later");
 		tool("LOI Interpolator Tool", () -> fiji.ask("command", "LOI Interpolator Tool"));
 		// (in no menu: Stitching starts it so when it has shown its tiles)
