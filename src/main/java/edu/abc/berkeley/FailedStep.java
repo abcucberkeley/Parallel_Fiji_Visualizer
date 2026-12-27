@@ -75,8 +75,12 @@ public final class FailedStep {
 		boolean steps = false;
 		try {
 			Boolean finishes = FINISHES.get();
-			if (Boolean.FALSE.equals(finishes) || ProgressEstimator.isQuietThread()) return null; // (Opening's own reads: the step tells)
+			if (ProgressEstimator.isQuietThread()) return null; // (Opening's own reads: the step tells)
 			StackTraceElement[] trace = new Throwable().getStackTrace();
+			if (Boolean.FALSE.equals(finishes)) {
+				if (isDropped(trace) && log(why(file, e), true)) logged = e; // (its message: see asked)
+				return null;
+			}
 			String asks = asks(trace);
 			// (of an image that turned virtual, see Opening, ImageJ takes the plane at each drawing: it has the empty one.
 			// So also as a macro has it go to the slice where it is, which else reads nothing, see asked)
@@ -99,8 +103,8 @@ public final class FailedStep {
 				ImageProcessor ip = stacks ? inRangeOf(imp, empty.get()) : empty.get();
 				if (composite) keepsChannel(imp, n);
 				else keeps(imp, n, ip.getPixels());
-				logOnce(why);
-				tell(imp, n, file, why);
+				log(why, false);
+				tell(imp, n, file, why, false);
 				return ip;
 			}
 			if (stacks) {
@@ -119,8 +123,9 @@ public final class FailedStep {
 			}
 			unlocks(imp, trace);
 			if (commandsRun(trace) >= 0) return null; // (see OfCommand, which logs it)
-			if (logOnce(why)) logged = e;
-			if (mayTell(imp, trace)) tell(imp, n, file, why);
+			boolean dropped = isDropped(trace);
+			if (log(why, dropped)) logged = e;
+			if (mayTell(imp, trace)) tell(imp, n, file, why, dropped);
 			return null;
 		}
 		catch (Throwable none) {
@@ -141,15 +146,24 @@ public final class FailedStep {
 			}
 	}
 
+	/**
+	 * Whether ImageJ drops the failure: that of the ROI Manager's Measure, by its button or for a script or macro that waits
+	 * for it, and of its Multi Measure by the button (which with a row for each slice has a thread of its own). The table
+	 * only lacks the rows: so this is said each time, not once for each cause.
+	 */
+	private static boolean isDropped(StackTraceElement[] trace) {
+		return has(trace, ROIS, "measure") || has(trace, ROIS, "multiMeasure") && (EventQueue.isDispatchThread() || has(trace, ROIS + "$MultiMeasureRunner", "run"));
+	}
+
 	/** Not for a command or a macro, whose failure ImageJ shows itself; and in batch mode a message would stop what runs. */
 	private static boolean mayTell(ImagePlus imp, StackTraceElement[] trace) {
 		return !GraphicsEnvironment.isHeadless() && imp.getWindow() != null && !has(trace, "ij.Executer", null) && !has(trace, "ij.macro.Interpreter", null) && !Interpreter.isBatchMode();
 	}
 
-	/** Once for each cause, whichever file it is; not if the image's window is closed by then. */
-	private void tell(ImagePlus imp, int n, String file, String why) {
+	/** Once for each cause, whichever file it is, or again if no message is open; not if the image's window is closed by then. */
+	private void tell(ImagePlus imp, int n, String file, String why, boolean again) {
 		String cause = why.replace(file, "");
-		if (!isNew(cause)) return;
+		if (!isNew(cause) && !(again && open.get() == 0)) return;
 		WeakReference<ImagePlus> its = imp == null ? null : new WeakReference<ImagePlus>(imp);
 		show(n, "Slice " + n + ": " + why + EMPTY, () -> {
 			ImagePlus i = its == null ? null : its.get();
@@ -455,10 +469,10 @@ public final class FailedStep {
 		return is.contains(file) ? is : file + ": " + is;
 	}
 
-	/** A line for the Log; false if it is there. */
-	private boolean logOnce(String why) {
+	/** A line for the Log; false if it is there and not to come again. */
+	private boolean log(String why, boolean again) {
 		synchronized (told) {
-			if (!told.add("Log: " + why)) return false;
+			if (!told.add("Log: " + why) && !again) return false;
 		}
 		FolderPrefetch.logUnlocked(why);
 		return true;
@@ -588,7 +602,7 @@ public final class FailedStep {
 			for (Map.Entry<Integer, String> e : now.entrySet()) {
 				Long at = toldAt.get(e.getKey());
 				if (!isAt(imp, e.getKey()) || at != null && System.nanoTime() - at < 10_000_000_000L) continue;
-				logOnce(e.getValue());
+				log(e.getValue(), false);
 				show(e.getKey(), "Slice " + e.getKey() + ": " + e.getValue() + STAYS, () -> true);
 			}
 		}
@@ -667,7 +681,7 @@ public final class FailedStep {
 				else if (macro) FolderPrefetch.log(then.substring(1));
 				isLogged = true;
 				synchronized (told) {
-					told.add("Log: " + why); // (see logOnce)
+					told.add("Log: " + why); // (see log)
 				}
 				if (!macro) {
 					// (what run(...) does at its end)
@@ -712,7 +726,7 @@ public final class FailedStep {
 		if (macro == null) return;
 		String then = waiting == 1 && endMacro(why, macro) ? ENDED : GOES_ON;
 		synchronized (told) {
-			told.add("Log: " + why); // (see logOnce)
+			told.add("Log: " + why); // (see log)
 		}
 		FolderPrefetch.logUnlocked(isLogged ? then.substring(1) : why + then);
 	}

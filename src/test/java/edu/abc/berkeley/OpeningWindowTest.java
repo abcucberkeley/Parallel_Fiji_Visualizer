@@ -1761,18 +1761,7 @@ public class OpeningWindowTest {
 				rm.setSelectedIndexes(new int[] { 0, 1 });
 				IJ.run("Set Measurements...", "mean stack redirect=None decimal=3");
 				EventQueue.invokeLater(() -> rm.actionPerformed(new ActionEvent(rm, ActionEvent.ACTION_PERFORMED, multi ? "Multi Measure" : "Measure")));
-				if (multi) {
-					Dialog d = dialog(5000);
-					check(what + ", its dialog", true, d instanceof GenericDialog);
-					GenericDialog gd = (GenericDialog) d;
-					// (all slices, and not one row for each: that one has a thread of its own)
-					inItsLoop(() -> {
-						((java.awt.Checkbox) gd.getCheckboxes().get(0)).setState(true);
-						((java.awt.Checkbox) gd.getCheckboxes().get(1)).setState(false);
-						gd.actionPerformed(new ActionEvent(gd.getButtons()[0], ActionEvent.ACTION_PERFORMED, "OK"));
-					});
-					FailedStepTest.until(() -> !gd.isShowing());
-				}
+				if (multi) allSlices(what, false);
 			}
 			settle();
 			List<String> messages = answered(its, expected.contains(" message"));
@@ -2098,6 +2087,19 @@ public class OpeningWindowTest {
 			}
 		}
 
+		/** Answers Multi Measure's dialog: all slices, and with a row for each or not (with one it has a thread of its own). */
+		private static void allSlices(String what, boolean rows) throws Exception {
+			Dialog d = dialog(5000);
+			check(what + ", its dialog", true, d instanceof GenericDialog);
+			GenericDialog gd = (GenericDialog) d;
+			inItsLoop(() -> {
+				((java.awt.Checkbox) gd.getCheckboxes().get(0)).setState(true);
+				((java.awt.Checkbox) gd.getCheckboxes().get(1)).setState(rows);
+				gd.actionPerformed(new ActionEvent(gd.getButtons()[0], ActionEvent.ACTION_PERFORMED, "OK"));
+			});
+			FailedStepTest.until(() -> !gd.isShowing());
+		}
+
 		private static boolean waits(int threads) {
 			int n = 0;
 			for (StackTraceElement[] t : Thread.getAllStackTraces().values()) {
@@ -2144,10 +2146,49 @@ public class OpeningWindowTest {
 				check("the Log, time " + k + ": " + IJ.getLog(), true, String.valueOf(IJ.getLog()).contains("The macro that came to it was ended."));
 				check("the reason in the Log, time " + k + ": " + IJ.getLog(), 1, String.valueOf(IJ.getLog()).split("Reading the Zarr failed", -1).length - 1);
 				check("locked, time " + k, false, imp.isLocked());
-				List<String> said = answered(its, k == 0);
-				check("messages, time " + k + ": " + said, k == 0 ? 1 : 0, said.size());
+				List<String> said = answered(its, true);
+				check("messages, time " + k + ": " + said, 1, said.size());
 				check("the slice, time " + k, "25, 0", imp.getCurrentSlice() + ", " + imp.getProcessor().get(2399));
 			}
+
+			check("a macro's Measure in batch mode", false, "went on".equals(within(macro(imp, "setBatchMode(true); " + measure), 10000)));
+			check("messages in batch mode", 0, answered(its, false).size());
+
+			// ImageJ drops these failures, and the table only lacks rows: a message and a line in the Log each time.
+			// (before the macros that overlap: ImageJ takes one for running ever after, and leaves out Multi Measure's dialog)
+			Thread.UncaughtExceptionHandler handler = Thread.getDefaultUncaughtExceptionHandler();
+			Thread.setDefaultUncaughtExceptionHandler((t, e) -> ENDED.add(t.getName() + ": " + e));
+			try {
+				for (String way : new String[] { "runCommand", "Measure", "Multi Measure", "Multi Measure, a row for each slice" })
+					for (int k = 0; k < 3; k++) {
+						// (the third time the window rests at the empty slice: Multi Measure reads that again before its dialog)
+						if (k < 2) imp.setSlice(20);
+						IJ.log("\\Clear");
+						rm.deselect();
+						if (way.equals("runCommand")) within(later(() -> rm.runCommand(imp, "Measure")), 10000);
+						else {
+							WindowManager.setCurrentWindow(imp.getWindow());
+							EventQueue.invokeLater(() -> rm.actionPerformed(new ActionEvent(rm, ActionEvent.ACTION_PERFORMED, way.startsWith("Multi") ? "Multi Measure" : way)));
+							if (way.startsWith("Multi") && k < 2) allSlices(way, way.endsWith("slice"));
+						}
+						List<String> said = answered(its, true);
+						check(way + ", time " + k + ", messages: " + said, 1, said.size());
+						check(way + ", time " + k + ", the Log: " + IJ.getLog(), 1, String.valueOf(IJ.getLog()).split("Reading the Zarr failed", -1).length - 1);
+						check(way + ", time " + k + ", the slice", "25, false", imp.getCurrentSlice() + ", " + imp.isLocked());
+					}
+				// While the message is open no other comes, but its line in the Log
+				IJ.log("\\Clear");
+				for (int k = 0; k < 3; k++) within(later(() -> rm.runCommand(imp, "Measure")), 10000);
+				check("three at once, messages", 1, answered(its, true).size());
+				check("three at once, the Log: " + IJ.getLog(), 3, String.valueOf(IJ.getLog()).split("Reading the Zarr failed", -1).length - 1);
+			}
+			finally {
+				Thread.setDefaultUncaughtExceptionHandler(handler);
+			}
+			// (a script on a thread of its own gets the exception, and no message more)
+			imp.setSlice(20);
+			check("a script's Multi Measure", "exception", fails(() -> rm.multiMeasure(imp)));
+			check("its messages", 0, answered(its, false).size());
 
 			// With another macro under way it cannot be told whose it is: neither ends, and the Log says so
 			IJ.log("\\Clear");

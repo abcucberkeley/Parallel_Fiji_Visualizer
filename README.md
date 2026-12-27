@@ -212,9 +212,10 @@ you come to them.
 - A file of a folder that is damaged in its pixels, or gone since the folder was
   opened, does not keep the others from being shown. In its place the window
   shows an empty slice with the file's name; a message says why, once for each
-  cause, and the Log lists every such file. **Do not measure in it:** commands on
-  the slice shown (Measure, Crop, saving it as PNG) take its zeros and the text
-  for data. What reads the slice from the files (a projection over the folder, a
+  cause, and the Log lists every such file. (The ROI Manager's Measure and the
+  button of its Multi Measure say so each time, as rows are missing then.) **Do
+  not measure in it:** commands on the slice shown (Measure, Crop, saving it as
+  PNG) take its zeros and the text for data. What reads the slice from the files (a projection over the folder, a
   save, a macro or script that goes to it) stops with an error instead. All this
   holds for the slices of a single TIFF or Zarr too, but for a TIFF the Log has
   one line in all. One damaged part there can make good slices around it

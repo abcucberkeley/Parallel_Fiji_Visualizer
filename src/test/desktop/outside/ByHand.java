@@ -1080,7 +1080,7 @@ final class ByHand {
 			lines("plane_039.tif", 1);
 			return said;
 		});
-		step("a ROI chosen in the ROI Manager, its slice's file gone", "a click in the list shows the empty slice with one message and one line in the Log; Measure then says so again, measures nothing, and leaves the image free", none, () -> {
+		step("a ROI chosen in the ROI Manager, its slice's file gone", "a click in the list shows the empty slice with one message and one line in the Log; Measure then says so again, also in the Log, measures nothing, and leaves the image free", none, () -> {
 			Fiji.Image i = holed(p, false);
 			near(i, p, 39);
 			try {
@@ -1098,7 +1098,7 @@ final class ByHand {
 				focus("ROI Manager");
 				hand.click(fiji.place("roi", "2"));
 				comes(i, p, 41, "41", false);
-				lines("plane_039.tif", 1);
+				lines("plane_039.tif", 2);
 				return said + "; Measure: " + measured;
 			}
 			finally { fiji.ask("no rois"); }
