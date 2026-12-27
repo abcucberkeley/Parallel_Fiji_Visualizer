@@ -34,7 +34,7 @@ public final class FastPlanes {
 	/** The processor of a plane of 8, 16 or 32 bits that draws with every core, or null where ImageJ's is to be used. after: the planes its stack has after it. */
 	public static ImageProcessor processor(int width, int height, Object pixels, ColorModel cm, int after) {
 		if (!checked || !isLarge(width, height)) return null;
-		ImageProcessor ip = FastDrawing.empty(width, height, pixels, cm, false);
+		ImageProcessor ip = FastDrawing.empty(width, height, pixels, cm, false, true);
 		if (ip == null) return null;
 		ip.setPixels(pixels);
 		FastDrawing.after(ip, after);
@@ -104,7 +104,7 @@ public final class FastPlanes {
 		public ImageProcessor getProcessor(int n) {
 			if (!(own || checked || early) || !known || n < 1 || n > getSize()) return super.getProcessor(n);
 			Object pixels = getPixels(n);
-			ImageProcessor ip = own || checked ? FastDrawing.empty(getWidth(), getHeight(), pixels, getColorModel(), own) : null;
+			ImageProcessor ip = own || checked ? FastDrawing.empty(getWidth(), getHeight(), pixels, getColorModel(), own, early) : null;
 			if (ip != null) {
 				ip.setPixels(pixels);
 				FastDrawing.after(ip, getSize() - n);

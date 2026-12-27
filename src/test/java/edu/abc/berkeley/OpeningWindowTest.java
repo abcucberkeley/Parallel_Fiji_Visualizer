@@ -2631,7 +2631,9 @@ public class OpeningWindowTest {
 					ImagePlus imp = new ImagePlus("around", new Plugin.Around(its, way));
 					EventQueue.invokeAndWait(imp::show);
 					settle();
-					Files.delete(new File(dir, "fca.tif").toPath()); // (slice 21)
+					File lost = new File(dir, "fca.tif"); // (slice 21)
+					byte[] was = Files.readAllBytes(lost.toPath());
+					Files.delete(lost.toPath());
 					for (int k = 0; k < 3; k++) {
 						String what = "a stack around, way " + way + ", time " + k;
 						check(what + ", back", "no exception", fails(() -> imp.setSlice(20)));
@@ -2641,6 +2643,24 @@ public class OpeningWindowTest {
 						if (!said.isEmpty()) check(what + ", what it says: " + said, true, said.get(0).contains("fca.tif") && said.get(0).contains(way == 0 ? "shows an empty plane" : "may still show the plane before"));
 						check(what + ", the slice", 21, imp.getCurrentSlice());
 						if (way == 0) check(what + ", as data", "exception", fails(() -> Plugin.mean(imp)));
+					}
+					// (the plugin may give out other pixels than the file's: they are not put in their place)
+					Files.write(lost.toPath(), was);
+					if (way == 0) {
+						check("a stack around, the file is back, as data", "exception", fails(() -> Plugin.mean(imp)));
+						// (nothing is read: a plugin whose errors are dropped has its line in the Log all the same, and no other message)
+						clearLog();
+						for (int k = 0; k < 2; k++) EventQueue.invokeAndWait(() -> {
+							try {
+								Plugin.mean(imp);
+								check("a stack around, on the event thread", "exception", "no exception");
+							}
+							catch (IllegalStateException e) {
+								// (as it is to be)
+							}
+						});
+						checkLines("a stack around, the Log: ", 2, "fca\\.tif cannot be read any more");
+						check("a stack around, messages on the event thread", 0, answered(its, false).size());
 					}
 					check("a stack around, on", "no exception", fails(() -> imp.setSlice(22)));
 					check("a stack around, on, its plane", 22, imp.getProcessor().get(5));

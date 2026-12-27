@@ -209,30 +209,58 @@ you come to them.
   own Save As can destroy them: choose a new name there.** It does not check for
   a folder's files at all, and for a single TIFF it refuses only the full path,
   not a link, a relative path or another spelling.
-- A file of a folder that is damaged in its pixels, or gone since the folder was
-  opened, does not keep the others from being shown. In its place the window
-  shows an empty slice with the file's name; a message says why, once for each
-  cause, and the Log lists every such file. (The ROI Manager's Measure and its
-  buttons that go over slices say so each time, also in the Log, as rows, a plot
-  or files are missing then. A plugin's button does so too if its own handler
-  moves the image; what else a plugin does on Java's event thread has a line in
-  the Log each time, but one message for each cause. A plugin that works on a
-  thread of its own is told of only once for each cause, and one that reads the
-  stack without moving the image not at all: check for missing rows.) **The
-  empty slice is not data:** a command, macro, script or plugin that takes the
-  pixels of the slice shown (Measure, Crop, saving it as PNG, Show Info) has it
-  read again. If it can be read by then, it gets the slice, and the window shows
-  it too; else it stops with an error, as does what reads the slice from the
-  files (a projection over the folder, a save, a macro or script that goes to
-  it). Lookup tables, the contrast and the zoom go on working. All this holds
-  for the slices of a single TIFF or Zarr too, but the Log names a TIFF once for
-  all its slices, except where it is said each time. One damaged part there
-  makes good slices around it unreadable too: slices are read up to 16 at a
-  time. The window shows what can be read of those under a line that says so;
-  they are not data either. Damage is noticed only where the data can no longer
-  be decompressed. Otherwise a slice shows wrong pixels, often zeros, without a
-  message: if one slice of a TIFF or Zarr is reported, check the others before
-  you measure. The exceptions:
+- A file of a folder that is damaged in its pixels, or gone since the folder
+  was opened, does not keep the others from being shown. In its place the
+  window shows an empty slice with the file's name; a message says why, once
+  for each cause, and the Log lists every such file. (The ROI Manager's Measure
+  and its buttons that go over slices say so each time, also in the Log, as
+  rows, a plot or files are missing then. A plugin's button does so too if its
+  own handler moves the image; what else a plugin does on Java's event thread
+  has a line in the Log each time, but one message for each cause. A plugin
+  that works on a thread of its own is told of only once for each cause, and
+  one that reads the stack without moving the image not at all: check for
+  missing rows.) **The empty slice is not data:** a command, macro, script or
+  plugin that takes the pixels of the slice shown (Measure, Crop, saving it as
+  PNG, Show Info) has it read again. If it can be read by then, it gets the
+  slice, and the window shows it too; else it stops with an error, as does what
+  reads the slice from the files (a projection over the folder, a save, a macro
+  or script that goes to it). Lookup tables, the B&C window and the zoom go on
+  working; Enhance Contrast, Edit LUT, Fit Ellipse and Fit Circle need the
+  pixels, and stop. A disk that takes more than a second to fail is not tried
+  again for three times as long, unless you go to another slice and back. All
+  this holds for the slices of a single TIFF or Zarr too, but the Log names a
+  TIFF once for all its slices, except where it is said each time. One damaged
+  part there makes good slices around it unreadable too: slices are read up to
+  16 at a time. The window shows what can be read of those under a line that
+  says so; they are not data either. Damage is noticed only where the data can
+  no longer be decompressed. Otherwise a slice shows wrong pixels, often zeros,
+  without a message: if one slice of a TIFF or Zarr is reported, check the
+  others before you measure.
+
+  **In these cases the empty slice, or the slice before, is still taken for data
+  without an error:**
+  - An image into which a macro (by `setupUndo()` and Undo), a script or a plugin
+    (by `imp.setProcessor`) has put a processor of its own: Measure where the
+    wheel or the slider has stopped takes the zeros. A macro or script that goes
+    to the slice itself gets the error.
+  - An image whose stack a plugin or script has put around the opened one can keep
+    the slice before: with a window if it hands on copies of the planes, and a
+    message says so; without a window always, and only the first step to the
+    slice gives an error.
+  - A script or plugin that measures an image while something else moves it, also
+    a plugin that measures at each change, can get parts of the empty slice. Let
+    one and the same script move the image and measure.
+  - A plugin that keeps the image's processor from before and reads it with
+    `get` or `getf` gets the zeros. So do ImageJ's live plot and live histogram,
+    the Pixel Inspector, the value under the mouse and the automatic threshold of
+    the Threshold window, for as long as the window is there.
+  - Saving as JPEG and a screenshot take the picture in the window: the empty
+    slice, with the text over it. With ImageJ's Undo switched off a filter changes
+    that picture.
+
+  In these an error is easy to miss:
+  - `setAutoThreshold` in a macro or script sets no threshold there and goes on:
+    ImageJ writes the error to the Log only.
   - A macro that runs beside another one, calls another macro or uses `doCommand`
     can go on after the error: look into the Log. It gets no pixels of the empty
     slice.
@@ -240,18 +268,6 @@ you come to them.
     it stopped at such a slice: compare the number of rows with that of the ROIs. (A
     macro's `roiManager("Measure")` ends the macro, also when it only goes back to
     such a slice at the end.)
-  - Saving as JPEG and a screenshot take the picture in the window: the empty
-    slice, with the text over it.
-  - A plugin that keeps the image's processor from before and reads it with
-    `get` or `getf` gets the empty slice's zeros. So does ImageJ's live plot or
-    histogram, for as long as the window is there.
-  - A script that measures the image while you or another script move it on can,
-    very rarely, get parts of the empty slice: ImageJ reads the pixels in steps,
-    and can mix two good slices so too.
-  - An image whose stack a plugin or script has put around the opened one can keep
-    the slice before, also in what is measured there: with a window if it hands on
-    copies of the planes, and a message says so; without a window always, and
-    only the first step to the slice gives an error.
 - If the first file cannot be read, the folder does not open. A TIFF that is empty
   or was cut short, or a Zarr without valid metadata, can keep the folder from
   opening wherever it is: move it away. Two such TIFFs can also show wrong data

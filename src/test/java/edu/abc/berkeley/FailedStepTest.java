@@ -24,6 +24,7 @@ import java.io.File;
 import java.io.PrintStream;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.Hashtable;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +34,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import org.junit.After;
@@ -1918,6 +1920,140 @@ public class FailedStepTest {
 		assertFalse("the line over it", java.util.Arrays.equals(right, shown));
 		assertTakes("beside damage", imp, null);
 		assertEquals(said.toString(), 1, messages());
+	}
+
+	/** A plugin that puts a processor of its own into the image takes out the one that knows of an empty slice: the slice's array tells. */
+	@Test
+	public void anImageWithAPluginsProcessorGetsTheErrorAgain() throws Exception {
+		for (String kind : KINDS) {
+			Losing l = new Losing(kind, "replaced" + kind.replaceAll("[^a-zA-Z]", ""));
+			show(l.imp);
+			l.imp.setProcessor(null, l.imp.getProcessor().duplicate());
+			assertFalse(kind, held(l.imp) instanceof UnreadPlane.Plane);
+			l.lose();
+			drag('z', 21);
+			assertTrue(kind, isEmpty(held(l.imp)));
+			for (int k = 0; k < 2; k++) assertFails(kind + ", time " + k, "ead", () -> {
+				l.imp.setSlice(21);
+				return null;
+			});
+			l.back();
+			l.imp.setSlice(21);
+			assertArrayEquals(kind + ", the file is back", (short[]) l.imp.getStack().getPixels(21), pixels(l.imp));
+			again();
+		}
+	}
+
+	/** A clone shares the array, and is given other pixels by itself. */
+	@Test
+	public void aCloneOfTheProcessorIsAnotherOne() throws Exception {
+		Losing l = new Losing("a folder", "cloned");
+		show(l.imp);
+		l.lose();
+		drag('z', 21);
+		ImageProcessor clone = (ImageProcessor) held(l.imp).clone(), other = (ImageProcessor) held(l.imp).clone();
+		assertFails("the clone", "cannot be read any more", () -> clone.getPixel(0, H - 1));
+		other.setPixels(new short[W * H]);
+		assertEquals(0, other.getPixel(0, H - 1));
+		assertTakes("a clone was given other pixels", l.imp, null);
+		l.back();
+		short[] right = (short[]) l.imp.getStack().getPixels(21);
+		assertTakes("the file is back", l.imp, right);
+		assertEquals("the clone", right[W * (H - 1)] & 0xffff, clone.getPixel(0, H - 1));
+	}
+
+	/** A macro finds the least and the greatest value of a slice by resetMinAndMax and getMinAndMax. */
+	@Test
+	public void theRangeOfAnEmptySliceIsNoData() throws Exception {
+		File measured = new File(tmp.getRoot(), "range.txt");
+		Losing l = new Losing("a folder", "range");
+		show(l.imp);
+		l.lose();
+		drag('z', 21);
+		for (boolean back : new boolean[] { false, true }) {
+			if (back) l.back();
+			Thread macro = macro(l.imp, "resetMinAndMax(); getMinAndMax(a, b); File.saveString(\"\" + a + \" \" + b, \"" + measured.getPath().replace('\\', '/') + "\");");
+			macro.join(20000);
+			assertFalse(macro.isAlive());
+			assertEquals("measured", back, measured.exists());
+		}
+		ImageProcessor right = l.imp.getStack().getProcessor(21).duplicate();
+		right.resetMinAndMax();
+		assertEquals((int) right.getMin() + " " + (int) right.getMax(), new String(Files.readAllBytes(measured.toPath())).trim());
+	}
+
+	/** A disk that cannot be reached can take long to say so: each who asks would wait for it, with the image's lock and on the event thread. */
+	@Test
+	public void aDiskThatIsSlowToFailIsWaitedForOnce() throws Exception {
+		File dir = tmp.newFolder("slow");
+		for (int i = 0; i < 40; i++) TiffFixture.write(new File(dir, String.format("f%02d.tif", i)), W, H, 1, 1, true);
+		String[] names = dir.list();
+		Arrays.sort(names);
+		AtomicInteger reads = new AtomicInteger();
+		ParallelVirtualStack stack = new ParallelVirtualStack(FolderPlanes.of(dir.getPath(), names, names, null, null, 16, false)) {
+			@Override
+			public Object again(int plane, RuntimeException e) {
+				reads.incrementAndGet();
+				try {
+					return super.again(plane, e);
+				}
+				catch (RuntimeException gone) {
+					try {
+						Thread.sleep(2000);
+					}
+					catch (InterruptedException i) {
+						Thread.currentThread().interrupt();
+					}
+					throw gone;
+				}
+			}
+		};
+		stack.setReadAhead(false);
+		stack.setMaxBlockPlanes(1);
+		ImagePlus imp = new ImagePlus("slow", stack);
+		show(imp);
+		for (boolean waits : new boolean[] { false, true }) {
+			File lost = new File(dir, waits ? "f30.tif" : "f20.tif");
+			int n = waits ? 31 : 21;
+			byte[] was = Files.readAllBytes(lost.toPath());
+			assertTrue(lost.delete());
+			drag('z', n);
+			reads.set(0);
+			List<String> got = new CopyOnWriteArrayList<String>();
+			Thread[] ask = new Thread[4];
+			for (int k = 0; k < ask.length; k++) (ask[k] = new Thread(() -> {
+				for (int i = 0; i < 3; i++) try {
+					got.add("mean " + other.Plugin.mean(imp));
+				}
+				catch (RuntimeException e) {
+					got.add(String.valueOf(e.getMessage()));
+				}
+			})).start();
+			for (Thread t : ask) t.join(60000);
+			Files.write(lost.toPath(), was);
+			assertEquals(got.toString(), 12, got.size());
+			for (String s : got) assertTrue(s, s.contains("cannot be read any more"));
+			assertEquals("one wait for all", 1, reads.get());
+			if (waits) {
+				// (it is not read while the time runs, though the file is back; then it is)
+				assertFails("too soon", "Go to another slice and back", () -> other.Plugin.mean(imp));
+				assertEquals(1, reads.get());
+				double mean = 0;
+				for (long end = System.nanoTime() + 60_000_000_000L; mean == 0 && System.nanoTime() < end; Thread.sleep(50)) try {
+					mean = other.Plugin.mean(imp);
+				}
+				catch (IllegalStateException e) {
+					// (not yet)
+				}
+				assertTrue("read again once the time is over", mean > 0);
+				assertEquals(2, reads.get());
+			}
+			else {
+				imp.setSlice(16);
+				imp.setSlice(n);
+			}
+			assertTakes("the file is back", imp, (short[]) stack.getPixels(n));
+		}
 	}
 
 	private static List<?> noted(ImagePlus imp) throws Exception {

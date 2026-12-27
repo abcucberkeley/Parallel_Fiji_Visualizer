@@ -43,11 +43,11 @@ public final class FastDrawing {
 
 	private FastDrawing() { }
 
-	/** A processor without pixels for a plane like pixels; null for RGB. own: it draws by the loops here in any case, alone. */
-	static ImageProcessor empty(int width, int height, Object pixels, ColorModel cm, boolean own) {
-		if (pixels instanceof short[]) return new Shorts(width, height, cm, own);
-		if (pixels instanceof byte[]) return new Bytes(width, height, cm, own);
-		if (pixels instanceof float[]) return new Floats(width, height, cm, own);
+	/** A processor without pixels for a plane like pixels; null for RGB. own: it draws by the loops here in any case, alone. guarded: it may be given an empty plane (see UnreadPlane). */
+	static ImageProcessor empty(int width, int height, Object pixels, ColorModel cm, boolean own, boolean guarded) {
+		if (pixels instanceof short[]) return new Shorts(width, height, cm, own, guarded);
+		if (pixels instanceof byte[]) return new Bytes(width, height, cm, own, guarded);
+		if (pixels instanceof float[]) return new Floats(width, height, cm, own, guarded);
 		return null;
 	}
 
@@ -192,8 +192,8 @@ public final class FastDrawing {
 		private byte[] table;
 		private int tableMin, tableMax;
 
-		Shorts(int width, int height, ColorModel cm, boolean own) {
-			super(width, height, null, cm);
+		Shorts(int width, int height, ColorModel cm, boolean own, boolean guarded) {
+			super(width, height, null, cm, guarded);
 			this.own = own;
 		}
 
@@ -246,6 +246,7 @@ public final class FastDrawing {
 
 		@Override
 		public ImageProcessor crop() {
+			UnreadPlane.taken(guard());
 			Object to = own || compiled ? SparePlanes.next(this, pixels, after) : null;
 			return to == null ? super.crop() : copy(to);
 		}
@@ -265,8 +266,8 @@ public final class FastDrawing {
 		private int after;
 		private int[] colors;
 
-		Floats(int width, int height, ColorModel cm, boolean own) {
-			super(width, height, null, cm);
+		Floats(int width, int height, ColorModel cm, boolean own, boolean guarded) {
+			super(width, height, null, cm, guarded);
 			this.own = own;
 		}
 
@@ -314,6 +315,7 @@ public final class FastDrawing {
 
 		@Override
 		public ImageProcessor crop() {
+			UnreadPlane.taken(guard());
 			Object to = own || compiled ? SparePlanes.next(this, raw(), after) : null;
 			return to == null ? super.crop() : copy(to);
 		}
@@ -336,8 +338,8 @@ public final class FastDrawing {
 		/** The plane of the last composite: with lutAnimation, which 8 bits do have, ImageJ takes it again, whatever the plane is now. */
 		private byte[] composed;
 
-		Bytes(int width, int height, ColorModel cm, boolean own) {
-			super(width, height, null, cm);
+		Bytes(int width, int height, ColorModel cm, boolean own, boolean guarded) {
+			super(width, height, null, cm, guarded);
 			this.own = own;
 		}
 
@@ -360,6 +362,7 @@ public final class FastDrawing {
 
 		@Override
 		public ImageProcessor crop() {
+			UnreadPlane.taken(guard());
 			Object to = own || compiled ? SparePlanes.next(this, pixels, after) : null;
 			return to == null ? super.crop() : copy(to);
 		}
@@ -417,7 +420,7 @@ public final class FastDrawing {
 		ImageProcessor[] ips = new ImageProcessor[3];
 		int k = 0;
 		for (Object p : new Object[] { s, f, b }) {
-			ips[k] = empty(side, side, p, cm[0], true);
+			ips[k] = empty(side, side, p, cm[0], true, false);
 			ips[k++].setPixels(p);
 		}
 		// (values below and above the range too: a branch never taken is not compiled)

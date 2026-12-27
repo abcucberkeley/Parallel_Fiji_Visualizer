@@ -21,6 +21,7 @@ import ij.process.ShortProcessor;
  * script) would have the empty plane's zeros for data, and nobody asks the stack.
  * So the processor asks FailedStep, which reads the slice again or throws. Who only
  * draws them gets them. With a plane that was read, each is ImageJ's own.
+ * Without a guard are the planes of a stack in memory, which are never empty.
  */
 public final class UnreadPlane {
 	private UnreadPlane() { }
@@ -57,6 +58,8 @@ public final class UnreadPlane {
 	static final class Guard extends WeakReference<ImageProcessor> {
 		/** Set while the processor has an empty plane. */
 		volatile Lost empty;
+		/** The thread that asked it for its pixels last and has asked no other since: a loop asks on and on, and LAST takes three times as long as the rest. */
+		Thread by;
 
 		Guard(ImageProcessor ip) {
 			super(ip);
@@ -75,10 +78,25 @@ public final class UnreadPlane {
 		return ip instanceof Plane ? ((Plane) ip).raw() : ip.getPixels();
 	}
 
+	/** The guard of ip if it has an empty plane, else null. Known by the array for one that a plugin put into the image in the place of ours. */
+	static Guard emptyOf(ImageProcessor ip) {
+		Guard g = ip instanceof Plane ? ((Plane) ip).guard() : null;
+		if (g != null) return g.empty == null ? null : g;
+		Object pixels = ip == null || EMPTIES.isEmpty() ? null : ip.getPixels();
+		if (pixels == null) return null;
+		g = new Guard(ip);
+		return comes(g, pixels) == null ? null : g;
+	}
+
 	/** What a thread did last: the processor that it asked for its pixels, that whose pixels it gave to a virtual stack, and the slice it gave them for. */
 	private static final class Last {
 		Guard asked, handed;
 		int slice;
+
+		void forget(Thread t) {
+			if (asked != null && asked.by == t) asked.by = null;
+			asked = null;
+		}
 	}
 
 	private static final ThreadLocal<Last> LAST = ThreadLocal.withInitial(Last::new);
@@ -92,7 +110,7 @@ public final class UnreadPlane {
 		Last last = LAST.get();
 		ImageProcessor ip = last.asked == null ? null : last.asked.get();
 		last.handed = ip != null && raw(ip) == pixels ? last.asked : null;
-		last.asked = null;
+		last.forget(Thread.currentThread());
 		last.slice = n;
 	}
 
@@ -111,18 +129,18 @@ public final class UnreadPlane {
 
 	/** The processor of a plane that was read. */
 	public static ImageProcessor processor(int width, int height, Object pixels, ColorModel cm) {
-		if (pixels instanceof byte[]) return new Bytes(width, height, (byte[]) pixels, cm);
-		if (pixels instanceof short[]) return new Shorts(width, height, (short[]) pixels, cm);
+		if (pixels instanceof byte[]) return new Bytes(width, height, (byte[]) pixels, cm, true);
+		if (pixels instanceof short[]) return new Shorts(width, height, (short[]) pixels, cm, true);
 		if (pixels instanceof int[]) return new Colors(width, height, (int[]) pixels);
-		return new Floats(width, height, (float[]) pixels, cm);
+		return new Floats(width, height, (float[]) pixels, cm, true);
 	}
 
 	// --- The processors. Overridden is what gives pixels away, as far as ImageJ lets it be (get and getf of an
 	// index are final): the same lines in each, as Java has no other way. Without a guard is what ImageJ's
-	// constructors call. Public, as a script calls their methods by reflection.
+	// constructors call, and a plane in memory. Public, as a script calls their methods by reflection.
 
 	/** The pixels are taken from the processor with this guard. */
-	private static void taken(Guard g) {
+	static void taken(Guard g) {
 		if (g == null) return;
 		Lost lost = g.empty;
 		if (lost != null) lost.taken(g);
@@ -142,11 +160,20 @@ public final class UnreadPlane {
 	private static Object array(Plane by, Object p) {
 		Guard g = by.guard();
 		if (g == null) return p;
-		LAST.get().asked = g;
+		asked(g);
 		if (g.empty == null) return p;
 		taken(g);
-		LAST.get().asked = g;
+		asked(g);
 		return by.raw();
+	}
+
+	private static void asked(Guard g) {
+		Thread t = Thread.currentThread();
+		if (g.by == t) return;
+		Last last = LAST.get();
+		last.forget(t);
+		last.asked = g;
+		g.by = t;
 	}
 
 	/** It is about to be given these pixels. If they are an empty plane's this is noted before, and that it has others after that (see given): who takes them on another thread meanwhile is asked once too often, not once too little. */
@@ -163,10 +190,11 @@ public final class UnreadPlane {
 	}
 
 	public static class Bytes extends ByteProcessor implements Plane {
-		private final Guard guard = new Guard(this);
+		private Guard guard;
 
-		Bytes(int width, int height, byte[] pixels, ColorModel cm) {
+		Bytes(int width, int height, byte[] pixels, ColorModel cm, boolean guarded) {
 			super(width, height, pixels, cm);
+			if (guarded) guard = new Guard(this);
 		}
 
 		@Override public final Guard guard() { return guard; }
@@ -174,6 +202,9 @@ public final class UnreadPlane {
 		@Override public final Object raw() { return super.getPixels(); }
 
 		@Override public Object getPixels() { return array(this, super.getPixels()); }
+
+		/** With a guard of its own, as it is given other pixels by itself, and marked by the array that it has now: another thread's step may come between. */
+		@Override public Object clone() { Bytes c = (Bytes) super.clone(); if (guard != null) comes(c.guard = new Guard(c), c.raw()); return c; }
 
 		@Override public synchronized void setPixels(Object pixels) { Lost is = comes(guard, pixels); super.setPixels(pixels); given(guard, is); }
 
@@ -194,6 +225,9 @@ public final class UnreadPlane {
 
 		@Override public double getMinThreshold() { by(guard, "ij.plugin.filter.ThresholdToSelection"); return super.getMinThreshold(); }
 
+		/** A macro asks for it by is("binary"). */
+		@Override public boolean isBinary() { taken(guard); return super.isBinary(); }
+
 		@Override public ImageProcessor crop() { taken(guard); return super.crop(); }
 
 		@Override public ImageProcessor duplicate() { taken(guard); return super.duplicate(); }
@@ -206,10 +240,11 @@ public final class UnreadPlane {
 	}
 
 	public static class Shorts extends ShortProcessor implements Plane {
-		private final Guard guard = new Guard(this);
+		private Guard guard;
 
-		Shorts(int width, int height, short[] pixels, ColorModel cm) {
+		Shorts(int width, int height, short[] pixels, ColorModel cm, boolean guarded) {
 			super(width, height, pixels, cm);
+			if (guarded) guard = new Guard(this);
 		}
 
 		@Override public final Guard guard() { return guard; }
@@ -217,6 +252,9 @@ public final class UnreadPlane {
 		@Override public final Object raw() { return super.getPixels(); }
 
 		@Override public Object getPixels() { return array(this, super.getPixels()); }
+
+		/** With a guard of its own, as it is given other pixels by itself, and marked by the array that it has now: another thread's step may come between. */
+		@Override public Object clone() { Shorts c = (Shorts) super.clone(); if (guard != null) comes(c.guard = new Guard(c), c.raw()); return c; }
 
 		@Override public void setPixels(Object pixels) { Lost is = comes(guard, pixels); super.setPixels(pixels); given(guard, is); }
 
@@ -236,6 +274,9 @@ public final class UnreadPlane {
 
 		@Override public void snapshot() { by(guard, "ij.plugin.filter.PlugInFilterRunner"); super.snapshot(); }
 
+		/** The range of the pixels is found in them: a macro's resetMinAndMax and getMinAndMax measure it. */
+		@Override public void resetMinAndMax() { taken(guard); super.resetMinAndMax(); }
+
 		@Override public double getMinThreshold() { by(guard, "ij.plugin.filter.ThresholdToSelection"); return super.getMinThreshold(); }
 
 		@Override public ImageProcessor crop() { taken(guard); return super.crop(); }
@@ -250,10 +291,11 @@ public final class UnreadPlane {
 	}
 
 	public static class Floats extends FloatProcessor implements Plane {
-		private final Guard guard = new Guard(this);
+		private Guard guard;
 
-		Floats(int width, int height, float[] pixels, ColorModel cm) {
+		Floats(int width, int height, float[] pixels, ColorModel cm, boolean guarded) {
 			super(width, height, pixels, cm);
+			if (guarded) guard = new Guard(this);
 		}
 
 		@Override public final Guard guard() { return guard; }
@@ -261,6 +303,9 @@ public final class UnreadPlane {
 		@Override public final Object raw() { return super.getPixels(); }
 
 		@Override public Object getPixels() { return array(this, super.getPixels()); }
+
+		/** With a guard of its own, as it is given other pixels by itself, and marked by the array that it has now: another thread's step may come between. */
+		@Override public Object clone() { Floats c = (Floats) super.clone(); if (guard != null) comes(c.guard = new Guard(c), c.raw()); return c; }
 
 		@Override public void setPixels(Object pixels) { Lost is = comes(guard, pixels); super.setPixels(pixels); given(guard, is); }
 
@@ -280,6 +325,11 @@ public final class UnreadPlane {
 
 		@Override public void snapshot() { by(guard, "ij.plugin.filter.PlugInFilterRunner"); super.snapshot(); }
 
+		@Override public void resetMinAndMax() { taken(guard); super.resetMinAndMax(); }
+
+		/** ImageJ reads the array for it by a method that cannot be overridden here: saving as BMP, an automatic threshold. */
+		@Override public ImageProcessor convertToByte(boolean doScaling) { taken(guard); return super.convertToByte(doScaling); }
+
 		@Override public double getMinThreshold() { by(guard, "ij.plugin.filter.ThresholdToSelection"); return super.getMinThreshold(); }
 
 		@Override public ImageProcessor crop() { taken(guard); return super.crop(); }
@@ -294,10 +344,11 @@ public final class UnreadPlane {
 	}
 
 	public static final class Colors extends ColorProcessor implements Plane {
-		private final Guard guard = new Guard(this);
+		private Guard guard;
 
 		Colors(int width, int height, int[] pixels) {
 			super(width, height, pixels);
+			guard = new Guard(this);
 		}
 
 		@Override public final Guard guard() { return guard; }
@@ -305,6 +356,9 @@ public final class UnreadPlane {
 		@Override public final Object raw() { return super.getPixels(); }
 
 		@Override public Object getPixels() { return array(this, super.getPixels()); }
+
+		/** With a guard of its own, as it is given other pixels by itself, and marked by the array that it has now: another thread's step may come between. */
+		@Override public Object clone() { Colors c = (Colors) super.clone(); if (guard != null) comes(c.guard = new Guard(c), c.raw()); return c; }
 
 		@Override public void setPixels(Object pixels) { Lost is = comes(guard, pixels); super.setPixels(pixels); given(guard, is); }
 

@@ -7,6 +7,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import java.awt.Color;
 import java.awt.Rectangle;
@@ -124,6 +125,34 @@ public class SparePlanesTest {
 	private static void same(String at, ImageProcessor a, ImageProcessor b) {
 		assertSame(at, a.getClass(), b.getClass());
 		assertTrue(at, FastDrawing.same(a, b));
+	}
+
+	/** A copy into an array made ahead asks as ImageJ's does whether the plane is one that cannot be read. So do the ways that read the array itself. */
+	@Test
+	public void anEmptyPlaneIsNotCopied() {
+		for (int bits : new int[] { 8, 16, 32 }) {
+			room();
+			ImageStack s = stacks(bits, bits, 20)[1];
+			ImageProcessor lost = FastPlanes.processor(W, H, plane(null, bits, W * H), null, 20);
+			UnreadPlane.empty(lost, new UnreadPlane.Lost() {
+				@Override
+				public void taken(UnreadPlane.Guard by) {
+					throw new IllegalStateException("lost");
+				}
+
+				@Override
+				public void left(UnreadPlane.Guard by) { }
+			});
+			for (int n = 1; n <= 12; n++) s.getProcessor(n).crop();
+			Runnable[] take = bits == 8 ? new Runnable[] { lost::crop, lost::isBinary } : new Runnable[] { lost::crop, lost::resetMinAndMax, () -> lost.convertToByte(true) };
+			for (int k = 0; k < take.length; k++) try {
+				take[k].run();
+				fail(bits + " bits, way " + k + ": the empty plane is taken");
+			}
+			catch (IllegalStateException e) {
+				assertEquals("lost", e.getMessage());
+			}
+		}
 	}
 
 	/** Planes changed between two copies (before, and after, their own), planes just drawn, and every setting a processor has. */

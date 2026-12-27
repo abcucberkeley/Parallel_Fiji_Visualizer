@@ -82,7 +82,7 @@ public final class FailedStep {
 	public ImageProcessor instead(ParallelVirtualStack stack, int n, int plane, String file, Throwable e, Supplier<ImageProcessor> unread) {
 		boolean steps = false;
 		try {
-			Supplier<ImageProcessor> empty = () -> UnreadPlane.empty(unread.get(), new Lost(stack, n, plane, file, e));
+			Supplier<ImageProcessor> empty = () -> UnreadPlane.empty(unread.get(), new Lost(stack, n, plane, file, e, false));
 			Boolean finishes = FINISHES.get();
 			if (ProgressEstimator.isQuietThread()) return null; // (Opening's own reads: the step tells)
 			StackTraceElement[] trace = trace();
@@ -102,7 +102,7 @@ public final class FailedStep {
 			if (finishes != null && !asks.startsWith("ij.ImagePlus.") && !asks.startsWith("ij.CompositeImage.")) return null;
 			if (finishes != null) return stacks ? inRangeOf(of(stack, n, false, true), empty.get()) : empty.get();
 			if (aroundOurs(trace)) {
-				step(file, e, trace, empty);
+				step(file, e, trace, () -> UnreadPlane.empty(unread.get(), new Lost(stack, n, plane, file, e, true)));
 				return null;
 			}
 			boolean sets = asks.equals("ij.CompositeImage.setup"), composite = sets || asks.equals("ij.CompositeImage.updateImage");
@@ -400,12 +400,17 @@ public final class FailedStep {
 		private final WeakReference<ParallelVirtualStack> stack;
 		private final int n, plane;
 		private final String file, why;
+		/** Shown by the image of a stack that a plugin has around this one, and that may give out other pixels than the file's: they are not read for it. */
+		private final boolean around;
+		/** Until when nobody tries again (System.nanoTime) after a read that took more than a second to fail: three times as long as it took. A disk that cannot be reached can take a minute to say so, on the event thread and with the image's lock. */
+		private long until = System.nanoTime();
 
-		Lost(ParallelVirtualStack stack, int n, int plane, String file, Throwable e) {
+		Lost(ParallelVirtualStack stack, int n, int plane, String file, Throwable e, boolean around) {
 			this.stack = new WeakReference<ParallelVirtualStack>(stack);
 			this.n = n;
 			this.plane = plane;
 			this.file = file;
+			this.around = around;
 			why = why(file, e);
 		}
 
@@ -441,16 +446,23 @@ public final class FailedStep {
 				// (who presses its Measure, say, there would see nothing happen else. Asked before, as a macro's end is that of its batch mode)
 				boolean tells = imp != null && (has(trace, ROIS, "multiMeasure") || isDropped(trace)) && mayTell(imp, trace), anew = mayComeAgain(trace);
 				Object pixels;
+				long from = System.nanoTime();
+				boolean soon = from - until < 0;
+				RuntimeException gone = new IllegalStateException(why + (around || soon ? " (Go to another slice and back to read it again.)" : ""));
 				FINISHES.set(Boolean.FALSE);
 				try {
-					RuntimeException gone = new IllegalStateException(why);
-					if (its == null) throw gone;
+					if (its == null || around || soon) {
+						if (isDropped(trace)) log(why, true); // (as instead has it where it is read)
+						throw gone;
+					}
 					pixels = its.again(plane, gone);
 				}
 				catch (RuntimeException | OutOfMemoryError still) {
+					long to = System.nanoTime();
+					if (to - from > 1_000_000_000L) until = to + 3 * (to - from);
 					if (imp != null) unlocks(imp, trace);
 					if (imp != null && isFilters(trace) && !imp.isLockedByAnotherThread()) imp.unlock();
-					if (tells) tell(imp, n, file, why(file, still), anew && open.get() == 0);
+					if (tells) tell(imp, n, file, still == gone ? why : why(file, still), anew && open.get() == 0);
 					throw still;
 				}
 				finally {
@@ -475,7 +487,10 @@ public final class FailedStep {
 
 	/** That of them which has an empty plane, or null. */
 	private static UnreadPlane.Guard emptyOf(ImagePlus imp) {
-		for (Object ip : processors(imp)) if (ip instanceof UnreadPlane.Plane && ((UnreadPlane.Plane) ip).guard().empty != null) return ((UnreadPlane.Plane) ip).guard();
+		for (Object ip : processors(imp)) {
+			UnreadPlane.Guard by = UnreadPlane.emptyOf((ImageProcessor) ip);
+			if (by != null) return by;
+		}
 		return null;
 	}
 
