@@ -5,7 +5,6 @@ import java.awt.EventQueue;
 import java.awt.Graphics;
 import java.awt.Toolkit;
 import java.awt.event.MouseWheelEvent;
-import java.awt.event.MouseWheelListener;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
@@ -336,8 +335,7 @@ final class Opening implements ProgressEstimator.Follower {
 		if (WindowManager.getTempCurrentImage() == imp) WindowManager.setTempCurrentImage(before);
 		ImageWindow w = imp.getWindow();
 		if (!(w instanceof StackWindow)) return;
-		w.removeMouseWheelListener((StackWindow) w);
-		w.addMouseWheelListener(e -> ((Shown) imp).wheel((StackWindow) w, e));
+		Background.inImageJsPlace((StackWindow) w, e -> ((Shown) imp).wheel((StackWindow) w, e));
 		mark();
 	}
 

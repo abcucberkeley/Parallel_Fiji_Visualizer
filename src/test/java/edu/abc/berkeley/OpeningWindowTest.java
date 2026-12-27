@@ -62,6 +62,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import fiji.tool.AbstractTool;
 import ij.CompositeImage;
 import ij.IJ;
 import ij.ImageJ;
@@ -1315,13 +1316,15 @@ public class OpeningWindowTest {
 		 * while it has the image's, which the wheel is about to take. Nothing hangs where it does: the turn is broken off.
 		 */
 		private static void saveBesideTheWheel() throws Exception {
-			for (String when : new String[] { "begins", "ends", "ends, in another window" }) {
+			for (String when : new String[] { "begins", "ends", "ends, in another window", "begins, after a tool of Fiji's", "ends, with a tool of Fiji's since" }) {
 				AtomicReference<Runnable> between = new AtomicReference<Runnable>();
+				AtomicReference<Boolean> imageFirst = new AtomicReference<Boolean>();
 				ImagePlus imp = new ImagePlus("saved", HeldOpening.made(10, 50, 40).getStack()) {
 					// (the wheel asks for it first, with the window's lock)
 					@Override
 					public int getCurrentSlice() {
 						if (EventQueue.isDispatchThread() && getWindow() != null && Thread.holdsLock(getWindow())) {
+							imageFirst.set(Thread.holdsLock(this));
 							Runnable r = between.getAndSet(null);
 							if (r != null) r.run();
 						}
@@ -1330,19 +1333,28 @@ public class OpeningWindowTest {
 				};
 				EventQueue.invokeAndWait(imp::show);
 				settle();
+				MouseWheelListener tools = e -> { };
+				if (when.startsWith("begins, after")) AbstractTool.start(imp.getWindow(), tools);
 				// (one of a plugin's, that looks where the image is once ImageJ has made its step)
 				List<Integer> seen = Collections.synchronizedList(new ArrayList<Integer>());
 				MouseWheelListener looks = e -> seen.add(imp.getCurrentSlice());
 				imp.getWindow().addMouseWheelListener(looks);
 				CountDownLatch writes = new CountDownLatch(1), written = new CountDownLatch(1);
 				AtomicReference<Thread> save = new AtomicReference<Thread>();
+				boolean beginning = when.startsWith("begins");
 				Runnable begins = () -> save.set(Background.save(imp, "test", () -> {
 					writes.countDown();
 					await(written);
 				}));
-				if (!when.equals("begins")) {
+				if (!beginning) {
 					begins.run();
 					await(writes);
+				}
+				if (when.endsWith("since")) {
+					// (before the other, as the tool goes to the end of the list)
+					imp.getWindow().removeMouseWheelListener(looks);
+					AbstractTool.start(imp.getWindow(), tools);
+					imp.getWindow().addMouseWheelListener(looks);
 				}
 				if (when.endsWith("window")) {
 					EventQueue.invokeAndWait(() -> new StackWindow(imp));
@@ -1351,7 +1363,7 @@ public class OpeningWindowTest {
 				}
 				AtomicReference<String> waits = new AtomicReference<String>();
 				between.set(() -> {
-					if (when.equals("begins")) begins.run();
+					if (beginning) begins.run();
 					else written.countDown();
 					waits.set(waitsFor(save.get(), imp));
 					if (waits.get().equals("the window's lock, with the image's")) throw new IllegalStateException("(on purpose: the save and the wheel would hang)");
@@ -1368,6 +1380,7 @@ public class OpeningWindowTest {
 				tick(imp, 1);
 				settle();
 				check("one slice a tick, after a save that " + when, at + 1, imp.getCurrentSlice());
+				check("the wheel has the image's lock first, after a save that " + when, true, imageFirst.get());
 				check("what another listener sees, after a save that " + when, Arrays.asList(at + 1), seen);
 				closed(imp);
 			}
@@ -1382,6 +1395,24 @@ public class OpeningWindowTest {
 			check("the save is over", "false false", save.isAlive() + " " + o.imp.isLocked());
 			check("the listeners", before, Arrays.asList(o.imp.getWindow().getMouseWheelListeners()));
 			o.close();
+
+			// A tool of Fiji's finds that listener, while the image is read and afterwards
+			for (boolean read : new boolean[] { false, true }) {
+				HeldOpening held = held();
+				if (read) held.go();
+				settle();
+				AbstractTool.start(held.imp.getWindow(), e -> { });
+				String when = read ? "once all is read" : "while it is read";
+				for (int k = 2; k <= 5; k++) {
+					tick(held.imp, 1);
+					check("a turn " + when + ", with a tool of Fiji's", k - 1, reaches(held.imp, k));
+					settle();
+					for (int n = 0; wheelGoes() && n < 500; n++) sleep(10);
+					check("one slice " + when + ", with a tool of Fiji's", k, held.imp.getCurrentSlice());
+				}
+				if (!read) held.go();
+				held.close();
+			}
 		}
 
 		/** The lock of the calling thread that t waits for. */

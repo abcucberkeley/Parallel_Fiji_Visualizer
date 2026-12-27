@@ -41,6 +41,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import fiji.tool.AbstractTool;
 import ij.CompositeImage;
 import ij.IJ;
 import ij.ImagePlus;
@@ -300,9 +301,10 @@ public class FailedStepTest {
 
 	static void tick(StackWindow window, int ticks) throws Exception {
 		Canvas under = new Canvas();
-		// (an image shown while it is read has its own listener there)
+		// (an image shown while it is read has its own listener there, and a tool of Fiji's one more)
 		MouseWheelListener[] its = window.getMouseWheelListeners();
-		under.addMouseWheelListener(its.length > 0 ? its[0] : window);
+		for (MouseWheelListener l : its) under.addMouseWheelListener(l);
+		if (its.length == 0) under.addMouseWheelListener(window);
 		Toolkit.getDefaultToolkit().getSystemEventQueue().postEvent(new MouseWheelEvent(under, MouseEvent.MOUSE_WHEEL, 0, 0, 1, 1, 1, 1, 0, false, MouseWheelEvent.WHEEL_UNIT_SCROLL, 1, ticks));
 	}
 
@@ -600,6 +602,99 @@ public class FailedStepTest {
 		Background.save(imp, "test", () -> {}).join(30000);
 		assertFalse("still locked", imp.isLocked());
 		assertFalse("still ImageJ's own", window.getMouseWheelListeners()[0] == window);
+	}
+
+	/** What one of Fiji's tools with a wheel of its own does with it: here nothing. */
+	private static final MouseWheelListener A_TOOL = e -> {
+	};
+
+	/** Fiji's tools put a listener of theirs in the place of ImageJ's (see Background): its step is ImageJ's window's still, before a save and after it. */
+	@Test
+	public void theWheelGoesOnWithAToolOfFijis() throws Exception {
+		for (String when : new String[] { "a tool", "two tools", "a tool, then a save", "a save, then a tool" }) {
+			ImagePlus imp = withoutTheTwentyFirst(when.replaceAll("[^a-z]", ""));
+			if (when.startsWith("a save")) savedOnce(imp);
+			else window.addMouseWheelListener(window); // (as ImageJ's own window has itself)
+			AbstractTool.start(window, A_TOOL);
+			if (when.equals("two tools")) AbstractTool.start(window, A_TOOL);
+			if (when.endsWith("a save")) Background.save(imp, "test", () -> {}).join(30000);
+			drag('z', 20);
+			wheel(1);
+			assertEmpty(when, imp);
+			again();
+		}
+	}
+
+	/** A tool finds the listener of a save, or of an image shown while it was read, in ImageJ's place, and does not add ImageJ's beside it: a turn of the wheel is one slice, or none if the tool has used it. */
+	@Test
+	public void aTurnOfTheWheelIsOneSliceWithAToolOfFijis() throws Exception {
+		File f = tiff("turns.tif");
+		StringBuilder found = new StringBuilder(), expected = new StringBuilder();
+		for (String when : new String[] { "a tool", "a save, a tool", "a tool, a save", "a save, a tool, a tool, a save", "read, a tool", "a tool, read", "read, a save, a tool, a save" }) {
+			boolean[] uses = { false };
+			MouseWheelListener tools = e -> {
+				if (uses[0]) e.consume();
+			};
+			ImagePlus imp;
+			if (when.contains("read")) {
+				HeldOpening o = new HeldOpening(f.getPath(), null, i -> {
+					try {
+						show(i);
+						window.addMouseWheelListener(window);
+						if (when.startsWith("a tool")) AbstractTool.start(window, tools);
+					}
+					catch (Exception e) {
+						throw new RuntimeException(e);
+					}
+				});
+				o.go();
+				HeldOpening.settle();
+				imp = o.imp;
+				assertTrue(imp.getClass().getName(), imp instanceof Opening.Shown);
+			}
+			else {
+				imp = HeldOpening.today(f.getPath());
+				show(imp);
+				window.addMouseWheelListener(window);
+			}
+			for (String then : when.replaceFirst("a tool, read|read, ", "").split(", ")) {
+				if (then.equals("a tool")) AbstractTool.start(window, tools);
+				else if (then.equals("a save")) Background.save(imp, "test", () -> {}).join(30000);
+			}
+			drag('z', 5);
+			found.append(when).append(':');
+			for (int k = 0; k < 4; k++) {
+				uses[0] = k == 2;
+				wheel(1);
+				found.append(' ').append(imp.getCurrentSlice());
+			}
+			found.append('\n');
+			expected.append(when).append(": 6 7 7 8\n");
+			again();
+		}
+		assertEquals(expected.toString(), found.toString());
+	}
+
+	/** A save takes over from a tool's listener too: else a turn of the wheel would take the window's lock before the image's, which a save takes first, and each could wait for the other. */
+	@Test
+	public void theWheelHasTheImagesLockFirstAfterAToolAndASave() throws Exception {
+		List<Boolean> first = new CopyOnWriteArrayList<Boolean>();
+		ImagePlus imp = new ImagePlus("locked", HeldOpening.made(10, W, H).getStack()) {
+			// (the wheel asks for it first, with the window's lock)
+			@Override
+			public int getCurrentSlice() {
+				if (EventQueue.isDispatchThread() && Thread.holdsLock(window)) first.add(Thread.holdsLock(this));
+				return super.getCurrentSlice();
+			}
+		};
+		show(imp);
+		window.addMouseWheelListener(window);
+		AbstractTool.start(window, A_TOOL);
+		Background.save(imp, "test", () -> {}).join(30000);
+		wheel(1);
+		assertEquals(2, imp.getCurrentSlice());
+		assertFalse("not asked", first.isEmpty());
+		assertFalse("the window's lock came first", first.contains(false));
 	}
 
 	/** The same of a single file, of hyperstacks, and of an image shown while it was read, in its window or another: all that the wheel says and shows is what it is without a save. */

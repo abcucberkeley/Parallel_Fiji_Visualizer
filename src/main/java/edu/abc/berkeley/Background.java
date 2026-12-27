@@ -114,12 +114,7 @@ final class Background {
 			// (on the event thread, as no turn of the wheel is under way there then)
 			EventQueue.invokeAndWait(() -> {
 				if (!hasImageJsWheel(w)) return; // (another save was first)
-				MouseWheelListener its = e -> wheel((StackWindow) w, e);
-				// (in the place of ImageJ's: those after it look where the image is once it has made its step)
-				for (MouseWheelListener l : w.getMouseWheelListeners()) {
-					w.removeMouseWheelListener(l);
-					w.addMouseWheelListener(l == w ? its : l);
-				}
+				inImageJsPlace((StackWindow) w, e -> wheel((StackWindow) w, e));
 			});
 		}
 		catch (InterruptedException e) {
@@ -130,8 +125,51 @@ final class Background {
 		}
 	}
 
+	/** The class of the listener that Fiji's tools with a wheel of their own (fiji.tool.AbstractTool) put in the place of ImageJ's. */
+	static final String TOOLS_WHEEL = "fiji.tool.AbstractTool$MouseWheelProxyIfNotConsumed";
+
+	/**
+	 * Has the wheel over w go to wheel where it went to ImageJ's window, by
+	 * itself or from a tool of Fiji's. The other listeners stay where they are:
+	 * those after it look where the image is once ImageJ has made its step, and
+	 * a tool's own comes before it.
+	 */
+	static void inImageJsPlace(StackWindow w, MouseWheelListener wheel) {
+		MouseWheelListener its = new MouseWheelProxyIfNotConsumed(wheel);
+		if (!hasImageJsWheel(w)) w.addMouseWheelListener(its);
+		else for (MouseWheelListener l : w.getMouseWheelListeners()) {
+			w.removeMouseWheelListener(l);
+			w.addMouseWheelListener(isImageJs(w, l) ? its : l);
+		}
+	}
+
+	/**
+	 * What takes the wheel to ImageJ's window in place of ImageJ's listener. A
+	 * tool of Fiji's that is started later looks for the window or for a class
+	 * whose name ends as this one's, and puts that after its own listener. One
+	 * of another name it would leave, and add ImageJ's again: each turn of the
+	 * wheel would move two slices. So this too leaves alone what a tool has
+	 * used (a line's width, by the wheel with Ctrl).
+	 */
+	static final class MouseWheelProxyIfNotConsumed implements MouseWheelListener {
+		private final MouseWheelListener wheel;
+
+		MouseWheelProxyIfNotConsumed(MouseWheelListener wheel) {
+			this.wheel = wheel;
+		}
+
+		@Override
+		public void mouseWheelMoved(MouseWheelEvent e) {
+			if (!e.isConsumed()) wheel.mouseWheelMoved(e);
+		}
+	}
+
+	private static boolean isImageJs(ImageWindow w, MouseWheelListener l) {
+		return l == w || l.getClass().getName().equals(TOOLS_WHEEL);
+	}
+
 	private static boolean hasImageJsWheel(ImageWindow w) {
-		return w instanceof StackWindow && Arrays.asList(w.getMouseWheelListeners()).contains(w);
+		return w instanceof StackWindow && Arrays.stream(w.getMouseWheelListeners()).anyMatch(l -> isImageJs(w, l));
 	}
 
 	private static void wheel(StackWindow window, MouseWheelEvent e) {
