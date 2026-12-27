@@ -113,8 +113,11 @@ final class Background {
 		try {
 			// (on the event thread, as no turn of the wheel is under way there then)
 			EventQueue.invokeAndWait(() -> {
-				if (!hasImageJsWheel(w)) return; // (another save was first)
-				inImageJsPlace((StackWindow) w, e -> wheel((StackWindow) w, e));
+				// (as in inImageJsPlace: if a tool has just taken ImageJ's out to put its own in, ours would come beside that)
+				synchronized (w) {
+					if (!hasImageJsWheel(w)) return; // (another save was first)
+					inImageJsPlace((StackWindow) w, e -> wheel((StackWindow) w, e));
+				}
 			});
 		}
 		catch (InterruptedException e) {
@@ -132,14 +135,21 @@ final class Background {
 	 * Has the wheel over w go to wheel where it went to ImageJ's window, by
 	 * itself or from a tool of Fiji's. The other listeners stay where they are:
 	 * those after it look where the image is once ImageJ has made its step, and
-	 * a tool's own comes before it.
+	 * a tool's own comes before it. All with the window's lock, which its list
+	 * of listeners has too: a tool can start on a thread of its own, and would
+	 * find the list half changed. Nothing here asks for the image's lock, which
+	 * comes before the window's (see imageFirst). A window that is in the list
+	 * twice has ours twice: VIB's Scrollable StackWindow makes a step at every
+	 * second call only.
 	 */
 	static void inImageJsPlace(StackWindow w, MouseWheelListener wheel) {
 		MouseWheelListener its = new MouseWheelProxyIfNotConsumed(wheel);
-		if (!hasImageJsWheel(w)) w.addMouseWheelListener(its);
-		else for (MouseWheelListener l : w.getMouseWheelListeners()) {
-			w.removeMouseWheelListener(l);
-			w.addMouseWheelListener(isImageJs(w, l) ? its : l);
+		synchronized (w) {
+			if (!hasImageJsWheel(w)) w.addMouseWheelListener(its);
+			else for (MouseWheelListener l : w.getMouseWheelListeners()) {
+				w.removeMouseWheelListener(l);
+				w.addMouseWheelListener(isImageJs(w, l) ? its : l);
+			}
 		}
 	}
 

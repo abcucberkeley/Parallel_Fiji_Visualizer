@@ -33,6 +33,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 import org.junit.After;
 import org.junit.Before;
@@ -101,6 +102,7 @@ public class FailedStepTest {
 		System.setErr(err);
 		Thread.setDefaultUncaughtExceptionHandler(handler);
 		System.clearProperty(FORCE_VIRTUAL);
+		removes = null;
 		HeldOpening.asOutsideTests();
 		set(Menus.class, null, "pluginsTable", commands);
 		IJ.setKeyUp(IJ.ALL_KEYS);
@@ -161,8 +163,12 @@ public class FailedStepTest {
 	}
 
 	static StackWindow windowOf(ImagePlus imp) throws Exception {
+		return windowOf(imp, QuietWindow.class);
+	}
+
+	private static StackWindow windowOf(ImagePlus imp, Class<? extends StackWindow> kind) throws Exception {
 		boolean hyper = imp.getOpenAsHyperStack();
-		StackWindow window = bare(QuietWindow.class);
+		StackWindow window = bare(kind);
 		set(ImageWindow.class, window, "imp", imp);
 		QuietCanvas canvas = bare(QuietCanvas.class);
 		set(ij.gui.ImageCanvas.class, canvas, "srcRect", new Rectangle(W, H));
@@ -211,7 +217,25 @@ public class FailedStepTest {
 		@Override public String getTitle() { return "a window"; }
 		@Override public void setTitle(String title) {}
 		@Override public boolean close() { return true; }
+		@Override public void removeMouseWheelListener(MouseWheelListener l) {
+			Consumer<StackWindow> test = removes;
+			if (test != null) test.accept(this);
+			super.removeMouseWheelListener(l);
+		}
 	}
+
+	/** As VIB's Scrollable StackWindow of Fiji: twice in its own list, it leaves out every other call. (Not in QuietWindow: a failed step looks who asked for it.) */
+	static final class EverySecondWindow extends QuietWindow {
+		private static final long serialVersionUID = 1L;
+		private int calls;
+
+		@Override public void mouseWheelMoved(MouseWheelEvent e) {
+			if ((calls++ & 1) == 1) super.mouseWheelMoved(e);
+		}
+	}
+
+	/** Told before a listener of the wheel is taken from a window. */
+	private static volatile Consumer<StackWindow> removes;
 
 	static class QuietCanvas extends ij.gui.ImageCanvas {
 		QuietCanvas() {
@@ -622,6 +646,112 @@ public class FailedStepTest {
 			wheel(1);
 			assertEmpty(when, imp);
 			again();
+		}
+	}
+
+	/** The same over a single file open as a virtual stack, which keeps its picture and says why: slice, picture, exceptions and message are what they are without a tool. */
+	@Test
+	public void theWheelOverASingleFileTellsWithAToolOfFijis() throws Exception {
+		StringBuilder found = new StringBuilder(), expected = new StringBuilder();
+		for (String kind : new String[] { "a TIFF", "a Zarr" }) {
+			String without = null;
+			for (String when : new String[] { "no tool", "a tool", "a tool, a save", "a save, a tool" }) {
+				boolean tiff = kind.equals("a TIFF");
+				File dir = tmp.newFolder((kind + when).replaceAll("[^a-zA-Z]", "")), f = new File(dir, tiff ? "one.tif" : "one.zarr");
+				if (tiff) TiffFixture.write(f, W, H, 40, 1, true);
+				else {
+					ZarrFixture.writeV2Zstd(f, new long[] { 40, H, W }, new long[] { 4, H, W }, "{\"_ARRAY_DIMENSIONS\": [\"z\", \"y\", \"x\"]}");
+					damage(new File(f, "5/0/0")); // (slices 21 to 24)
+				}
+				ImagePlus imp = open(f);
+				if (!tiff) ((ParallelVirtualStack) imp.getStack()).setMaxBlockPlanes(4);
+				show(imp);
+				window.addMouseWheelListener(window);
+				for (String then : when.split(", ")) {
+					if (then.equals("a tool")) AbstractTool.start(window, A_TOOL);
+					else if (then.equals("a save")) Background.save(imp, "test", () -> {}).join(30000);
+				}
+				drag('z', tiff ? 16 : 20); // (the first 16 planes are read together)
+				if (tiff) assertTrue(f.delete());
+				short[] before = ((short[]) imp.getProcessor().getPixels()).clone();
+				said.reset();
+				ended.clear();
+				StringBuilder is = new StringBuilder();
+				for (int k = 0; k < 2; k++) {
+					wheel(1);
+					boolean same = java.util.Arrays.equals(before, (short[]) imp.getProcessor().getPixels());
+					is.append("slice ").append(imp.getCurrentSlice()).append(same ? " with the picture of the first" : " with another picture").append(", messages: ").append(messages()).append("; ");
+				}
+				is.append((ended + " " + said).replace(dir.getPath(), "")).append('\n'); // (a Zarr's errors name the chunk's file)
+				if (without == null) {
+					without = is.toString();
+					assertTrue(kind + ": " + without, without.matches("(?s)slice \\d+ with the picture of the first, messages: 1; slice \\d+ with the picture of the first, messages: 1; .*") && without.contains(TELLS));
+				}
+				found.append(kind).append(", ").append(when).append(": ").append(is);
+				expected.append(kind).append(", ").append(when).append(": ").append(without);
+				again();
+			}
+		}
+		assertEquals(expected.toString(), found.toString());
+	}
+
+	/** Where ImageJ's window is in the list twice, by itself or by a tool, ours is too: VIB's window counts on it, and would move at every second turn only. */
+	@Test
+	public void aWindowThatIsListedTwiceMovesAsBefore() throws Exception {
+		File f = tiff("twice.tif");
+		StringBuilder found = new StringBuilder(), expected = new StringBuilder();
+		for (String when : new String[] { "as it is", "a save", "a tool", "a tool, a save", "a save, a tool", "a tool, a tool, a save" }) {
+			ImagePlus imp = HeldOpening.today(f.getPath());
+			window = windowOf(imp, EverySecondWindow.class);
+			slider = (Thread) field(StackWindow.class, "thread").get(window);
+			for (int k = 0; k < 2; k++) window.addMouseWheelListener(window);
+			for (String then : when.split(", ")) {
+				if (then.equals("a tool")) AbstractTool.start(window, A_TOOL);
+				else if (then.equals("a save")) Background.save(imp, "test", () -> {}).join(30000);
+			}
+			found.append(when).append(':');
+			for (int k = 0; k < 4; k++) {
+				wheel(1);
+				found.append(' ').append(imp.getCurrentSlice());
+			}
+			found.append('\n');
+			expected.append(when).append(": 2 3 4 5\n");
+			again();
+		}
+		assertEquals(expected.toString(), found.toString());
+	}
+
+	/** A tool that starts on a thread of its own must not find the list half changed: each change is made with the window's lock, and without the image's, which comes before that. */
+	@Test
+	public void theListenersChangeWithTheWindowsLockAlone() throws Exception {
+		List<String> locks = new CopyOnWriteArrayList<String>();
+		removes = w -> locks.add(Thread.holdsLock(w) + " " + Thread.holdsLock(w.getImagePlus()));
+		for (boolean read : new boolean[] { false, true }) {
+			locks.clear();
+			if (read) {
+				HeldOpening o = new HeldOpening(tiff("locks.tif").getPath(), null, i -> {
+					try {
+						show(i);
+						window.addMouseWheelListener(window);
+					}
+					catch (Exception e) {
+						throw new RuntimeException(e);
+					}
+				});
+				o.go();
+				HeldOpening.settle();
+			}
+			else {
+				ImagePlus imp = HeldOpening.made(10, W, H);
+				show(imp);
+				window.addMouseWheelListener(window);
+				Background.save(imp, "test", () -> {}).join(30000);
+			}
+			assertEquals(read ? "an image shown while it is read" : "a save", java.util.Collections.singletonList("true false"), locks);
+			if (!read) {
+				again();
+				removes = w -> locks.add(Thread.holdsLock(w) + " " + Thread.holdsLock(w.getImagePlus()));
+			}
 		}
 	}
 
