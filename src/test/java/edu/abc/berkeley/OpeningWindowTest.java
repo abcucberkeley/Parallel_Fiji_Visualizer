@@ -1688,7 +1688,10 @@ public class OpeningWindowTest {
 			}
 			else if (list != null) {
 				Component rows = (Component) FailedStepTest.field(TextPanel.class, "tc").get(list);
-				check(what + ", its rows are drawn", true, FailedStepTest.until(() -> rowHeight(others[0]) > 0));
+				// (ImageJ knows the rows' height once it has drawn them, and a Windows service, as which a build may run,
+				// has no desktop that would ever ask for that)
+				EventQueue.invokeAndWait(() -> rows.paint(rows.getGraphics()));
+				check(what + ", its rows are drawn", true, rowHeight(others[0]) > 0);
 				for (int k = 0; k < 2; k++) click(rows, 10, rowHeight(others[0]) * 2 + 3); // (below the headings and the first)
 			}
 			else if (way.contains("button")) {
