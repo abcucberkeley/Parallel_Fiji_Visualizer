@@ -291,6 +291,7 @@ public class PRT {
 			if(cm != null) pVStack.setColorModel(cm);
 			stack = pVStack;
 			imp = FolderPrefetch.newImage(f.getName(), pVStack);
+			pVStack.isShownBy(imp);
 		}
 
 		if(fi != null) {

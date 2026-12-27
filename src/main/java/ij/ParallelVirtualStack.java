@@ -1005,9 +1005,9 @@ public class ParallelVirtualStack extends VirtualStack {
 		}
 	}
 
-	/** After slice n could not be read, because of e: tells the user, if it was for a step of the window's or a window may be left with another's picture (see FailedStep). */
-	public void tellFailedStep(int n, Throwable e) {
-		if (hasImage()) failedStep.tell(this, n, folder != null ? folder.title : tiff != null ? tiff.title : zarr.title, e);
+	/** The image that the plugin has made of this stack (see FailedStep). */
+	public void isShownBy(ImagePlus imp) {
+		failedStep.isShownBy(imp);
 	}
 
 	/** Adds an image to the end of the stack. The argument 
@@ -1101,6 +1101,16 @@ public class ParallelVirtualStack extends VirtualStack {
 		were 1<=n<=nslices. */
 	@Override
 	public void setPixels(Object pixels, int n) {
+		left = Thread.currentThread().getId() << 32 | n;
+	}
+
+	/** The slice that this thread's ImageJ has just left for another one, for which it tells its pixels to the stack (0: not known), and the thread. */
+	private volatile long left;
+
+	/** See FailedStep. */
+	public int leftSlice() {
+		long l = left;
+		return l >>> 32 == (Thread.currentThread().getId() & 0xffffffffL) ? (int) l : 0;
 	}
 
    /** Returns an ImageProcessor for the specified slice,
@@ -1142,9 +1152,7 @@ public class ParallelVirtualStack extends VirtualStack {
 			}
 		}
 		catch (RuntimeException | OutOfMemoryError e) {
-			if (folder != null && e instanceof RuntimeException) return failedPlane(slice, n, (RuntimeException) e);
-			tellFailedStep(slice, e);
-			throw e;
+			return failed(slice, e);
 		}
 		ColorModel own = folder != null ? folder.colors(n-1) : null;
 		ImageProcessor ip = processor(pixels, own != null ? own : getColorModel(), after);
@@ -1174,22 +1182,20 @@ public class ParallelVirtualStack extends VirtualStack {
 		return folder != null;
 	}
 
-	/** Plane n (1-based) of a folder, which could not be read because of e: an empty one for a step of the window's; who else asked gets e. */
-	public ImageProcessor failed(int n, RuntimeException e) {
-		return failedPlane(n, planeOf(n), e);
-	}
-
-	private ImageProcessor failedPlane(int n, int plane, RuntimeException e) {
-		String name = folder.fileName(plane - 1);
-		if (!failedStep.tellOfOne(n, name, e)) {
-			failedStep.left(this, n, name, e);
-			throw FailedStep.toCaller(name, e);
+	/** Slice n, which could not be read because of e: an empty plane for a step of the window's; who else asked gets e, and the image that was to show it the empty plane (see FailedStep). */
+	public ImageProcessor failed(int n, Throwable e) {
+		if (n >= 1 && n <= nSlices) {
+			String name = folder != null ? folder.fileName(planeOf(n) - 1) : tiff != null ? tiff.title : zarr.title;
+			ImageProcessor empty = failedStep.instead(this, n, name, e, () -> unread(folder != null ? name : "slice " + n + " of " + name));
+			if (empty != null) return empty;
+			if (e instanceof RuntimeException) e = failedStep.toCaller(name, (RuntimeException) e);
 		}
-		return unread(name);
+		if (e instanceof Error) throw (Error) e;
+		throw (RuntimeException) e;
 	}
 
 	/**
-	 * What the window shows of a folder's plane that cannot be read, as
+	 * What the window shows of a plane that cannot be read, as
 	 * ImageJ's virtual stack does: an empty plane that says so. An exception
 	 * would end the slider's thread, and hide the folder's other files.
 	 */
@@ -1240,6 +1246,7 @@ public class ParallelVirtualStack extends VirtualStack {
 
 	@Override
 	public int getSize() {
+		if (failedStep != null && failedStep.hasEmpty()) failedStep.asked(this);
 		return nSlices;
 	}
 
@@ -1275,6 +1282,7 @@ public class ParallelVirtualStack extends VirtualStack {
 	/** Always return true. */
 	@Override
 	public boolean isVirtual() {
+		if (failedStep.hasEmpty()) failedStep.asked(this);
 		return true;
 	}
 

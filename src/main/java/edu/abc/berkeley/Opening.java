@@ -375,6 +375,7 @@ final class Opening implements ProgressEstimator.Follower {
 			early.setColorModel(stack.getColorModel());
 			early.setClaimed(false);
 			early.liftMaxBlockPlanes();
+			early.isShownBy(imp);
 			state = State.VIRTUAL;
 			// (those that have arrived fill the heap: the virtual stack would have no room for its planes)
 			if (inTurn)
@@ -396,7 +397,7 @@ final class Opening implements ProgressEstimator.Follower {
 				// (closed while a command works on it: this stack goes on for that)
 				if (imp.getWindow() != null && imp.getWindow().isClosed()) return;
 				try {
-					ProgressEstimator.quietly(() -> early.getPixels(imp.getCurrentSlice())); // (see FailedStep.left)
+					ProgressEstimator.quietly(() -> early.getPixels(imp.getCurrentSlice())); // (see FailedStep)
 				}
 				catch (RuntimeException | OutOfMemoryError e) {
 					// (setStack would fail. This stack goes on, as it reads from the virtual one,
@@ -442,7 +443,7 @@ final class Opening implements ProgressEstimator.Follower {
 		return new RuntimeException(Macro.MACRO_CANCELED);
 	}
 
-	static boolean isCancelled(RuntimeException e) {
+	static boolean isCancelled(Throwable e) {
 		return Macro.MACRO_CANCELED.equals(e.getMessage());
 	}
 
@@ -531,11 +532,7 @@ final class Opening implements ProgressEstimator.Follower {
 			}
 		}
 		catch (RuntimeException | OutOfMemoryError e) {
-			if (alone) {
-				// (of a folder's file, the stack tells: see failed)
-				if (e instanceof OutOfMemoryError || !source.isFolder()) source.tellFailedStep(n, e);
-				throw e;
-			}
+			if (alone) throw e; // (the stack tells: see failed)
 			return awaitWhole(leaves) ? plane(n, leaves) : null;
 		}
 		synchronized (this) {
@@ -553,14 +550,15 @@ final class Opening implements ProgressEstimator.Follower {
 	}
 
 	/**
-	 * Plane n, which could not be read because of e: once a folder's image is
-	 * virtual, what the folder's virtual stack gives in its place, until the image has that
+	 * Plane n, which could not be read because of e: once the image is
+	 * virtual, what its virtual stack gives in its place, until the image has that
 	 * for its stack; else e is thrown.
 	 */
-	private ImageProcessor failed(int n, RuntimeException e) {
-		ParallelVirtualStack source = virtualFolder();
-		if (source == null || isCancelled(e)) throw e;
-		return source.failed(n, e);
+	private ImageProcessor failed(int n, Throwable e) {
+		ParallelVirtualStack source = virtual();
+		if (source != null && !isCancelled(e)) return source.failed(n, e);
+		if (e instanceof Error) throw (Error) e;
+		throw (RuntimeException) e;
 	}
 
 	/** The stack that an image's planes are read from: its own, or while it is read, and until it has that for its own, the virtual one behind it. */
@@ -572,9 +570,9 @@ final class Opening implements ProgressEstimator.Follower {
 		}
 	}
 
-	/** The virtual stack that a folder's image has become, or null. */
-	private synchronized ParallelVirtualStack virtualFolder() {
-		return state == State.VIRTUAL && early.isFolder() ? early : null;
+	/** The virtual stack that the image has become, or null. */
+	private synchronized ParallelVirtualStack virtual() {
+		return state == State.VIRTUAL ? early : null;
 	}
 
 	/**
@@ -610,9 +608,9 @@ final class Opening implements ProgressEstimator.Follower {
 			if (reads(imp)) throw e;
 			return true;
 		}
-		catch (RuntimeException e) {
+		catch (RuntimeException | OutOfMemoryError e) {
 			// (the step comes to it all the same, and shows an empty one)
-			if (isCancelled(e) || virtualFolder() == null) throw e;
+			if (isCancelled(e) || virtual() == null) throw e;
 			return true;
 		}
 	}
@@ -729,7 +727,7 @@ final class Opening implements ProgressEstimator.Follower {
 			try {
 				return o.plane(n);
 			}
-			catch (RuntimeException e) {
+			catch (RuntimeException | OutOfMemoryError e) {
 				return o.failed(n, e).getPixels();
 			}
 		}
@@ -756,7 +754,7 @@ final class Opening implements ProgressEstimator.Follower {
 			try {
 				return with(n, n, () -> super.getProcessor(n));
 			}
-			catch (RuntimeException e) {
+			catch (RuntimeException | OutOfMemoryError e) {
 				if (o == null) throw e;
 				return o.failed(n, e);
 			}
@@ -903,8 +901,10 @@ final class Opening implements ProgressEstimator.Follower {
 
 	/** new CompositeImage(imp, mode), numbered in turn; of a file dropped with others one that can be drawn ahead. */
 	static ImagePlus composite(ImagePlus imp, int mode) {
-		return FolderPrefetch.newImage(() -> imp instanceof Image ? new Composite(imp, mode)
+		ImagePlus made = FolderPrefetch.newImage(() -> imp instanceof Image ? new Composite(imp, mode)
 			: mode == IJ.COMPOSITE && FolderPrefetch.opensDropped() ? new DrawnComposite(imp, mode) : new CompositeImage(imp, mode));
+		if (!(imp instanceof Image) && imp.getStack() instanceof ParallelVirtualStack) ((ParallelVirtualStack) imp.getStack()).isShownBy(made);
+		return made;
 	}
 
 	private static final class Image extends ImagePlus implements Shown {

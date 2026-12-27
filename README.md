@@ -169,9 +169,10 @@ To give it back, close the images and click the status bar of ImageJ's window.
 Virtual stacks are ordinary ImageJ images: you can measure, project, duplicate
 and save them. What to take care with is under "Virtual stacks" below. If a TIFF
 that ImageJ saved is replaced by one of another size or type while it is open as
-a virtual stack, open it again. If the slider or the mouse wheel comes to a plane that can no
-longer be read, a message says why. Of a single TIFF or Zarr the window can then
-still show the plane before: do not measure in it.
+a virtual stack, open it again. If the window comes to a slice that can no
+longer be read, it shows an empty slice that says so, and a message says why: do
+not measure in it. Go to another slice and back to read it again. A macro or
+script that goes to such a slice stops with an error.
 
 Large planes (131,072 pixels or more, such as 512 × 256) of 8, 16 and 32 bits
 are drawn with every core, pixel for pixel as ImageJ draws them, which makes
@@ -215,10 +216,12 @@ you come to them.
   for data. What reads the slice from the files (a projection over the folder, a
   save, a macro or script that goes to it) stops with an error instead. A macro
   that runs beside another one, calls another macro or uses `doCommand` can go on
-  all the same: look into the Log. After a macro stopped at such a file, or
-  another window or plugin took the image to it (the side views of Orthogonal
-  Views, the list of an overlay), its window can still show the slice before under
-  the file's name, until you step to another slice and back: a message says so.
+  all the same: look into the Log. All this holds for the slices of a single TIFF
+  or Zarr too.
+- An image that another plugin or a script makes of the opened one, and does not
+  show (such as `new CompositeImage(imp)`), can keep the slice before when it
+  comes to a slice that cannot be read. The first step there gives an error, a
+  second one to the same slice none.
 - If the first file cannot be read, the folder does not open. A TIFF that is empty
   or was cut short, or a Zarr without valid metadata, can keep the folder from
   opening wherever it is: move it away. Two such TIFFs can also show wrong data

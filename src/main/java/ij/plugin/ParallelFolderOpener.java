@@ -924,6 +924,7 @@ public class ParallelFolderOpener implements PlugIn {
 			imp2.setDimensions(planes.channels, planes.depth, planes.frames);
 			imp2.setOpenAsHyperStack(true);
 		}
+		if (stack instanceof ParallelVirtualStack) ((ParallelVirtualStack)stack).isShownBy(imp2);
 		return imp2;
 	}
 

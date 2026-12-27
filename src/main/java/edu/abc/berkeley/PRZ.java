@@ -127,6 +127,7 @@ public class PRZ {
 		else {
 			ParallelVirtualStack pVStack = new ParallelVirtualStack(zarr, x0, y0, z0, (int)w, (int)h, (int)d);
 			imp = FolderPrefetch.newImage(zarr.title, pVStack);
+			pVStack.isShownBy(imp);
 			if(c > 1 || t > 1) {
 				imp.setDimensions((int)c, (int)d, (int)t);
 				imp.setOpenAsHyperStack(true);

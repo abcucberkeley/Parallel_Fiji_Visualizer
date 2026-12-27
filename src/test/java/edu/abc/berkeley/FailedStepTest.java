@@ -55,17 +55,19 @@ import ij.gui.StackWindow;
 import ij.macro.Interpreter;
 import ij.plugin.Duplicator;
 import ij.plugin.ZProjector;
+import ij.process.ImageProcessor;
 
 /**
  * A virtual stack one of whose planes cannot be read, stepped through in
- * ImageJ's window: where the slider or the wheel asked for it, one message says
- * why; the exception goes on, to them and to whoever computes on the planes or
- * saves them, who gets no message of ours. The window is ImageJ's own class,
+ * ImageJ's window: where the slider, the wheel or a key asked for it, the window shows an empty
+ * one, and one message says why; a macro, a script and whoever computes on the planes or
+ * saves them gets the exception, and no image is left with another slice's pixels. The window is ImageJ's own class,
  * made without its constructor, which needs a display; its thread, sliders,
  * wheel and keys run ImageJ's code.
  */
 public class FailedStepTest {
-	private static final String FORCE_VIRTUAL = "pfv.forceVirtual", TELLS = "\n \nThe window may still show the plane before, under the new slice number: do not measure in it.\n";
+	private static final String FORCE_VIRTUAL = "pfv.forceVirtual", TELLS = "\n \nThe window shows an empty plane in its place: do not measure in it."
+		+ "\nThe Log lists what else cannot be read. Go to another slice and back to read this one again.", STAYS = "The window may still show the plane before";
 	private static final int W = 16, H = 12;
 
 	@Rule
@@ -238,12 +240,13 @@ public class FailedStepTest {
 	private static volatile Consumer<StackWindow> removes;
 
 	static class QuietCanvas extends ij.gui.ImageCanvas {
+		volatile int drawn;
 		QuietCanvas() {
 			super(null);
 		}
 		@Override public void repaint() {}
 		@Override public void repaint(int x, int y, int w, int h) {}
-		@Override public void setImageUpdated() {}
+		@Override public void setImageUpdated() { drawn++; }
 		@Override public boolean cursorOverImage() { return false; }
 	}
 
@@ -389,13 +392,26 @@ public class FailedStepTest {
 
 	// --- The slider and the wheel tell ---
 
-	private void assertTold(String what, int messages, String text, int exceptions) {
+	/** So many messages, of which one has the text, and an empty plane in the window's image; none of the steps so far ended in an exception. */
+	private void assertTold(String what, int messages, String text) {
 		assertEquals(what + ", messages: " + said, messages, messages());
-		// (only the thread of ImageJ's slider ends with the exception)
-		String then = window.getImagePlus() instanceof Opening.Shown ? "The slider still goes to other planes. If they fail too, open the file again."
-			: "Its slider may not move the image any more. Open the file again.";
-		assertTrue(what + ": " + said, said.toString().contains(text + TELLS + then));
-		assertEquals(what + ", exceptions: " + ended, exceptions, ended.size());
+		assertTrue(what + ": " + said, said.toString().contains(text + TELLS));
+		assertFalse(what + ": " + said, said.toString().contains(STAYS));
+		assertEquals(what + ", exceptions: " + ended, 0, ended.size());
+		assertTrue(what + ", another picture at slice " + window.getImagePlus().getCurrentSlice(), isEmpty(window.getImagePlus().getProcessor()));
+		assertTrue(what + ": the slider's thread has ended", slider.isAlive());
+	}
+
+	/** (Left of the text, which reaches the last row's other pixels with some systems' fonts; the files of these tests have no 0 there.) */
+	private static boolean isEmpty(ImageProcessor ip) {
+		return ip.get(0, H - 1) == 0;
+	}
+
+	/** What a plugin gets that reads slice n. */
+	private static String fails(ImagePlus imp, int n) {
+		String m = error(imp, n);
+		assertTrue("slice " + n + " can be read", m != null);
+		return m;
 	}
 
 	@Test
@@ -409,11 +425,13 @@ public class FailedStepTest {
 		assertTrue(f.delete());
 		drag('z', 20);
 		String gone = "stack.tif cannot be read any more: since it was opened it was moved, renamed or deleted, or its disk cannot be reached";
-		assertTold("the slider", 1, gone, 1);
-		assertEquals("the exception goes on as it is", gone, ended.get(0).getMessage());
-		assertFalse("(ImageJ's thread ends as before)", slider.isAlive());
+		assertTold("the slider", 1, gone);
+		assertEquals("who reads it gets the exception as it is", gone, fails(window.getImagePlus(), 20));
 		for (int k = 0; k < 3; k++) wheel(1);
-		assertTold("the wheel afterwards", 1, gone, 4);
+		assertTold("the wheel afterwards", 1, gone);
+		assertEquals(23, window.getImagePlus().getCurrentSlice());
+		drag('z', 16);
+		assertArrayEquals("back at one that is held", TiffFixture.plane(W, H, 15, 0), (short[]) window.getImagePlus().getProcessor().getPixels());
 	}
 
 	@Test
@@ -430,11 +448,11 @@ public class FailedStepTest {
 		assertEquals("the same cause: " + said, 1, messages());
 		assertTrue(f.delete());
 		wheel(1);
-		assertTold("another cause", 2, "or its disk cannot be reached", 3);
-		assertTrue("the slider's thread has ended", slider.isAlive());
+		assertTold("another cause", 2, "or its disk cannot be reached");
 		Files.write(f.toPath(), whole);
 		wheel(1);
-		assertTold("the file is back", 2, "or its disk cannot be reached", 3);
+		assertEquals("the file is back: " + said, 2, messages());
+		assertArrayEquals(TiffFixture.plane(W, H, 19, 0), (short[]) window.getImagePlus().getProcessor().getPixels());
 	}
 
 	/** The error of a damaged TIFF names no file: the message does. */
@@ -443,7 +461,7 @@ public class FailedStepTest {
 		File f = damagedTiff("named.tif");
 		show(open(f));
 		drag('z', 20);
-		assertTold("damaged", 1, "named.tif: " + ended.get(0).getMessage(), 1);
+		assertTold("damaged", 1, "Slice 20: named.tif: " + fails(window.getImagePlus(), 20));
 		assertTrue(said.toString(), said.toString().contains("damaged?"));
 	}
 
@@ -458,14 +476,16 @@ public class FailedStepTest {
 		drag('z', 3);
 		assertEquals(said.toString(), 0, messages());
 		drag('t', 2);
-		assertTold("t to 2", 1, ended.get(0).getMessage(), 1);
+		String first = fails(imp, imp.getCurrentSlice());
+		assertTold("t to 2", 1, first);
 		assertTrue(said.toString(), said.toString().contains("hyper.zarr") && said.toString().contains("Reading the Zarr failed: "));
-		// Another window's thread on the same stack, and the other chunk
+		// Another window's thread on the same stack, and the other chunk. (The first's goes on: it would keep the image for all later tests)
+		end(window);
 		show(imp);
 		imp.setPosition(1, 5, 1);
 		drag('t', 3);
-		assertTold("t to 3", 1, ended.get(0).getMessage(), 2);
-		assertFalse("the same chunk", ended.get(0).getMessage().equals(ended.get(1).getMessage()));
+		assertTold("t to 3", 1, first);
+		assertFalse("the same chunk", first.equals(fails(imp, imp.getCurrentSlice())));
 	}
 
 	/** Of a folder the window goes on: an empty plane that names the file, a message once for a cause, and a line in the Log for each file. */
@@ -481,9 +501,8 @@ public class FailedStepTest {
 		Object good = imp.getProcessor().getPixels();
 		assertEquals(said.toString(), 0, messages());
 		String gone = " cannot be read any more: since it was opened it was moved, renamed or deleted, or its disk cannot be reached";
-		String tells = "\n \nThe window shows an empty plane in its place: do not measure in it.\nThe Log lists other files of which this is so. The rest of the folder can be shown.";
 		drag('z', 21);
-		assertTrue(said.toString(), said.toString().contains("f20.tif" + gone + tells));
+		assertTrue(said.toString(), said.toString().contains("f20.tif" + gone + TELLS));
 		assertEquals(21, imp.getCurrentSlice());
 		short[] empty = (short[]) imp.getProcessor().getPixels();
 		assertFalse("the plane before", java.util.Arrays.equals((short[]) good, empty));
@@ -649,7 +668,7 @@ public class FailedStepTest {
 		}
 	}
 
-	/** The same over a single file open as a virtual stack, which keeps its picture and says why: slice, picture, exceptions and message are what they are without a tool. */
+	/** The same over a single file open as a virtual stack: slice, picture, exceptions and message are what they are without a tool. */
 	@Test
 	public void theWheelOverASingleFileTellsWithAToolOfFijis() throws Exception {
 		StringBuilder found = new StringBuilder(), expected = new StringBuilder();
@@ -680,12 +699,12 @@ public class FailedStepTest {
 				for (int k = 0; k < 2; k++) {
 					wheel(1);
 					boolean same = java.util.Arrays.equals(before, (short[]) imp.getProcessor().getPixels());
-					is.append("slice ").append(imp.getCurrentSlice()).append(same ? " with the picture of the first" : " with another picture").append(", messages: ").append(messages()).append("; ");
+					is.append("slice ").append(imp.getCurrentSlice()).append(same ? " with the picture before" : isEmpty(imp.getProcessor()) ? " empty" : " with another picture").append(", messages: ").append(messages()).append("; ");
 				}
 				is.append((ended + " " + said).replace(dir.getPath(), "")).append('\n'); // (a Zarr's errors name the chunk's file)
 				if (without == null) {
 					without = is.toString();
-					assertTrue(kind + ": " + without, without.matches("(?s)slice \\d+ with the picture of the first, messages: 1; slice \\d+ with the picture of the first, messages: 1; .*") && without.contains(TELLS));
+					assertTrue(kind + ": " + without, without.matches("(?s)slice \\d+ empty, messages: 1; slice \\d+ empty, messages: 1; .*") && without.contains(TELLS));
 				}
 				found.append(kind).append(", ").append(when).append(": ").append(is);
 				expected.append(kind).append(", ").append(when).append(": ").append(without);
@@ -1173,7 +1192,7 @@ public class FailedStepTest {
 		assertTrue("brightest " + most, most > 70000);
 	}
 
-	/** Without memory for a folder's plane the window gets no empty one: the file is not damaged. */
+	/** Without memory for a folder's plane the window gets an empty one too, and the message names that and not a damaged file. */
 	@Test
 	public void aFoldersPlaneWithoutMemory() throws Exception {
 		ImagePlus imp = withoutTheTwentyFirst("memory");
@@ -1189,9 +1208,11 @@ public class FailedStepTest {
 		finally {
 			HeapFit.allocatedForTests = null;
 		}
-		assertEquals(ended.toString(), 1, ended.size());
-		assertTrue(ended.toString(), ended.get(0) instanceof OutOfMemoryError);
-		assertTrue(said.toString(), said.toString().contains("Not enough memory to read the plane"));
+		assertTold("no memory", 1, "");
+		assertTrue(said.toString(), said.toString().contains("Slice 35: f34.tif: Not enough memory to read the plane: "));
+		drag('z', 34);
+		drag('z', 35);
+		assertFalse("read again", isEmpty(imp.getProcessor()));
 	}
 
 	/** The channel that the step does not ask for first cannot be read: CompositeImage asks for it. */
@@ -1206,8 +1227,11 @@ public class FailedStepTest {
 		drag('z', 4);
 		assertEquals(said.toString(), 0, messages());
 		drag('z', 6);
-		assertTold("z to 6", 1, ended.get(0).getMessage(), 1);
-		assertTrue("not from the composite", java.util.Arrays.stream(ended.get(0).getStackTrace()).anyMatch(e -> e.getClassName().equals("ij.CompositeImage")));
+		assertEquals(said.toString(), 1, messages());
+		assertTrue(said.toString(), said.toString().contains("Slice 12: " + fails(imp, 12) + TELLS));
+		assertEquals(ended.toString(), 0, ended.size());
+		assertArrayEquals("the channel that is there", (short[]) imp.getStack().getPixels(11), (short[]) imp.getProcessor(1).getPixels());
+		assertTrue("the lost one", isEmpty(imp.getProcessor(2)));
 		assertTrue(said.toString(), said.toString().contains("composite.zarr"));
 	}
 
@@ -1225,8 +1249,14 @@ public class FailedStepTest {
 		show(new ImagePlus("full", s));
 		full[0] = true;
 		drag('z', 60);
-		assertTold("no memory", 1, "memory.zarr: Not enough memory to read the plane: Java heap space", 1);
-		assertTrue(String.valueOf(ended.get(0)), ended.get(0) instanceof OutOfMemoryError);
+		assertTold("no memory", 1, "Slice 60: memory.zarr: Not enough memory to read the plane: Java heap space");
+		try {
+			s.getProcessor(60);
+			fail("a plugin gets the error");
+		}
+		catch (OutOfMemoryError e) {
+			assertEquals("Java heap space", e.getMessage());
+		}
 	}
 
 	// --- An image that was shown while it was read (see Opening) ---
@@ -1280,21 +1310,21 @@ public class FailedStepTest {
 			window.showSlice(21);
 			return null;
 		});
+		assertEquals(21, imp.getCurrentSlice());
+		assertTrue("another slice's picture", isEmpty(imp.getProcessor()));
 		imp.setSlice(16);
-		key(imp, true);
 		assertFails("Duplicate", "turned.tif has changed", () -> new Duplicator().run(imp));
 		assertEquals("told as a step of the window's: " + said, 0, messages());
-		ended.clear();
+		key(imp, true);
+		assertTold("the key", 1, "open it again");
 		wheel(1);
-		assertEquals("the wheel: " + said, 1, messages());
+		assertTold("the wheel", 1, "open it again");
 		assertTrue(said.toString(), said.toString().contains("turned.tif has changed since it was opened"));
 		drag('z', 30);
-		assertEquals("the slider, the same cause: " + said, 1, messages());
-		assertEquals("exceptions: " + ended, 2, ended.size());
-		assertTrue("the slider's thread goes on", slider.isAlive());
+		assertTold("the slider, the same cause", 1, "open it again");
 		assertTrue(f.delete());
 		wheel(1);
-		assertTold("another cause", 2, "or its disk cannot be reached", 3);
+		assertTold("another cause", 2, "or its disk cannot be reached");
 
 		again();
 		f = tiff("turned2.tif");
@@ -1302,9 +1332,9 @@ public class FailedStepTest {
 		drag('z', 16);
 		assertTrue(f.delete());
 		drag('z', 20);
-		assertTold("the slider first", 1, "or its disk cannot be reached", 1);
+		assertTold("the slider first", 1, "or its disk cannot be reached");
 		wheel(1);
-		assertTold("the wheel afterwards", 1, "or its disk cannot be reached", 2);
+		assertTold("the wheel afterwards", 1, "or its disk cannot be reached");
 	}
 
 	/** The same of a composite. */
@@ -1323,7 +1353,7 @@ public class FailedStepTest {
 		assertEquals("told as a step of the window's: " + said, 0, messages());
 		imp.setPosition(1, 3, 1);
 		drag('t', 2);
-		assertTold("t to 2", 1, ended.get(0).getMessage(), 1);
+		assertTold("t to 2", 1, fails(imp, imp.getCurrentSlice()));
 	}
 
 	/** Steps that wait for a plane while the image is read, and the file is gone: nothing is told until it is certain, and then once. */
@@ -1344,12 +1374,12 @@ public class FailedStepTest {
 			assertEquals(by + ", while the image is read: " + said, 0, messages());
 			o.go();
 			if (script != null) assertTrue("the script gets the error", String.valueOf(HeldOpening.within(script, 5000)).contains("cannot be read any more"));
-			else assertTrue(by + ": the step has not ended", until(() -> ended.size() == 1));
+			else assertTrue(by + ": the step has not ended", until(() -> messages() == 1));
 			HeldOpening.settle();
 			assertEquals(by + ": " + said, script != null ? 0 : 1, messages());
 			if (script == null) {
 				wheel(9);
-				assertTold(by + ", then the wheel", 1, "or its disk cannot be reached", 2);
+				assertTold(by + ", then the wheel", 1, "or its disk cannot be reached");
 			}
 			again();
 		}
@@ -1374,17 +1404,18 @@ public class FailedStepTest {
 		assertTrue(f.delete());
 		assertTrue("not yet", ((Opening.Shown) o.imp).raw() instanceof Opening.Planes);
 		pull('z', 25);
-		assertTrue("the step has not ended", until(() -> ended.size() == 1));
+		assertTrue("the step has not ended", until(() -> isEmpty(o.imp.getProcessor())));
 		free.countDown();
 		settle();
-		assertTold("the slider", 1, "or its disk cannot be reached", 1);
-		assertEquals("told once: " + said, 2, said.toString().split("cannot be read any more", -1).length);
+		assertTold("the slider", 1, "or its disk cannot be reached");
+		assertEquals("told once, and a line in the Log: " + said, 2, said.toString().split("cannot be read any more", -1).length - 1);
 		assertTrue("not at a plane that cannot be read", ((Opening.Shown) o.imp).raw() instanceof Opening.Planes);
 		wheel(9);
-		assertTold("the wheel, the same cause", 1, "or its disk cannot be reached", 2);
+		assertTold("the wheel, the same cause", 1, "or its disk cannot be reached");
 		Files.write(f.toPath(), whole);
 		wheel(-1);
-		assertTold("the file is back", 1, "or its disk cannot be reached", 2);
+		assertEquals("the file is back: " + said, 1, messages());
+		assertFalse("not read again", isEmpty(o.imp.getProcessor()));
 		HeldOpening.settle();
 		assertTrue("virtual with the next plane that can be read", ((Opening.Shown) o.imp).raw() instanceof ParallelVirtualStack);
 	}
@@ -1403,7 +1434,15 @@ public class FailedStepTest {
 			o.imp.setSlice(20);
 			return null;
 		});
+		assertEquals(20, o.imp.getCurrentSlice());
+		assertTrue("another slice's picture", isEmpty(o.imp.getProcessor()));
+		assertFails("the step again", "or its disk cannot be reached", () -> {
+			o.imp.setSlice(20);
+			return null;
+		});
 		Files.write(f.toPath(), whole);
+		o.imp.setSlice(20);
+		assertArrayEquals("the file is back", TiffFixture.plane(W, H, 19, 0), (short[]) o.imp.getProcessor().getPixels());
 		o.imp.setSlice(21);
 		o.imp.setSlice(20);
 		assertTrue(((Opening.Shown) o.imp).raw() instanceof Opening.Planes);
@@ -1515,27 +1554,216 @@ public class FailedStepTest {
 		assertEquals(said.toString(), 1, messages());
 	}
 
-	/** ImageJ shows the error of a key's command itself, and so of the wheel's over a hyperstack. */
+	// --- No image is left with another slice's pixels ---
+
+	/** 40 slices as a virtual stack at slice 16, of which the 21st to 24th are lost once lose was called. */
+	private final class Losing {
+		final ImagePlus imp;
+		private final File lost;
+		private final boolean chunk;
+		private byte[] was;
+
+		Losing(String kind, String name) throws Exception {
+			chunk = kind.equals("a Zarr");
+			if (kind.equals("a folder")) {
+				File dir = tmp.newFolder(name);
+				for (int i = 0; i < 40; i++) TiffFixture.write(new File(dir, String.format("f%02d.tif", i)), W, H, 1, 1, true);
+				imp = ij.plugin.ParallelFolderOpener.open(dir.getPath(), "virtual", null);
+				lost = new File(dir, "f20.tif");
+			}
+			else if (chunk) {
+				File f = ZarrFixture.writeV2Zstd(new File(tmp.getRoot(), name + ".zarr"), new long[] { 40, H, W }, new long[] { 4, H, W }, "{\"_ARRAY_DIMENSIONS\": [\"z\", \"y\", \"x\"]}");
+				imp = open(f);
+				lost = new File(f, "5/0/0");
+			}
+			else imp = open(lost = tiff(name + ".tif"));
+			((ParallelVirtualStack) imp.getStack()).setReadAhead(false);
+			((ParallelVirtualStack) imp.getStack()).setMaxBlockPlanes(4);
+			imp.setSlice(16);
+		}
+
+		void lose() throws Exception {
+			was = Files.readAllBytes(lost.toPath());
+			if (chunk) damage(lost);
+			else assertTrue(lost.delete());
+		}
+
+		void back() throws Exception {
+			Files.write(lost.toPath(), was);
+		}
+	}
+
+	private static final String[] KINDS = { "a TIFF", "a Zarr", "a folder" };
+
+	/** ImageJ's setSlice reads nothing at the slice where the image is: who tries again after the error must not get the slice before in silence. */
 	@Test
-	public void theKeysGetTheError() throws Exception {
+	public void aScriptThatTriesAgainGetsTheErrorAgain() throws Exception {
+		for (String kind : KINDS) for (boolean shown : new boolean[] { true, false }) {
+			String what = kind + (shown ? "" : ", without a window");
+			Losing l = new Losing(kind, what.replaceAll("[^a-zA-Z]", ""));
+			ImagePlus imp = l.imp;
+			if (shown) show(imp);
+			imp.setSlice(16);
+			short[] held = (short[]) imp.getProcessor().getPixels(), copy = held.clone();
+			l.lose();
+			for (int k = 0; k < 3; k++) {
+				try {
+					imp.setSlice(21);
+					fail(what + ", time " + k + ": no error, and " + (isEmpty(imp.getProcessor()) ? "an empty slice" : "the pixels of another slice"));
+				}
+				catch (IllegalStateException e) {
+					// (a file that is gone)
+				}
+				catch (RuntimeException e) {
+					assertTrue(e.toString(), e.getMessage().contains("Reading the Zarr failed"));
+				}
+				// (nobody sees an image without a window: it stays where it was)
+				assertEquals(what, shown ? 21 : 16, imp.getCurrentSlice());
+				if (shown) assertTrue(what, isEmpty(imp.getProcessor()));
+				else assertArrayEquals(what, copy, (short[]) imp.getProcessor().getPixels());
+				assertArrayEquals(what + ", the array that a plugin may still have", copy, held);
+			}
+			l.back();
+			imp.setSlice(21);
+			assertEquals(what, 21, imp.getCurrentSlice());
+			assertArrayEquals(what + ", the file is back", (short[]) imp.getStack().getPixels(21), (short[]) imp.getProcessor().getPixels());
+			assertFalse(what, isEmpty(imp.getProcessor()));
+			if (shown) again();
+		}
+	}
+
+	/** The same where only a composite's other channel is lost. */
+	@Test
+	public void aCompositeThatIsAskedAgainFailsAgain() throws Exception {
+		File f = zarr("asked.zarr"), chunk = new File(f, "0/1/1/0/0");   // channel 2, z 5 to 8
+		byte[] was = Files.readAllBytes(chunk.toPath());
+		CompositeImage imp = new CompositeImage(open(f), IJ.COMPOSITE);
+		ParallelVirtualStack s = (ParallelVirtualStack) imp.getStack();
+		s.setMaxBlockPlanes(4);
+		show(imp);
+		imp.updateAndDraw();
+		damage(chunk);
+		for (int k = 0; k < 3; k++) {
+			assertFails("time " + k, "Reading the Zarr failed", () -> {
+				imp.setPosition(1, 6, 1);
+				return null;
+			});
+			assertEquals(11, imp.getCurrentSlice());
+			assertArrayEquals("the channel that is there", (short[]) s.getPixels(11), (short[]) imp.getProcessor(1).getPixels());
+			assertTrue("the lost one", isEmpty(imp.getProcessor(2)));
+		}
+		Files.write(chunk.toPath(), was);
+		imp.setPosition(1, 6, 1);
+		assertArrayEquals("the file is back", (short[]) s.getPixels(12), (short[]) imp.getProcessor(2).getPixels());
+	}
+
+	/** ImageJ takes back that it does not draw only after a step that succeeds. */
+	@Test
+	public void theWindowIsDrawnAfterAStepWithoutUpdate() throws Exception {
+		for (String kind : KINDS) {
+			Losing l = new Losing(kind, "noupdate" + kind.substring(2));
+			show(l.imp);
+			l.lose();
+			assertFails(kind, "", () -> {
+				l.imp.setSliceWithoutUpdate(21);
+				return null;
+			});
+			assertEquals(kind, false, field(ImagePlus.class, "noUpdateMode").get(l.imp));
+			assertTrue(kind, isEmpty(l.imp.getProcessor()));
+			l.back();
+			QuietCanvas canvas = (QuietCanvas) window.getCanvas();
+			int before = canvas.drawn;
+			wheel(5);
+			assertEquals(26, l.imp.getCurrentSlice());
+			assertTrue(kind + " is not drawn", canvas.drawn > before);
+			again();
+		}
+	}
+
+	/** What a step to another slice leaves as it is, one that fails does too; and Undo does not bring the slice before back. */
+	@Test
+	public void whatAFailedStepLeaves() throws Exception {
+		for (String kind : KINDS) {
+			Losing l = new Losing(kind, "leaves" + kind.substring(2));
+			ImagePlus imp = l.imp;
+			show(imp);
+			imp.setDisplayRange(100, 2345);
+			ij.gui.Roi roi = new ij.gui.Roi(1, 2, 3, 4);
+			ij.gui.Overlay overlay = new ij.gui.Overlay(roi);
+			set(ij.gui.ImageCanvas.class, window.getCanvas(), "imp", imp);
+			imp.setRoi(roi);
+			imp.setOverlay(overlay);
+			ImageProcessor ip = imp.getProcessor();
+			ip.snapshot();
+			imp.changes = false;
+			l.lose();
+			assertFails(kind, "", () -> {
+				imp.setSlice(21);
+				return null;
+			});
+			assertNull(kind + ", Undo", ip.getSnapshotPixels());
+			assertTrue(kind, isEmpty(ip));
+			assertSame(kind, ip, imp.getProcessor());
+			assertSame(kind, roi, imp.getRoi());
+			assertSame(kind, overlay, imp.getOverlay());
+			assertFalse(kind, imp.changes);
+			assertEquals(kind, "100.0 2345.0", imp.getDisplayRangeMin() + " " + imp.getDisplayRangeMax());
+			again();
+		}
+	}
+
+	/** ImageJ shows the error of a command that a macro runs and goes on: the macro must not measure. */
+	@Test
+	public void aMacrosCommandEndsItAtASingleFilesLostSlice() throws Exception {
+		File measured = new File(tmp.getRoot(), "measured.txt");
+		String then = " File.saveString(getPixel(0, " + (H - 1) + "), \"" + measured.getPath().replace('\\', '/') + "\");";
+		for (String kind : KINDS) {
+			Losing l = new Losing(kind, "commands" + kind.substring(2));
+			show(l.imp);
+			for (String step : new String[] { "run(\"Next Slice [>]\");", "setSlice(21);", "run(\"Set Slice...\", \"slice=21\");", "run(\"Z Project...\");" }) {
+				l.imp.setSlice(20);
+				l.lose();
+				for (int k = 0; k < 2; k++) { // (the second time, but for the first command, at the slice where the image is by then)
+					if (step.contains("Next")) l.imp.setSlice(20);
+					Thread macro = macro(l.imp, step + then);
+					macro.join(20000);
+					assertFalse(step, macro.isAlive());
+					assertFalse(kind + ", " + step + " went on, time " + k + ": " + said, measured.exists());
+				}
+				assertEquals(kind + ", " + step + ": " + said, 0, messages());
+				l.back();
+			}
+			Thread macro = macro(l.imp, "setSlice(21);" + then);
+			macro.join(20000);
+			assertEquals(kind + ", the file is back", "" + (((short[]) l.imp.getStack().getPixels(21))[W * (H - 1)] & 0xffff), new String(Files.readAllBytes(measured.toPath())).trim());
+			assertTrue(measured.delete());
+			again();
+		}
+	}
+
+	/** The keys go on as the slider does, and so does the wheel over a hyperstack, which runs their commands. */
+	@Test
+	public void theKeysTell() throws Exception {
 		File f = tiff("keys.tif");
 		ImagePlus imp = open(f);
 		show(imp);
 		drag('z', 16);
 		assertTrue(f.delete());
 		key(imp, true);
-		assertTrue("told nothing: " + said, said.toString().contains("IllegalStateException"));
-		assertEquals("told as a step of the window's: " + said, 0, messages());
+		assertTold("the key >", 1, "or its disk cannot be reached");
+		key(imp, true);
+		key(imp, false);
+		assertTold("on and back", 1, "or its disk cannot be reached");
+		assertEquals(17, imp.getCurrentSlice());
+		assertFalse(said.toString(), said.toString().contains("Exception"));
 
 		File z = zarr("keys.zarr");
 		damage(new File(z, "0/1/0/0/0"));
-		close();
-		listen();
-		said.reset();
+		again();
 		show(open(z));
 		wheel(1);
-		assertTrue("told nothing: " + said, said.toString().contains("Reading the Zarr failed"));
-		assertEquals("told as a step of the window's: " + said, 0, messages());
+		assertTold("the wheel", 1, fails(window.getImagePlus(), 2));
+		assertFalse(said.toString(), said.toString().contains("Exception"));
 	}
 
 	/** A macro that steps to the plane and measures it stops there. */
@@ -1561,6 +1789,7 @@ public class FailedStepTest {
 			settle();
 			assertTrue(step + " told nothing: " + said + ended, (said.toString() + ended).contains("macro.tif cannot be read any more"));
 			assertEquals(step + " told as a step of the window's: " + said, 0, messages());
+			assertTrue(step + ", another slice's picture at " + imp.getCurrentSlice(), imp.getCurrentSlice() > 16 && isEmpty(imp.getProcessor()));
 			close();
 			listen();
 		}
