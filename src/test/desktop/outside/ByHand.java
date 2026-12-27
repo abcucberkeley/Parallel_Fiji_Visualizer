@@ -1071,6 +1071,112 @@ final class ByHand {
 			return said;
 		});
 		quit("later");
+		tool("LOI Interpolator Tool", () -> fiji.ask("command", "LOI Interpolator Tool"));
+		// (in no menu: Stitching starts it so when it has shown its tiles)
+		tool("Roi Picker", () -> fiji.ask("plugin", "tools.RoiPicker"));
+	}
+
+	/** One of Fiji's two tools with a wheel of their own, which take the place of ImageJ's listener in every window: in a Fiji of its own, as such a tool stays until Fiji quits. */
+	private void tool(String name, Desk.Step starts) throws Exception {
+		Pictures p = new Pictures(260, 180, 1, 60, 1, 0);
+		File stack = tiff("stack.tif", STACK);
+		String box = "Show the first plane while the rest is read", none = "\\[(Save|Import Image Sequence|" + PFV + "\\] .*(cannot be read|The window shows an empty plane))|plane_0(39|49)\\.tif";
+		if (!start(name.replace(' ', '_'))) return;
+		window();
+		boolean[] early = { false };
+		step(name + ", the setting on", "first planes are shown at once, of small images too", null, () -> {
+			if (!has("Opening")) throw new Skipped("not in this jar");
+			fiji.ask("first planes from", "1");
+			early[0] = true;
+			return tick(box, true);
+		});
+		for (boolean after : new boolean[] { false, true }) step(name + (after ? ", then images" : " started over images"), "each turn of the wheel moves one slice, over an image that was saved" + (early[0] ? " and one shown while it is read" : ""), none, () -> {
+			StringBuilder found = new StringBuilder();
+			Fiji.Image saved = early[0] ? null : open(stack);
+			if (early[0]) {
+				tick(box, false);
+				saved = open(stack);
+				tick(box, true);
+			}
+			save(saved, file("tool_" + desk.jar + ".tif"));
+			Fiji.Image read = early[0] ? held(stack) : null;
+			boolean right;
+			try {
+				if (!after) starts.run();
+				started(name);
+				right = turns(saved, "saved", found);
+				if (read != null) {
+					right &= turns(read, "while it is read", found);
+					if (fiji.ask("reading", read.id).equals("false")) throw new Wrong("the image is still being read", "it is not");
+				}
+			}
+			finally { if (read != null) fiji.ask("go"); }
+			if (read != null) {
+				Fiji.until("the end of the read", 60, () -> fiji.ask("reading", read.id).equals("false") && !busy());
+				right &= turns(read, "once it is read", found);
+			}
+			if (!right) throw new Wrong("1 2 3 4 5, and back 4 3 2 1", found.toString());
+			return found.toString();
+		});
+		for (boolean damaged : new boolean[] { false, true }) step(name + ", the wheel to a " + (damaged ? "damaged file" : "file that is gone"), "an empty slice with the file's name, one message and one line in the Log; then the next slice, and back", none, () -> {
+			started(name);
+			int hole = damaged ? 50 : 40;
+			Fiji.Image i = holed(p, damaged);
+			slide(i, "z", hole - 6, 20, 10, null);
+			int at = again(i).position()[1];
+			if (at < hole - 11 || at >= hole) throw new Wrong("a slice shortly before " + hole + " by the slider", "slice " + at);
+			is(i, p, at, "" + at);
+			while (++at < hole) wheel(i, p, 1, at, "" + at, false);
+			quiet("before slice " + hole);
+			String said = wheel(i, p, 1, hole, "empty with a text", true);
+			wheel(i, p, 1, hole + 1, "" + (hole + 1), false);
+			wheel(i, p, -1, hole, "empty with a text", false);
+			lines(damaged ? "plane_049.tif" : "plane_039.tif", 1);
+			return said;
+		});
+		if (early[0]) step(name + ", the setting off", "a click on its box takes it back", null, () -> tick(box, false));
+		quit("with the " + name);
+	}
+
+	/** Whether the tool is the chosen one, which it stays: without it these steps would say nothing. (Its name can have its class's package before it.) */
+	private void started(String tool) throws Exception {
+		Fiji.until("the tool \"" + tool + "\"", 20, () -> fiji.ask("tool").endsWith(tool));
+		Thread.sleep(500);
+	}
+
+	/** The same as set, but for a box that is as it should be, which a step that failed can have left so. */
+	private String tick(String box, boolean on) throws Exception {
+		return fiji.ask("preference", "pfv.firstPlane").equals("true") == on ? "pfv.firstPlane is " + on : set(box, on);
+	}
+
+	/** Saves an image by the plugin's button. */
+	private void save(Fiji.Image i, File to) throws Exception {
+		delete(to);
+		show(i);
+		Rectangle c = fiji.place("canvas", i.id);
+		hand.click(c.x + 5, c.y - 6);  // (the user's choice of the current image; above the picture, where a click selects nothing)
+		press(PFV, "Save as Tiff");
+		choose("Save", to);
+		Fiji.until("the file", 60, () -> to.exists() && !busy());
+	}
+
+	/** Four single turns of the wheel and four back over a stack at its first slice; adds where each led to found, and says whether each moved one slice. */
+	private boolean turns(Fiji.Image i, String when, StringBuilder found) throws Exception {
+		show(i);
+		hand.moveTo(170, 250);
+		int[] at = { again(i).position()[1] };
+		StringBuilder all = new StringBuilder().append(at[0]);
+		for (int k = 0; k < 8; k++) {
+			int was = at[0], to = was + (k < 4 ? 1 : -1);
+			hand.wheel(k < 4 ? 1 : -1);
+			Fiji.came(3, () -> again(i).position()[1] == to);
+			Thread.sleep(300); // (one slice too far comes a moment later)
+			all.append(' ').append(at[0] = again(i).position()[1]);
+		}
+		found.append(found.length() > 0 ? "; " : "").append(when).append(": ").append(all);
+		if (!all.toString().equals("1 2 3 4 5 4 3 2 1")) return false;
+		shows(i, STACK);
+		return true;
 	}
 
 	/**
@@ -1147,9 +1253,24 @@ final class ByHand {
 	private String arrow(Fiji.Image i, Pictures p, int key, int slice, String plane, boolean message) throws Exception {
 		front(i);
 		hand.key(key);
+		return comes(i, p, slice, plane, message);
+	}
+
+	/** The same by a turn of the wheel. (No click on the image, where a tool of Fiji's would draw.) */
+	private String wheel(Fiji.Image i, Pictures p, int notches, int slice, String plane, boolean message) throws Exception {
+		focus("#" + i.id);
+		hand.moveTo(170, 250);
+		hand.wheel(notches);
+		return comes(i, p, slice, plane, message);
+	}
+
+	private String comes(Fiji.Image i, Pictures p, int slice, String plane, boolean message) throws Exception {
 		boolean told = Fiji.came(message ? 5 : 1, () -> fiji.ask("windows").matches("(?s).*Dialog\\t" + PFV + "\\t.*"));
 		noException();
-		String said = fiji.ask("said").trim();
+		// (DeskPlugin notes what a message says a moment after it shows)
+		String[] says = { fiji.ask("said").trim() };
+		if (told) Fiji.came(3, () -> !says[0].isEmpty() || !(says[0] = fiji.ask("said").trim()).isEmpty());
+		String said = says[0];
 		if (told) {
 			letItShow(0);
 			hand.click(fiji.place("button", "?" + PFV, "OK"));

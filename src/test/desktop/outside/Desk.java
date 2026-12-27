@@ -10,7 +10,7 @@ import java.util.*;
  * it compare the plugin's image with ImageJ's own (Beside), and writes down of every step what was expected and what was found.
  *
  * Arguments: the folder that holds Fiji, the plugin's jar, the last release's jar (or -), the folder for the results, the groups.
- * A group is one start of Fiji. The groups of ByHand: mouse, quitnow, replaced, manager, firstplane, together, arrows, times; those of Beside: see there.
+ * A group is one start of Fiji (arrows: one more for each of two tools of Fiji's). The groups of ByHand: mouse, quitnow, replaced, manager, firstplane, together, arrows, times; those of Beside: see there.
  * The plugin in that Fiji is replaced: give it a fresh copy, not one in use. Settings go to a folder "home" in the results.
  * run.sh compiles all this and starts it. It moves the real mouse: do not run it on a desktop in use.
  *

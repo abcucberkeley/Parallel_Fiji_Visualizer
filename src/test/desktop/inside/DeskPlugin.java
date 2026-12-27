@@ -132,6 +132,9 @@ public class DeskPlugin implements PlugIn {
 		case "hold": hold(); return "";
 		case "hold file": holdFile(number(a[0])); return "";
 		case "go": gate.countDown(); return "";
+		case "first planes from": { Field f = Class.forName("edu.abc.berkeley.Opening").getDeclaredField("least"); f.setAccessible(true); f.set(null, Long.parseLong(a[0])); return ""; }
+		case "plugin": new Thread(() -> IJ.runPlugIn(a[0], ""), "desk plugin").start(); return "";
+		case "tool": return Toolbar.getToolName();
 		case "as on a Mac": { Field f = IJ.class.getDeclaredField("isMac"); f.setAccessible(true); f.set(null, true); Prefs.setIJMenuBar = true; return ""; }
 		case "menu bar": return edt(DeskPlugin::menuBar);
 		case "opened": { StringBuilder b = new StringBuilder(); for (long t : OPENED) b.append(t).append(' '); return b.toString(); }
