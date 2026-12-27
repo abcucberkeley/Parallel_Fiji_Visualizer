@@ -273,10 +273,14 @@ final class Virtual extends Beside {
 		if (isNew()) {
 			// (a key's step is a command, whose error ImageJ itself shows, in a window for each)
 			String thrown = thrown();
-			boolean byImageJ = way.equals("key") && m.isEmpty() && thrown.contains("has changed since it was opened");
-			boolean told = byImageJ || m.size() == 1 && m.get(0).contains("has changed since it was opened") || !way.equals("key") && is.startsWith("new");
+			boolean byImageJ = way.equals("key") && thrown.contains("has changed since it was opened");
+			// (since 1.8.1 each slice where the window rests is told of, as the picture there is another wrong one each
+			// time: the wheel and the key come to several. The slider's thread ends at the first. More than ten would be a flood)
+			boolean ours = !m.isEmpty() && m.size() <= (way.equals("slider") ? 1 : 10);
+			for (String s : m) ours &= s.contains("has changed since it was opened");
+			boolean told = ours || byImageJ && m.isEmpty() || !way.equals("key") && is.startsWith("new");
 			if (byImageJ) { windows = windows.replace("Exception; ", ""); m.add("ImageJ's window \"Exception\": " + cut(thrown.substring(Math.max(0, thrown.indexOf("has changed since") - 60)))); }
-			check(name, "no mixture, no window of an error, and one message that the file has changed", !is.equals("?") && told && windows.isEmpty(), "shows " + is + ", messages " + m + ", windows " + windows);
+			check(name, "no mixture, no window of an error, and one message that the file has changed (with the wheel or a key: one to ten)", !is.equals("?") && told && windows.isEmpty(), "shows " + is + ", messages " + m + ", windows " + windows);
 		}
 		else skip(name, "not in this jar; shows " + is + ", messages " + said + ", windows " + windows);
 		close(i);

@@ -191,9 +191,12 @@ final class ByHand {
 			Thread.sleep(200);
 			Rectangle r = fiji.place("bounds", window);
 			// (never twice in the same place: a double click on a title makes the window as large as the screen. On Windows the
-			// buttons take the right 146 pixels and the icon the left 32: of the smallest images' windows, 226 wide, 48 are left)
+			// buttons take the right 146 pixels and the icon the left 32: of the smallest images' windows, 226 wide, 48 are left.
+			// In a narrower one 70 would be the button that puts it away)
 			boolean other = clicks++ % 2 == 0;
-			hand.click(r.x + (Hand.WINDOWS ? other ? 70 : 48 : r.width / 2 + (other ? 20 : -20)), r.y + 12);
+			int right = Math.min(70, r.width - 146 - 6), left = Math.max(38, right - 22);
+			if (Hand.WINDOWS && right < left + 8) throw new Wrong("a window with a title to click on", window + " at " + r + ": too narrow, place it wider");
+			hand.click(r.x + (Hand.WINDOWS ? other ? right : left : r.width / 2 + (other ? 20 : -20)), r.y + 12);
 			if (Fiji.came(2, () -> fiji.ask("focused", window).equals("true"))) break;
 			if (k == 2) desk.note("a window that did not get the keyboard", window + " at " + r);
 		}
@@ -1083,7 +1086,7 @@ final class ByHand {
 			try {
 				fiji.ask("rois", "39", "40", "41");
 				Fiji.until("the ROI Manager", 10, () -> fiji.has("ROI Manager"));
-				fiji.ask("place", "ROI Manager", "760", "320");
+				fiji.ask("place", "ROI Manager", "700", "320", "300", "292"); // (its own 205 leave little of the title on Windows)
 				Thread.sleep(500);
 				focus("ROI Manager");
 				hand.click(fiji.place("roi", "1"));
