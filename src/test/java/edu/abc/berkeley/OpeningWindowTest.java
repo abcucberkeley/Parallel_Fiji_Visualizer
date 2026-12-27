@@ -181,6 +181,7 @@ public class OpeningWindowTest {
 			run("the menu bar", null, InWindows::menuBar);
 			run("shown in batch mode", stack, InWindows::batchMode);
 			run("ways to a plane that is lost", dir.getPath(), InWindows::lostPlanes);
+			run("the wheel over a damaged chunk and back", dir.getPath(), InWindows::lostChunk);
 			run("a composite's other channel that is lost", dir.getPath(), InWindows::lostChannel);
 			run("a save beside the wheel", stack, InWindows::saveBesideTheWheel);
 			// (the last: the two threads never let go of each other if one of these fails)
@@ -1764,13 +1765,7 @@ public class OpeningWindowTest {
 				}
 			}
 			settle();
-			List<String> messages = new ArrayList<String>();
-			for (Dialog d; (d = dialog(700)) != null; settle()) {
-				Dialog one = d;
-				messages.add(one.getTitle() + ": " + textOf(one));
-				inItsLoop(one::dispose);
-				FailedStepTest.until(() -> !one.isShowing());
-			}
+			List<String> messages = answered(its, expected.contains(" message"));
 			short[] is = way.contains("closed") ? was : (short[]) imp.getProcessor().getPixels();
 			StringBuilder found = new StringBuilder(way.contains("Multi") ? "stopped" : way.contains("closed") ? "closed" : Arrays.equals(is, was) ? "the picture before" : is[is.length - 1] == 0 ? "an empty picture" : "another picture");
 			if (!messages.isEmpty()) {
@@ -1826,38 +1821,103 @@ public class OpeningWindowTest {
 			}
 		}
 
-		/** The same slice again: nothing within 10 s of the message, one later; and one for another slice at once. */
+		/** From another slice to the same again: a message each time, at once and later, as the picture is another; and one for another slice. For who only reads the slice again, within 10 s of the message none, and one later. */
 		private static void again(String what, ImagePlus imp, ij.ParallelVirtualStack its, int at) throws Exception {
-			check(what + ", the slice again at once", "none", fails(imp, at + 1));
+			check(what + ", the slice again at once", "stays", fails(imp, at + 1, true));
 			Object step = FailedStepTest.field(ij.ParallelVirtualStack.class, "failedStep").get(its);
 			boolean kept = Arrays.stream(FailedStep.class.getDeclaredFields()).anyMatch(f -> f.getName().equals("toldAt"));
 			check(what + ", when it was told", true, kept);
 			if (!kept) return;
 			@SuppressWarnings("unchecked")
 			Map<Integer, Long> told = (Map<Integer, Long>) FailedStepTest.field(FailedStep.class, "toldAt").get(step);
-			told.replaceAll((n, t) -> t - 11_000_000_000L);
-			check(what + ", the slice again after 11 s", "stays", fails(imp, at + 1));
+			for (boolean later : new boolean[] { false, true }) {
+				if (later) told.replaceAll((n, t) -> t - 11_000_000_000L);
+				String read = "read";
+				try {
+					imp.getStack().getProcessor(at + 1);
+				}
+				catch (RuntimeException e) {
+					read = "failed";
+				}
+				check(what + ", the slice only read", "failed", read);
+				check(what + ", the slice only read, " + (later ? "11 s later" : "at once"), later ? 1 : 0, answered(its, later).size());
+			}
+			check(what + ", the slice again after that", "stays", fails(imp, at + 1, true));
 			if (its.isFolder()) {
 				Files.delete(new File(path, "lost" + (losts - 1) + "/fdc.tif").toPath());
-				check(what + ", another slice", "stays", fails(imp, 33));
+				check(what + ", another slice", "stays", fails(imp, 33, true));
 			}
-			check(what + ", a good slice", "none", fails(imp, at));
+			check(what + ", a good slice", "none", fails(imp, at, false));
+		}
+
+		/** The messages that came, answered: the first is waited for up to 5 s if one is expected, as a Mac can be slow with it. Then none is open or to come that could lie over what is next. */
+		private static List<String> answered(ij.ParallelVirtualStack its, boolean expected) throws Exception {
+			List<String> messages = new ArrayList<String>();
+			for (long end = System.currentTimeMillis() + 60000; System.currentTimeMillis() < end; ) {
+				settle();
+				Dialog one = dialog(expected && messages.isEmpty() ? 5000 : 700);
+				if (one != null) {
+					messages.add(one.getTitle() + ": " + textOf(one));
+					inItsLoop(one::dispose);
+					FailedStepTest.until(() -> !one.isShowing());
+				}
+				else if (!isToCome(its)) return messages;
+			}
+			check("the messages end", true, false);
+			return messages;
+		}
+
+		/** Whether a message is asked for, open or being looked into (1.8.0 has no such fields). */
+		private static boolean isToCome(ij.ParallelVirtualStack its) throws Exception {
+			Object step = FailedStepTest.field(ij.ParallelVirtualStack.class, "failedStep").get(its);
+			for (Field f : FailedStep.class.getDeclaredFields()) {
+				f.setAccessible(true);
+				if (f.getName().equals("looks") && f.getBoolean(step) || f.getName().equals("open") && ((AtomicInteger) f.get(null)).get() > 0) return true;
+			}
+			return false;
+		}
+
+		/** The wheel down over a Zarr's damaged chunk and back up: each of its slices keeps another picture each time, and each says so. */
+		private static void lostChunk() throws Exception {
+			Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
+			Thread.setDefaultUncaughtExceptionHandler((t, e) -> ENDED.add(t.getName() + ": " + e));
+			try {
+				File f = new File(path, "chunk.zarr");
+				ZarrFixture.writeV2Zstd(f, new long[] { 40, 40, 60 }, new long[] { 4, 40, 60 }, "{\"_ARRAY_DIMENSIONS\": [\"z\", \"y\", \"x\"]}");
+				System.setProperty("pfv.forceVirtual", "true");
+				ImagePlus imp = new PRZ(f.getPath(), false).getImp();
+				System.clearProperty("pfv.forceVirtual");
+				ij.ParallelVirtualStack its = (ij.ParallelVirtualStack) imp.getStack();
+				its.setReadAhead(false);
+				its.setMaxBlockPlanes(4);
+				EventQueue.invokeAndWait(imp::show);
+				imp.setSlice(20);
+				settle();
+				Files.write(new File(f, "5/0/0").toPath(), new byte[9]); // (slices 21 to 24)
+				for (int n : new int[] { 21, 22, 23, 24, 25, 24, 23, 22, 21, 20 }) {
+					boolean lost = n > 20 && n < 25;
+					tick(imp, n - imp.getCurrentSlice());
+					List<String> said = answered(its, lost);
+					check("the wheel to " + n, n, imp.getCurrentSlice());
+					check("messages at " + n + ": " + said, lost ? 1 : 0, said.size());
+					if (lost && !said.isEmpty()) check("the message at " + n, true, said.get(0).contains("may still show the plane before"));
+				}
+				closed(imp);
+			}
+			finally {
+				Thread.setDefaultUncaughtExceptionHandler(before);
+			}
 		}
 
 		/** A thread of a plugin's goes from another slice to n: what is said. */
-		private static String fails(ImagePlus imp, int n) throws Exception {
+		private static String fails(ImagePlus imp, int n, boolean expected) throws Exception {
 			imp.setSlice(1);
 			Thread t = new Thread(() -> imp.setSlice(n), "a linked viewer");
 			t.start();
 			t.join(10000);
-			String said = "none";
-			for (Dialog d; (d = dialog(700)) != null; settle()) {
-				Dialog one = d;
-				said = (said.equals("none") ? "" : said + ", ") + (textOf(one).contains("may still show the plane before") ? "stays" : textOf(one));
-				inItsLoop(one::dispose);
-				FailedStepTest.until(() -> !one.isShowing());
-			}
-			return said;
+			List<String> said = answered((ij.ParallelVirtualStack) imp.getStack(), expected);
+			for (int k = 0; k < said.size(); k++) if (said.get(k).contains("may still show the plane before")) said.set(k, "stays");
+			return said.isEmpty() ? "none" : String.join(", ", said);
 		}
 
 		/** A composite at a z where only the other channel cannot be read: it keeps the picture before. */
@@ -1881,9 +1941,8 @@ public class OpeningWindowTest {
 				Thread t = new Thread(() -> imp.setPosition(1, 6, 1), "a linked viewer");
 				t.start();
 				t.join(10000);
-				Dialog d = dialog(5000);
-				check("a message", true, d != null && textOf(d).contains("may still show the plane before"));
-				if (d != null) inItsLoop(d::dispose);
+				List<String> said = answered(its, true);
+				check("one message: " + said, true, said.size() == 1 && said.get(0).contains("may still show the plane before"));
 				check("the channel", 1, imp.getChannel());
 				settle();
 				closed(imp);

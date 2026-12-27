@@ -170,7 +170,8 @@ Virtual stacks are ordinary ImageJ images: you can measure, project, duplicate
 and save them. What to take care with is under "Virtual stacks" below. If a TIFF
 that ImageJ saved is replaced by one of another size or type while it is open as
 a virtual stack, open it again. If the slider or the mouse wheel comes to a plane that can no
-longer be read, a message says why.
+longer be read, a message says why. Of a single TIFF or Zarr the window can then
+still show the plane before: do not measure in it.
 
 Large planes (131,072 pixels or more, such as 512 × 256) of 8, 16 and 32 bits
 are drawn with every core, pixel for pixel as ImageJ draws them, which makes

@@ -110,15 +110,27 @@ public final class FailedStep {
 	private void show(int n, String message) {
 		toldAt.put(n, System.nanoTime());
 		open.incrementAndGet();
-		EventQueue.invokeLater(() -> {
-			try {
-				IJ.showMessage("Parallel Fiji Visualizer", message);
-			}
-			finally {
-				toldAt.put(n, System.nanoTime());
+		boolean asked = false;
+		try {
+			EventQueue.invokeLater(() -> {
+				try {
+					IJ.showMessage("Parallel Fiji Visualizer", message);
+				}
+				finally {
+					open.decrementAndGet();
+					// (not if left has forgotten it meanwhile: that is to be told next)
+					toldAt.replace(n, System.nanoTime());
+				}
+			});
+			asked = true;
+		}
+		finally {
+			// (no memory for it: or no other message would ever come)
+			if (!asked) {
 				open.decrementAndGet();
+				toldAt.remove(n);
 			}
-		});
+		}
 	}
 
 	// --- The picture before, which a window keeps ---
@@ -144,31 +156,32 @@ public final class FailedStep {
 	public void left(ImageStack stack, int n, String file, Throwable e) {
 		try {
 			if (GraphicsEnvironment.isHeadless() || ProgressEstimator.isQuietThread()) return;
+			// (ImageJ's setSlice reads only when it comes from another slice: the picture is another wrong
+			// one than that told of, also within the 10 s. Not so for CompositeImage, which reads at each
+			// drawing until it has all channels: box after box would come)
+			if (has(new Throwable().getStackTrace(), "ij.ImagePlus", "setSlice")) toldAt.remove(n);
 			synchronized (lost) {
 				lost.put(n, why(file, e));
 				if (looks) return;
 				looks = true;
 			}
-			lookLater(new WeakReference<ImageStack>(stack));
+			WeakReference<ImageStack> its = new WeakReference<ImageStack>(stack);
+			new Timer(200, t -> {
+				if (look(its)) ((Timer) t.getSource()).stop();
+			}).start();
 		}
 		catch (Throwable none) {
-			// (no memory for it: the caller throws e)
+			// (no memory for it: the caller throws e, and the next failure starts another timer)
+			synchronized (lost) {
+				looks = false;
+			}
 		}
 	}
 
-	private void lookLater(WeakReference<ImageStack> stack) {
-		Timer t = new Timer(200, e -> look(stack));
-		t.setRepeats(false);
-		t.start();
-	}
-
-	/** On the event thread, and without the image's lock, which a reader may have for long, and ImageJ's of its list of windows. */
-	private void look(WeakReference<ImageStack> its) {
+	/** On the event thread, and without the image's lock, which a reader may have for long, and ImageJ's of its list of windows. False to look again later. */
+	private boolean look(WeakReference<ImageStack> its) {
 		// (one message at a time; and in batch mode an image has its window only at the end)
-		if (its.get() != null && (open.get() > 0 || Interpreter.isBatchMode())) {
-			lookLater(its);
-			return;
-		}
+		if (its.get() != null && (open.get() > 0 || Interpreter.isBatchMode())) return false;
 		Map<Integer, String> now;
 		synchronized (lost) {
 			now = new TreeMap<Integer, String>(lost);
@@ -176,7 +189,7 @@ public final class FailedStep {
 			looks = false;
 		}
 		ImageStack stack = its.get();
-		if (stack == null) return;
+		if (stack == null) return true;
 		for (Window w : Window.getWindows()) {
 			if (!(w instanceof ImageWindow) || ((ImageWindow) w).isClosed()) continue;
 			ImagePlus imp = ((ImageWindow) w).getImagePlus();
@@ -186,9 +199,10 @@ public final class FailedStep {
 				if (!isAt(imp, e.getKey()) || at != null && System.nanoTime() - at < 10_000_000_000L) continue;
 				if (stack instanceof ParallelVirtualStack && ((ParallelVirtualStack) stack).isFolder()) logOnce(e.getValue());
 				show(e.getKey(), e.getValue() + STAYS);
-				return;
+				return true;
 			}
 		}
+		return true;
 	}
 
 	/** Whether the image is at slice n, or a composite at its z and t: it reads every channel there. */
