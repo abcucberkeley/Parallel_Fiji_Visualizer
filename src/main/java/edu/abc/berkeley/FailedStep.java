@@ -6,9 +6,11 @@ import java.awt.EventQueue;
 import java.awt.GraphicsEnvironment;
 import java.awt.Window;
 import java.awt.event.MouseWheelEvent;
+import java.awt.event.PaintEvent;
 import java.io.PrintWriter;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -98,6 +100,10 @@ public final class FailedStep {
 			ImagePlus imp = of(stack, n, composite, stacks);
 			// (it makes its channels from the first place's planes, and then reads those of the place where it is)
 			if (sets && imp != null && (imp.getZ() != 1 || imp.getT() != 1)) return empty.get();
+			// (Delete Slice shows the slice that moved up only on its way to the one before, and in a hyperstack's
+			// window to the first. After the last one was deleted it stays)
+			if (stacks && imp != null && n > 1 && has(trace, "ij.plugin.StackEditor", null) && (has(trace, "ij.plugin.StackEditor", "deleteHyperstackChannelSliceOrFrame") ? imp.getWindow() != null : n < stack.getSize()))
+				return inRangeOf(imp, empty.get());
 			String why = why(file, e);
 			if (isTheWindows(trace, composite)) {
 				ImageProcessor ip = stacks ? inRangeOf(imp, empty.get()) : empty.get();
@@ -109,10 +115,6 @@ public final class FailedStep {
 			}
 			if (stacks) {
 				if (imp == null) return null; // (one that is just being made)
-				// (Delete Slice shows the slice that moved up only on its way to the one before, and in a hyperstack's
-				// window to the first. After the last one was deleted it stays)
-				if (n > 1 && has(trace, "ij.plugin.StackEditor", null) && (has(trace, "ij.plugin.StackEditor", "deleteHyperstackChannelSliceOrFrame") ? imp.getWindow() != null : n < stack.getSize()))
-					return inRangeOf(imp, empty.get());
 				finishStack(imp, stack, n, trace);
 				// (without its lock it cannot be told which of two has asked)
 				if (!imp.isLocked() && windowsOf(stack) > 1) left(stack, n, file, e);
@@ -148,11 +150,20 @@ public final class FailedStep {
 
 	/**
 	 * Whether ImageJ drops the failure: that of the ROI Manager's Measure, by its button or for a script or macro that waits
-	 * for it, and of its Multi Measure by the button (which with a row for each slice has a thread of its own). The table
-	 * only lacks the rows: so this is said each time, not once for each cause.
+	 * for it, of its other buttons (Multi Measure with a row for each slice has a thread of its own), and of a plugin's own
+	 * button or key, or whatever else of it the event thread calls. Rows, a plot or files are only missing then: so this is
+	 * said each time, not once for each cause. (Not as a window is painted, whose canvas may be a plugin's: closing the
+	 * message would paint it again, and bring the next.)
 	 */
 	private static boolean isDropped(StackTraceElement[] trace) {
-		return has(trace, ROIS, "measure") || has(trace, ROIS, "multiMeasure") && (EventQueue.isDispatchThread() || has(trace, ROIS + "$MultiMeasureRunner", "run"));
+		if (has(trace, ROIS, "measure") || has(trace, ROIS + "$MultiMeasureRunner", "run")) return true;
+		return EventQueue.isDispatchThread() && !(EventQueue.getCurrentEvent() instanceof PaintEvent) && (has(trace, ROIS, "actionPerformed") || has(trace, ROIS, "multiMeasure") || Arrays.stream(trace).anyMatch(FailedStep::isAnothers));
+	}
+
+	/** Whether it is neither Java's, nor ImageJ's, nor this plugin's: ImageJ's own steps have none such on the way. */
+	private static boolean isAnothers(StackTraceElement f) {
+		for (String s : new String[] { "java.", "javax.", "sun.", "jdk.", "com.sun.", "com.apple.", "ij." }) if (f.getClassName().startsWith(s)) return false;
+		return !isOurs(f);
 	}
 
 	/** Not for a command or a macro, whose failure ImageJ shows itself; and in batch mode a message would stop what runs. */
@@ -166,13 +177,16 @@ public final class FailedStep {
 		if (!isNew(cause) && !(again && open.get() == 0)) return;
 		WeakReference<ImagePlus> its = imp == null ? null : new WeakReference<ImagePlus>(imp);
 		show(n, "Slice " + n + ": " + why + EMPTY, () -> {
-			ImagePlus i = its == null ? null : its.get();
-			if (its == null || i != null && i.getWindow() != null && !i.getWindow().isClosed()) return true;
+			if (its == null || isInWindow(its.get())) return true;
 			synchronized (told) {
 				told.remove(key(cause));
 			}
 			return false;
 		});
+	}
+
+	private static boolean isInWindow(ImagePlus imp) {
+		return imp != null && imp.getWindow() != null && !imp.getWindow().isClosed();
 	}
 
 	/** The method that asks the stack for the plane: the first in the trace that is not the plugin's. */
@@ -399,7 +413,7 @@ public final class FailedStep {
 	 * The ROI Manager's Multi Measure too asks for the size, before its first step, which
 	 * would read nothing if the window rests at the first slice.
 	 */
-	public void asked(ImageStack stack) {
+	public void asked(ParallelVirtualStack stack) {
 		if (FINISHES.get() != null) return;
 		if (!shows()) return;
 		StackTraceElement[] trace = new Throwable().getStackTrace();
@@ -432,6 +446,8 @@ public final class FailedStep {
 			// (as ImageJ's own step has it, from the read to the drawing: another thread's step must not come between)
 			synchronized (imp) {
 				if (!e.is()) return;
+				// (who presses its Measure, say, there would see nothing happen else. Asked before, as a macro's end is that of its batch mode)
+				boolean tells = (all || isDropped(trace)) && mayTell(imp, trace);
 				FINISHES.set(Boolean.FALSE);
 				Object pixels;
 				try {
@@ -439,8 +455,7 @@ public final class FailedStep {
 				}
 				catch (RuntimeException | OutOfMemoryError still) {
 					unlocks(imp, trace);
-					// (or who presses its Measure there would see nothing happen)
-					if ((all || has(trace, ROIS, "measure")) && mayTell(imp, trace) && open.get() == 0) show(e.lost, "Slice " + e.lost + ": " + still.getMessage() + EMPTY, () -> true);
+					if (tells && open.get() == 0) show(e.lost, "Slice " + e.lost + ": " + why(stack.nameOf(e.lost), still) + EMPTY, () -> isInWindow(e.imp.get()));
 					throw still;
 				}
 				finally {

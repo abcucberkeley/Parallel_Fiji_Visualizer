@@ -1185,13 +1185,18 @@ public class ParallelVirtualStack extends VirtualStack {
 	/** Slice n, which could not be read because of e: an empty plane for a step of the window's; who else asked gets e, and the image that was to show it the empty plane (see FailedStep). */
 	public ImageProcessor failed(int n, Throwable e) {
 		if (n >= 1 && n <= nSlices) {
-			String name = folder != null ? folder.fileName(planeOf(n) - 1) : tiff != null ? tiff.title : zarr.title;
+			String name = nameOf(n);
 			ImageProcessor empty = failedStep.instead(this, n, name, e, () -> unread(folder != null ? name : "slice " + n + " of " + name));
 			if (empty != null) return empty;
 			e = failedStep.toCaller(name, e);
 		}
 		if (e instanceof Error) throw (Error) e;
 		throw (RuntimeException) e;
+	}
+
+	/** The name of the file that slice n is read from (of a stack that is, not of an image's). */
+	public String nameOf(int n) {
+		return folder != null ? folder.fileName(planeOf(n) - 1) : tiff != null ? tiff.title : zarr.title;
 	}
 
 	/**

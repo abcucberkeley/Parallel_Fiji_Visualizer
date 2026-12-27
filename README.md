@@ -212,18 +212,19 @@ you come to them.
 - A file of a folder that is damaged in its pixels, or gone since the folder was
   opened, does not keep the others from being shown. In its place the window
   shows an empty slice with the file's name; a message says why, once for each
-  cause, and the Log lists every such file. (The ROI Manager's Measure and the
-  button of its Multi Measure say so each time, as rows are missing then.) **Do
-  not measure in it:** commands on the slice shown (Measure, Crop, saving it as
-  PNG) take its zeros and the text for data. What reads the slice from the files (a projection over the folder, a
-  save, a macro or script that goes to it) stops with an error instead. All this
-  holds for the slices of a single TIFF or Zarr too, but for a TIFF the Log has
-  one line in all. One damaged part there can make good slices around it
-  unreadable too: slices are read up to 16 at a time, and then all of those are
-  shown empty. Damage is noticed only where the data can no longer be
-  decompressed. Otherwise a slice shows wrong pixels, often zeros, without a
-  message: if one slice of a TIFF or Zarr is reported, check the others before you
-  measure. The exceptions:
+  cause, and the Log lists every such file. (The ROI Manager's Measure, its
+  buttons that go over slices and a plugin's own buttons say so each time, also
+  in the Log, as rows, a plot or files are missing then.) **Do not measure in
+  it:** commands on the slice shown (Measure, Crop, saving it as PNG) take its
+  zeros and the text for data. What reads the slice from the files (a projection
+  over the folder, a save, a macro or script that goes to it) stops with an
+  error instead. All this holds for the slices of a single TIFF or Zarr too, but
+  the Log names a TIFF once for all its slices, except where it is said each
+  time. One damaged part there can make good slices around it unreadable too:
+  slices are read up to 16 at a time, and then all of those are shown empty.
+  Damage is noticed only where the data can no longer be decompressed. Otherwise
+  a slice shows wrong pixels, often zeros, without a message: if one slice of a
+  TIFF or Zarr is reported, check the others before you measure. The exceptions:
   - A macro that runs beside another one, calls another macro or uses `doCommand`
     can go on all the same: look into the Log.
   - A script's or plugin's `rm.runCommand(imp, "Measure")` returns `true` also when
