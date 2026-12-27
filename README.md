@@ -172,7 +172,8 @@ that ImageJ saved is replaced by one of another size or type while it is open as
 a virtual stack, open it again. If the window comes to a slice that can no
 longer be read, it shows an empty slice that says so, and a message says why: do
 not measure in it. Go to another slice and back to read it again. A macro or
-script that goes to such a slice stops with an error.
+script that goes to such a slice stops with an error; the exceptions are under
+"Virtual stacks".
 
 Large planes (131,072 pixels or more, such as 512 × 256) of 8, 16 and 32 bits
 are drawn with every core, pixel for pixel as ImageJ draws them, which makes
@@ -214,10 +215,17 @@ you come to them.
   cause, and the Log lists every such file. **Do not measure in it:** commands on
   the slice shown (Measure, Crop, saving it as PNG) take its zeros and the text
   for data. What reads the slice from the files (a projection over the folder, a
-  save, a macro or script that goes to it) stops with an error instead. A macro
-  that runs beside another one, calls another macro or uses `doCommand` can go on
-  all the same: look into the Log. All this holds for the slices of a single TIFF
-  or Zarr too.
+  save, a macro or script that goes to it) stops with an error instead. All this
+  holds for the slices of a single TIFF or Zarr too. The exceptions:
+  - A macro that runs beside another one, calls another macro or uses `doCommand`
+    can go on all the same: look into the Log.
+  - A script's or plugin's `rm.runCommand(imp, "Measure")` returns `true` also when
+    it stopped at such a slice: compare the number of rows with that of the ROIs. (A
+    macro's `roiManager("Measure")` ends the macro.)
+  - Before Multi Measure, Reslice, RGB Color or saving as AVI, take the window
+    away from an empty slice: they can take what it shows for the first one.
+  - A second `setSliceWithoutUpdate` to the same slice gives no error, nor does a
+    second step to the same place with two windows on one hyperstack.
 - An image that another plugin or a script makes of the opened one, and does not
   show (such as `new CompositeImage(imp)`), can keep the slice before when it
   comes to a slice that cannot be read. The first step there gives an error, a
