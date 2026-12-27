@@ -216,9 +216,10 @@ you come to them.
   the slice shown (Measure, Crop, saving it as PNG) take its zeros and the text
   for data. What reads the slice from the files (a projection over the folder, a
   save, a macro or script that goes to it) stops with an error instead. All this
-  holds for the slices of a single TIFF or Zarr too. One damaged part there can
-  make up to 16 slices around it unreadable, though the others are good: they are
-  shown empty too. Damage is noticed only where the data can no longer be
+  holds for the slices of a single TIFF or Zarr too, but for a TIFF the Log has
+  one line in all. One damaged part there can make good slices around it
+  unreadable too: slices are read up to 16 at a time, and then all of those are
+  shown empty. Damage is noticed only where the data can no longer be
   decompressed. Otherwise a slice shows wrong pixels, often zeros, without a
   message: if one slice of a TIFF or Zarr is reported, check the others before you
   measure. The exceptions:
