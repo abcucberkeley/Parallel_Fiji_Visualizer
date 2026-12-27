@@ -216,14 +216,12 @@ you come to them.
   the slice shown (Measure, Crop, saving it as PNG) take its zeros and the text
   for data. What reads the slice from the files (a projection over the folder, a
   save, a macro or script that goes to it) stops with an error instead. All this
-  holds for the slices of a single TIFF or Zarr too: one damaged part makes the
-  slices it holds unreadable, and most others can still be read. In a Zarr with
-  several slices a chunk a good slice can stay unreadable too: one that is the
-  only slice of its chunk among the up to 16 that are read together, when a chunk
-  beside it is damaged. Damage is noticed only where the data can no
-  longer be decompressed. Otherwise a slice shows wrong pixels, often zeros,
-  without a message: if one slice of a TIFF or Zarr is reported, check the others
-  before you measure. The exceptions:
+  holds for the slices of a single TIFF or Zarr too. One damaged part there can
+  make up to 16 slices around it unreadable, though the others are good: they are
+  shown empty too. Damage is noticed only where the data can no longer be
+  decompressed. Otherwise a slice shows wrong pixels, often zeros, without a
+  message: if one slice of a TIFF or Zarr is reported, check the others before you
+  measure. The exceptions:
   - A macro that runs beside another one, calls another macro or uses `doCommand`
     can go on all the same: look into the Log.
   - A script's or plugin's `rm.runCommand(imp, "Measure")` returns `true` also when

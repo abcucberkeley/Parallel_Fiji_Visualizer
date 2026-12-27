@@ -436,7 +436,7 @@ public class ParallelVirtualStack extends VirtualStack {
 		if (isHeld(0, 0, 0)) return readAlone(0, 0, 0);
 		int k = planesPerBlock();
 		boolean room = toC - fromC == 1 || usedKept - (toC - fromC) * run >= k;
-		return readBlockOrAlone(0, 0, 0, runAlongZ(0, 1, 0, 0, room ? k : 1));
+		return readOnRequest(0, 0, 0, runAlongZ(0, 1, 0, 0, room ? k : 1));
 	}
 
 	// --- The blocks held ---
@@ -616,49 +616,14 @@ public class ParallelVirtualStack extends VirtualStack {
 	private Object readOnRequest(int c, int z, int t) {
 		if (isHeld(c, z, t)) return readAlone(c, z, t);
 		Box b = boxFor(c, z, t);
-		if (b.c1 - b.c0 > 1 || b.t1 - b.t0 > 1)
-			try {
-				return readOnRequest(c, z, t, b);
-			}
-			catch (RuntimeException e) {
-				// A chunk of another channel or time point may be the one that cannot be read
-				b = runAlongZ(c, c + 1, z, t, run);
-			}
-		return readBlockOrAlone(c, z, t, b);
-	}
-
-	/**
-	 * Reads the block b, of one channel and time point. One damaged part of a
-	 * TIFF or Zarr fails the read of the whole block: then only the plane's own
-	 * part of it is read, as the others may be good. (A folder's block gives the
-	 * planes that could be read, see add.) Not if the file is gone or another one
-	 * now, which TiffImage and ZarrImage tell by an IllegalStateException: the
-	 * plane fails too, or is another image's.
-	 */
-	private Object readBlockOrAlone(int c, int z, int t, Box b) {
 		try {
 			return readOnRequest(c, z, t, b);
 		}
 		catch (RuntimeException e) {
-			Box own = folder != null || e instanceof IllegalStateException ? b : ownPart(b, z);
-			if (own.planes() == b.planes()) throw e;
-			return readOnRequest(c, z, t, own, true);
+			// A chunk of another channel or time point may be the one that cannot be read
+			if (b.c1 - b.c0 == 1 && b.t1 - b.t0 == 1) throw e;
+			return readOnRequest(c, z, t, runAlongZ(c, c + 1, z, t, run));
 		}
-	}
-
-	/**
-	 * What to read for plane z when its block b cannot be: the plane, but of a Zarr all planes of b in
-	 * its chunk. One plane alone is decompressed on another path, only the parts of the chunk that hold
-	 * it, and the damage beside it is not seen: the plane could come as zeros and no error. So where
-	 * b has just one plane of a chunk of several, that one stays unread: b itself.
-	 */
-	private Box ownPart(Box b, int z) {
-		if (zarr == null) return new Box(b.c0, b.c1, z, z + 1, b.t0, b.t1);
-		int k = zarr.slicesPerChunk();
-		if (k == 0) return b;
-		long start = (z0 + z) / k * k - z0; // (the chunk's; the stack can be a window of the image)
-		Box own = new Box(b.c0, b.c1, (int) Math.max(b.z0, start), (int) Math.min(b.z1, start + k), b.t0, b.t1);
-		return k > 1 && own.z1 - own.z0 == 1 ? b : own;
 	}
 
 	/** Reads a plane that could not be read with those of its block, or says why it cannot be. */
@@ -692,7 +657,6 @@ public class ParallelVirtualStack extends VirtualStack {
 				used.clear();
 				aheadBlock = null;
 				int run = Math.max(b.z1 - b.z0, b.t1 - b.t0);
-				if (run > 1 && alone) throw e;   // (a smaller part of the chunk may not see its damage, see ownPart)
 				if (run > 1) {
 					int fewer = Integer.highestOneBit(run - 1);
 					maxBlockPlanes = Math.min(maxBlockPlanes, fewer);

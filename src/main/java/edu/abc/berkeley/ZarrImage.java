@@ -312,11 +312,6 @@ public final class ZarrImage {
 		}
 	}
 
-	/** Slices in a chunk; 0 if it is not known. */
-	public int slicesPerChunk() {
-		return axes[Z] < 0 ? 1 : chunks == null ? 0 : (int) Math.max(1, Math.min(Integer.MAX_VALUE, chunks[axes[Z]]));
-	}
-
 	/** What to say of planes that could not be read (e): of an array that is gone, or is another one than when it was opened, that. */
 	public RuntimeException whyNotRead(RuntimeException e) {
 		if (!ZarrMetadata.isZarr(new File(path))) return new IllegalStateException(TiffImage.gone(title), e);
