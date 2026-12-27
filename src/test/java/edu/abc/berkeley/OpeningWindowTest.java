@@ -2388,8 +2388,14 @@ public class OpeningWindowTest {
 				ij.setVisible(true);
 			});
 			HeldOpening o = held();
-			Future<?> wait = later(() -> onWindows(30000, () -> o.imp.getStack().getSize()));
-			Thread.sleep(2000);
+			CountDownLatch begins = new CountDownLatch(1);
+			Future<?> wait = later(() -> onWindows(30000, () -> {
+				begins.countDown();
+				return o.imp.getStack().getSize();
+			}));
+			// (the text comes after a second of waiting: by the wait's own beginning, which a busy machine can have late)
+			check("the event thread comes to it", true, begins.await(10, TimeUnit.SECONDS));
+			for (long end = System.currentTimeMillis() + 5000; System.currentTimeMillis() < end && !ImageJ.getStatusBarText().startsWith("Waiting"); ) Thread.sleep(50);
 			String first = o.imp.getWindow().getTitle(), says = ImageJ.getStatusBarText();
 			int before = drawn.get();
 			check("the status line: " + says, true, says.matches("Waiting for ij1\\.tif: \\d+ %"));
