@@ -428,12 +428,16 @@ public class VirtualStackReadAheadTest {
 		volatile long pause = 100;
 		final Semaphore pauseTaken = new Semaphore(0);   // a permit per thread that has taken the pause
 
-		Boxes(int w, final int c, final int z, int t, final long heap) throws Exception {
+		Boxes(int w, int c, int z, int t, long heap) throws Exception {
+			this(w, c, z, t, heap, z);
+		}
+
+		Boxes(int w, final int c, final int z, int t, final long heap, int slicesPerChunk) throws Exception {
 			this.w = w;
 			this.c = c;
 			this.z = z;
 			File dir = tmp.newFolder();
-			ZarrFixture.writeV2ZstdMetadata(dir, new long[] { t, c, z, w, w }, new long[] { 1, 1, z, w, w }, "{\"_ARRAY_DIMENSIONS\": [\"t\", \"c\", \"z\", \"y\", \"x\"]}");
+			ZarrFixture.writeV2ZstdMetadata(dir, new long[] { t, c, z, w, w }, new long[] { 1, 1, slicesPerChunk, w, w }, "{\"_ARRAY_DIMENSIONS\": [\"t\", \"c\", \"z\", \"y\", \"x\"]}");
 			final int n = w * w;
 			stack = new ParallelVirtualStack(ZarrImage.open(dir), 0, 0, 0, w, w, z) {
 				@Override
@@ -1051,7 +1055,7 @@ public class VirtualStackReadAheadTest {
 	/** What it costs: the block, and the slice alone, which is held then. No read more if the file is gone. */
 	@Test
 	public void aDamagedBlockCostsOneReadMore() throws Exception {
-		Boxes b = new Boxes(4, 1, 64, 1, 1L << 30);
+		Boxes b = new Boxes(4, 1, 64, 1, 1L << 30, 1);
 		b.stack.setReadAhead(false);
 		b.broken = 20;
 		b.read();
@@ -1069,7 +1073,7 @@ public class VirtualStackReadAheadTest {
 		b.ask(0, 47, 0);
 		assertEquals("the next block", "c0-0 z32-47 t0-0; ", b.read());
 
-		b = new Boxes(4, 2, 64, 1, 1L << 30);
+		b = new Boxes(4, 2, 64, 1, 1L << 30, 1);
 		b.stack.setReadAhead(false);
 		for (int z = 0; z < 16; z++) for (int c = 0; c < 2; c++) b.ask(c, z, 0);
 		b.broken = 2 * 20;
@@ -1081,5 +1085,27 @@ public class VirtualStackReadAheadTest {
 		assertEquals("the good one", "c0-1 z16-31 t0-0; c1-1 z16-31 t0-0; ", b.read());
 		b.ask(1, 17, 0);
 		assertEquals("its block is held", "", b.read());
+	}
+
+	/** A chunk that has lost its end (zeros there, as an interrupted copy leaves it) fails all its slices: one read alone would come as zeros, without an error. */
+	@Test
+	public void noSliceOfAChunkWithoutItsEndComesWithoutAnError() throws Exception {
+		final int w = 256, h = 200, z = 40;
+		Random r = new Random(182);
+		short[][] planes = new short[z][w * h];
+		for (short[] p : planes) for (int i = 0; i < p.length; i++) p[i] = (short) (1000 + i % w + r.nextInt(30));
+		for (int slices : new int[] { 4, 10, 16 }) {
+			File dir = new File(tmp.getRoot(), "end" + slices + ".zarr");
+			new ParallelWriteNative().parallelWriteZarrArray(dir.getPath(), planes, new long[] { h, w, z }, new long[] { h, w, slices }, new long[] { w, 1, (long) w * h }, "zstd", 16);
+			int k = 24 / slices;
+			File chunk = new File(dir, "0/0/" + k);
+			byte[] b = Files.readAllBytes(chunk.toPath());
+			Arrays.fill(b, b.length / 2, b.length, (byte) 0);
+			Files.write(chunk.toPath(), b);
+			ZarrImage zarr = ZarrImage.open(dir);
+			inAnyOrder(slices + " slices a chunk", z, () -> new ParallelVirtualStack(zarr, 0, 0, 0, w, h, z), n -> (n - 1) / slices == k, n -> planes[n - 1]);
+			// (a window that begins within a chunk)
+			inAnyOrder(slices + " slices a chunk, a window", z - 3, () -> new ParallelVirtualStack(zarr, 0, 0, 3, w, h, z - 3), n -> (n + 2) / slices == k, n -> planes[n + 2]);
+		}
 	}
 }

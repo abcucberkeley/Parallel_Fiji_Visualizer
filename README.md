@@ -217,7 +217,10 @@ you come to them.
   for data. What reads the slice from the files (a projection over the folder, a
   save, a macro or script that goes to it) stops with an error instead. All this
   holds for the slices of a single TIFF or Zarr too: one damaged part makes only
-  the slices it holds unreadable. The exceptions:
+  the slices it holds unreadable. Damage is noticed only where the data can no
+  longer be decompressed. Otherwise a slice shows wrong pixels, often zeros,
+  without a message: if one slice of a TIFF or Zarr is reported, check the others
+  before you measure. The exceptions:
   - A macro that runs beside another one, calls another macro or uses `doCommand`
     can go on all the same: look into the Log.
   - A script's or plugin's `rm.runCommand(imp, "Measure")` returns `true` also when

@@ -629,20 +629,34 @@ public class ParallelVirtualStack extends VirtualStack {
 
 	/**
 	 * Reads the block b, of one channel and time point. One damaged part of a
-	 * TIFF or Zarr fails the read of the whole block: then the plane is read
-	 * alone, as the others may be good. (A folder's block gives the planes that
-	 * could be read, see add.) Not if the file is gone or another one now, which
-	 * TiffImage and ZarrImage tell by an IllegalStateException: the plane fails
-	 * too, or is another image's.
+	 * TIFF or Zarr fails the read of the whole block: then only the plane's own
+	 * part of it is read, as the others may be good. (A folder's block gives the
+	 * planes that could be read, see add.) Not if the file is gone or another one
+	 * now, which TiffImage and ZarrImage tell by an IllegalStateException: the
+	 * plane fails too, or is another image's.
 	 */
 	private Object readBlockOrAlone(int c, int z, int t, Box b) {
 		try {
 			return readOnRequest(c, z, t, b);
 		}
 		catch (RuntimeException e) {
-			if (folder != null || b.planes() == 1 || e instanceof IllegalStateException) throw e;
-			return readAlone(c, z, t);
+			Box own = folder != null || e instanceof IllegalStateException ? b : ownPart(b, z);
+			if (own.planes() == b.planes()) throw e;
+			return readOnRequest(c, z, t, own, true);
 		}
+	}
+
+	/**
+	 * What to read for plane z when its block b cannot be: the plane, but of a Zarr all planes of b in
+	 * its chunk. Of one plane blosc decompresses only a part of the chunk, and would not see the
+	 * damage beside it: the plane could come with wrong pixels and no error.
+	 */
+	private Box ownPart(Box b, int z) {
+		if (zarr == null) return new Box(b.c0, b.c1, z, z + 1, b.t0, b.t1);
+		int k = zarr.slicesPerChunk();
+		if (k == 0) return b;
+		long start = (z0 + z) / k * k - z0; // (the chunk's; the stack can be a window of the image)
+		return new Box(b.c0, b.c1, (int) Math.max(b.z0, start), (int) Math.min(b.z1, start + k), b.t0, b.t1);
 	}
 
 	/** Reads a plane that could not be read with those of its block, or says why it cannot be. */
