@@ -369,6 +369,7 @@ final class ByHand {
 	/**
 	 * A Mac's file dialog: Command, Shift and G open its field for a path, and the path is typed once the field is there. (Before,
 	 * its first letters are lost; and Command and V paste nothing here, as Java's file dialog has no Edit menu.) The first Enter goes there, the next closes the dialog.
+	 * macOS 26 does not always say that the field is there, and once lost the letter after the first slash: a dialog that stays has its path typed again.
 	 */
 	private void goTo(String title, File f) throws Exception {
 		for (int k = 0; k < 3; k++) {
@@ -379,7 +380,13 @@ final class ByHand {
 			Thread.sleep(1200);
 			desk.photo("file dialog" + field);
 			hand.key(KeyEvent.VK_ENTER);
-			if (!field.isEmpty() || Fiji.came(4, () -> !fiji.has(title) || MacQuestion.sheets(fiji.ask("pid")) == 0)) break;
+			if (!field.isEmpty()) {
+				for (int n = 0; n < 3 && !Fiji.came(3, () -> !fiji.has(title)); n++) hand.key(KeyEvent.VK_ENTER);
+				if (Fiji.came(3, () -> !fiji.has(title))) return;
+				if (k < 2) for (int n = 0; n <= f.getPath().length(); n++) hand.key(KeyEvent.VK_BACK_SPACE);
+				continue;
+			}
+			if (Fiji.came(4, () -> !fiji.has(title) || MacQuestion.sheets(fiji.ask("pid")) == 0)) break;
 			hand.key(KeyEvent.VK_ESCAPE); // (closes the field only)
 			Thread.sleep(700);
 		}
