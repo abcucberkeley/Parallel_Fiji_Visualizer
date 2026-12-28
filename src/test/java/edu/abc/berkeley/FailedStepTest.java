@@ -36,6 +36,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.ToIntBiFunction;
 
 import org.junit.After;
 import org.junit.Before;
@@ -1236,17 +1237,258 @@ public class FailedStepTest {
 		assertFalse("the opened one", imp.isLocked());
 	}
 
+	/**
+	 * A filter that stands at the lost slice of an image that shares the processor, while another thread has that image's lock and reads the opened
+	 * one, as a listener does that is told of a drawing: neither waits for the other for ever, both get the error, and no image stays locked.
+	 */
+	@Test
+	public void aFilterAndAListenerAtImagesThatShareTheProcessorDoNotWaitForEachOther() throws Exception {
+		assertTrue("the filter did not have to wait", filterAndListener(false, false));
+	}
+
+	/** Also if the filter has the opened one's lock as it reads. */
+	@Test
+	public void norDoTheyIfTheFilterHasTheLockAsItReads() throws Exception {
+		filterAndListener(true, false);
+	}
+
+	/** Also if it brings the opened one to the lost slice again: ImageJ's setSlice has the lock then. */
+	@Test
+	public void norDoTheyIfTheFilterGoesToTheLostSliceAgain() throws Exception {
+		filterAndListener(false, true);
+	}
+
+	/** Whether the filter waited for the listener. */
+	private boolean filterAndListener(boolean locks, boolean steps) throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("each other"), shares = sharesTheLost(imp);
+		CountDownLatch may = new CountDownLatch(1);
+		AtomicBoolean waited = new AtomicBoolean();
+		String[] got = new String[2];
+		try {
+			Thread filter = filter(shares, may, locks ? imp : null, steps ? imp : null, () -> { }, end -> got[0] = end);
+			Thread listener = daemon("the listener", () -> {
+				synchronized (shares) {
+					may.countDown();
+					try {
+						until(() -> filter.getState() == Thread.State.BLOCKED || !filter.isAlive());
+						waited.set(filter.isAlive());
+						got[1] = "it read " + other.Plugin.first(imp);
+					}
+					catch (Throwable e) {
+						got[1] = "" + e;
+					}
+				}
+			});
+			listener.join(15000);
+			filter.join(5000);
+			assertFalse("they wait for each other", listener.isAlive() || filter.isAlive());
+		}
+		finally {
+			nothingLater();
+		}
+		for (String s : got) assertTrue(s, s.contains("f20.tif" + GONE));
+		assertTrue("the one that the filter had stays locked", until(() -> !shares.isLocked()));
+		assertFalse("the opened one", imp.isLocked());
+		return waited.get();
+	}
+
+	/** A script that has locked such an image itself before it runs the filter there still has it after the error, and frees it as ever. */
+	@Test
+	public void theCallersOwnLockStays() throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("twice"), shares = sharesTheLost(imp);
+		CountDownLatch may = new CountDownLatch(1);
+		Object[] got = new Object[3];
+		try {
+			Thread filter = filter(shares, may, imp, null, shares::lock, end -> {
+				got[0] = end;
+				until(() -> levels(shares) != 2);
+				got[1] = levels(shares);
+				shares.unlock();
+				got[2] = shares.isLocked();
+			});
+			assertEquals("the script's and the filter's", 2, levels(shares));
+			may.countDown();
+			filter.join(15000);
+			assertFalse(filter.isAlive());
+		}
+		finally {
+			nothingLater();
+		}
+		assertTrue("" + got[0], ("" + got[0]).contains("f20.tif" + GONE));
+		assertEquals("the script's", 1, got[1]);
+		assertEquals("locked after the script's unlock()", false, got[2]);
+		assertFalse("the opened one", imp.isLocked());
+	}
+
+	/** Who has locked such an image in the meantime keeps it. */
+	@Test
+	public void theLockOfAnotherThreadStays() throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("taken over"), shares = sharesTheLost(imp);
+		CountDownLatch may = new CountDownLatch(1), through = new CountDownLatch(1);
+		String[] got = new String[1];
+		AtomicBoolean waits = new AtomicBoolean();
+		Thread listener = null;
+		try {
+			Thread filter = filter(shares, may, imp, null, () -> { }, end -> got[0] = end);
+			listener = daemon("the listener", () -> {
+				synchronized (shares) {
+					may.countDown();
+					filter.join(10000);
+					waits.set(until(() -> unlocker() != null && unlocker().getState() == Thread.State.BLOCKED));
+					shares.unlock();
+					shares.lock();
+				}
+				through.countDown();
+			});
+			assertTrue("the listener does not end", through.await(20, TimeUnit.SECONDS));
+			assertFalse(filter.isAlive());
+		}
+		finally {
+			nothingLater();
+		}
+		assertTrue("" + got[0], got[0].contains("f20.tif" + GONE));
+		assertTrue("nobody waited to unlock it", waits.get());
+		assertTrue("the thread that unlocks does not end", until(() -> unlocker() == null, 10000));
+		assertTrue("the listener's lock is gone", shares.isLocked());
+		assertSame(listener, field(ImagePlus.class, "lockingThread").get(shares));
+		assertFalse("the opened one", imp.isLocked());
+	}
+
+	/** Where one of these images cannot be unlocked, the error is still that of the slice, and the next one is freed. */
+	@Test
+	public void noMemoryToUnlockOneOfThem() throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("no memory to unlock"), shares = sharesTheLost(imp);
+		ImagePlus fails = new ImagePlus("fails", held(imp)) {
+			@Override
+			public boolean isLocked() {
+				throw new OutOfMemoryError("Java heap space");
+			}
+		};
+		ImagePlus next = new ImagePlus("next", held(imp));
+		// (as images that the plugin has made: after that of the filter, in this order)
+		for (ImagePlus i : new ImagePlus[] { fails, next }) ((ParallelVirtualStack) imp.getStack()).isShownBy(i);
+		CountDownLatch may = new CountDownLatch(1);
+		String[] got = new String[1];
+		try {
+			Thread filter = filter(shares, may, imp, null, next::lock, end -> got[0] = end);
+			assertTrue(next.isLocked());
+			may.countDown();
+			filter.join(15000);
+			assertFalse(filter.isAlive());
+		}
+		finally {
+			nothingLater();
+		}
+		assertTrue(got[0], got[0].contains("f20.tif" + GONE));
+		assertTrue("the filter's stays locked", until(() -> !shares.isLocked()));
+		assertTrue("the next one stays locked", until(() -> !next.isLocked()));
+		assertFalse("the opened one", imp.isLocked());
+	}
+
+	/** An image that a script has made of the processor, both at the lost slice. */
+	private ImagePlus sharesTheLost(ImagePlus imp) throws Exception {
+		ImagePlus shares = new ImagePlus("shares", imp.getProcessor());
+		drag('z', 21);
+		assertSame(held(imp), held(shares));
+		assertTrue(isEmpty(held(shares)));
+		return shares;
+	}
+
+	private interface Step {
+		void run() throws Exception;
+	}
+
+	private interface End {
+		void is(String end) throws Exception;
+	}
+
+	/** A thread that runs ReadsLater on the image, and is in it; before and after that it does these. */
+	private static Thread filter(ImagePlus shares, CountDownLatch may, ImagePlus locks, ImagePlus steps, Step before, End after) throws Exception {
+		CountDownLatch runs = new CountDownLatch(1);
+		other.Plugin.ReadsLater.runs = runs;
+		other.Plugin.ReadsLater.may = may;
+		other.Plugin.ReadsLater.locks = locks;
+		other.Plugin.ReadsLater.steps = steps;
+		other.Plugin.ReadsLater.to = 21;
+		String[] got = { "it is not through" };
+		Thread filter = daemon("the filter", () -> {
+			before.run();
+			WindowManager.setTempCurrentImage(shares);
+			try {
+				IJ.runPlugIn(other.Plugin.ReadsLater.class.getName(), "");
+				got[0] = "it went on";
+			}
+			catch (Throwable e) {
+				got[0] = "" + e;
+			}
+			finally {
+				WindowManager.setTempCurrentImage(null);
+			}
+			after.is(got[0]);
+		});
+		boolean is = runs.await(10, TimeUnit.SECONDS);
+		assertTrue("the filter does not run: " + got[0], is);
+		assertTrue("the filter has no lock", shares.isLocked());
+		return filter;
+	}
+
+	/** (What ReadsLater holds would be there for ever.) */
+	private static void nothingLater() {
+		other.Plugin.ReadsLater.runs = other.Plugin.ReadsLater.may = null;
+		other.Plugin.ReadsLater.locks = other.Plugin.ReadsLater.steps = null;
+	}
+
+	/** (Two that wait for each other would keep Java from ending.) */
+	private static Thread daemon(String name, Step does) {
+		Thread t = new Thread(() -> {
+			try {
+				does.run();
+			}
+			catch (Exception e) {
+				throw new IllegalStateException(e);
+			}
+		}, name);
+		t.setDaemon(true);
+		t.start();
+		return t;
+	}
+
+	/** How often the image is locked. */
+	private static int levels(ImagePlus imp) throws Exception {
+		synchronized (imp) {
+			return (Integer) field(ImagePlus.class, "lockedCount").get(imp);
+		}
+	}
+
+	/** The thread of FailedStep's that unlocks for others, if there is one. */
+	private static Thread unlocker() {
+		for (Thread t : Thread.getAllStackTraces().keySet()) if (t.getName().equals("PFV unlock")) return t;
+		return null;
+	}
+
 	/** A script that waits for the image's lock at a lost slice while another thread brings the image to the next lost one gets the error of that, and not its empty plane. */
 	@Test
 	public void whoWaitsWhileTheImageGoesToTheNextLostSliceGetsTheError() throws Exception {
+		waitsWhileTheImageGoesOn((imp, ip) -> other.Plugin.first(imp));
+	}
+
+	/** Also one that asks the processor, which it has from a good slice, for the array. */
+	@Test
+	public void whoWaitsForTheArrayWhileTheImageGoesToTheNextLostSliceGetsTheError() throws Exception {
+		waitsWhileTheImageGoesOn((imp, ip) -> other.Plugin.firstOfArray(ip));
+	}
+
+	private void waitsWhileTheImageGoesOn(ToIntBiFunction<ImagePlus, ImageProcessor> reads) throws Exception {
 		ImagePlus imp = withoutTheTwentyFirst("two lost");
 		assertTrue(new File(tmp.getRoot(), "two lost/f21.tif").delete());
+		ImageProcessor ip = imp.getProcessor();
 		drag('z', 21);
+		assertSame("the image keeps its processor", ip, held(imp));
 		assertTrue(isEmpty(held(imp)));
 		Object[] got = new Object[1];
 		Thread asks = new Thread(() -> {
 			try {
-				got[0] = "it read " + other.Plugin.first(imp);
+				got[0] = "it read " + reads.applyAsInt(imp, ip);
 			}
 			catch (Throwable e) {
 				got[0] = e.getMessage();

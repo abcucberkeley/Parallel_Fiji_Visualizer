@@ -2020,11 +2020,16 @@ public class OpeningWindowTest {
 		}
 
 		private static String fails(Part step) throws Exception {
+			return fails(step, "");
+		}
+
+		/** The same, but "exception" only for one that says this; any other whole. */
+		private static String fails(Part step, String says) throws Exception {
 			Object end = within(later(() -> {
 				step.run();
 				return "no exception";
 			}), 10000);
-			return end instanceof RuntimeException ? "exception" : String.valueOf(end);
+			return end instanceof RuntimeException && String.valueOf(end).contains(says) ? "exception" : String.valueOf(end);
 		}
 
 		/** A composite at a z where only the other channel cannot be read: that one is empty, the channel of the step is right. */
@@ -2684,11 +2689,12 @@ public class OpeningWindowTest {
 		}
 
 		/**
-		 * Who takes the pixels of an empty slice (across) and why it stays empty (down): the file read again and still gone,
-		 * the pause after a read that was slow to fail, a stack that a plugin has around ours, the slice deleted from the stack
-		 * since, and the stack itself gone. Only the first reads anything, but each has to end as it does: the macro, script
-		 * or plugin ended, as many lines in the Log and messages, no lock left, nothing measured or made. Each of the 40 can
-		 * exist: the last by an image that a plugin made of the processor alone.
+		 * Who takes the pixels of an empty slice (across) and why it stays empty (down): the file read again and still gone, the
+		 * pause after a read that was slow to fail, a stack that a plugin has around ours, the slice deleted from the stack since,
+		 * the stack itself gone, and no memory for the plane though the file is back. Only the first and the last read anything,
+		 * but each has to end as it does: the macro, script or plugin ended, as many lines in the Log and messages, no lock left,
+		 * nothing measured or made. Each of the 48 can exist: those of the stack gone by an image that a plugin made of the
+		 * processor alone.
 		 */
 		private static void lostByEveryWay() throws Exception {
 			String[] ways = { "getValue(\"Mean\");", "run(\"Measure\");", "run(\"Duplicate...\", \"title=copy\");", "run(\"Invert\", \"slice\");", "roiManager(\"Measure\");",
@@ -2830,10 +2836,10 @@ public class OpeningWindowTest {
 			check("the LOI Interpolator Tool", "one ", loi.seen.toString());
 			for (Plugin.Tracks tool : new Plugin.Tracks[] { new Plugin.Tracks(), new Plugin.TracksToo() }) {
 				follows.tool = tool;
-				check("a plugin's tool that reads", "exception", fails(follows::tell));
+				check("a plugin's tool that reads", "exception", fails(follows::tell, "fca.tif cannot be read any more"));
 				check("what it got", "", tool.got.toString());
 			}
-			check("one of Fiji's, by itself", "exception", fails(() -> loi.reads(imp)));
+			check("one of Fiji's, by itself", "exception", fails(() -> loi.reads(imp), "fca.tif cannot be read any more"));
 			messages += answered(its, false).size();
 			check("the wheel", "20 21 22 23 22 21 20 ", at.toString());
 			FailedStepTest.until(() -> follows.seen.length() >= 27);

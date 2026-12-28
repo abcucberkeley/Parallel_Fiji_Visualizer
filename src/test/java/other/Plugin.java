@@ -19,6 +19,8 @@ import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.swing.JButton;
@@ -152,6 +154,45 @@ public final class Plugin {
 	/** By the method that no processor can override. */
 	public static int first(ImagePlus imp) {
 		return imp.getProcessor().get(0);
+	}
+
+	/** The same of the array, by a processor that it was handed before. */
+	public static int firstOfArray(ImageProcessor ip) {
+		return java.lang.reflect.Array.getInt(ip.getPixels(), 0);
+	}
+
+	/** A filter that reads once it is let. */
+	public static final class ReadsLater implements PlugInFilter {
+		/** It runs; it may read. */
+		public static volatile CountDownLatch runs, may;
+		/** The opened image, whose lock it has as it reads; or null. */
+		public static volatile ImagePlus locks;
+		/** The opened image, which it brings to this slice instead; or null. */
+		public static volatile ImagePlus steps;
+		public static volatile int to;
+
+		@Override
+		public int setup(String arg, ImagePlus imp) {
+			return DOES_ALL | NO_CHANGES;
+		}
+
+		@Override
+		public void run(ImageProcessor ip) {
+			ImagePlus locked = locks, stepped = steps;
+			locks = steps = null; // (or their planes would be there for ever, and other tests count those)
+			runs.countDown();
+			try {
+				if (!may.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("not let");
+			}
+			catch (InterruptedException e) {
+				throw new IllegalStateException(e);
+			}
+			if (stepped != null) stepped.setSlice(to);
+			else if (locked == null) ip.getPixel(0, 0);
+			else synchronized (locked) {
+				ip.getPixel(0, 0);
+			}
+		}
 	}
 
 	/** A filter that reads the first pixel of the last row. */

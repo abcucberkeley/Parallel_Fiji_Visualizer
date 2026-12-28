@@ -25,6 +25,9 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
@@ -157,21 +160,60 @@ public final class FailedStep {
 
 	/** The ROI Manager takes the image's lock to measure, as a filter does (see isFilters), and has no way to give it back after an exception: nobody could move the image any more. */
 	private static void unlocks(ImagePlus imp, StackTraceElement[] trace) {
-		if (!imp.isLocked() || imp.isLockedByAnotherThread()) return;
-		if (isFilters(trace)) {
-			imp.unlock();
-			return;
+		if (leavesLocked(imp, trace)) imp.unlock();
+	}
+
+	/**
+	 * The same for the others that have the processor of imp. ImageJ's unlock() takes the image's monitor, and another thread can have that of one of
+	 * these, say in its updateAndDraw, whose listener reads imp and waits for that of imp: so this thread must not wait for it while it has imp's.
+	 * Whoever called may have that (ImageJ's setSlice does): then another thread waits for it.
+	 */
+	private static void unlocks(List<ImagePlus> others, ImagePlus imp, StackTraceElement[] trace) {
+		for (ImagePlus i : others) {
+			try {
+				if (!leavesLocked(i, trace)) continue;
+				Thread owner = Thread.currentThread();
+				if (Thread.holdsLock(imp)) UNLOCKS.execute(() -> givesBack(i, owner));
+				else i.unlock();
+			}
+			catch (Throwable none) {
+				// (no memory for the thread, say: the error that is on its way matters more, and so do the other images)
+			}
 		}
+	}
+
+	/** One thread for all of them, which ends when there are none for a second: it may have to wait for an image's monitor, and has none meanwhile. */
+	private static final ThreadPoolExecutor UNLOCKS = new ThreadPoolExecutor(1, 1, 1, TimeUnit.SECONDS, new LinkedBlockingQueue<Runnable>(), r -> {
+		Thread t = new Thread(r, "PFV unlock");
+		t.setDaemon(true);
+		return t;
+	});
+	static {
+		UNLOCKS.allowCoreThreadTimeOut(true);
+	}
+
+	/** What the owner's own unlock() does, which goes back by one lock(): from another thread it would take all, also those of a thread that has locked the image since. */
+	private static void givesBack(ImagePlus imp, Thread owner) {
+		synchronized (imp) {
+			if (!imp.isLocked() || get(ImagePlus.class, imp, "lockingThread") != owner) return;
+			Object count = get(ImagePlus.class, imp, "lockedCount");
+			if (count instanceof Integer && (Integer) count > 1) put(ImagePlus.class, imp, "lockedCount", (Integer) count - 1);
+			else imp.unlock();
+		}
+	}
+
+	/** Whether this thread has locked the image for one of these, which leaves it so after an exception. */
+	private static boolean leavesLocked(ImagePlus imp, StackTraceElement[] trace) {
+		if (!imp.isLocked() || imp.isLockedByAnotherThread()) return false;
+		if (isFilters(trace)) return true;
 		// (the public multiMeasure takes none: the script or plugin that calls it may have locked the image itself)
 		String entered = "";
 		for (StackTraceElement f : trace) if (f.getClassName().equals(ROIS)) entered = f.getMethodName();
-		if (entered.equals("multiMeasure")) return;
+		if (entered.equals("multiMeasure")) return false;
 		// (those that take it, addRoi in ImageJ 1.54f. Not select: a plugin that calls it may have locked the image itself)
 		for (String m : new String[] { "measure", "multiMeasure", "multiPlot", "drawOrFill", "addRoi" })
-			if (has(trace, ROIS, m)) {
-				imp.unlock();
-				return;
-			}
+			if (has(trace, ROIS, m)) return true;
+		return false;
 	}
 
 	/**
@@ -432,8 +474,14 @@ public final class FailedStep {
 			if (!takesData(trace)) return;
 			ImagePlus imp = null;
 			// (also one whose stack a plugin has around this one, or that a plugin gave the processor: the ROI Manager locks that as well)
-			for (ImagePlus i : images()) if (processors(i).contains(by.get()) && (imp == null || isOfStack(i))) imp = i;
-			again(by, imp, trace);
+			for (ImagePlus i : images()) if (processors(i).contains(by.get()) && (imp == null || !isOfStack(imp) && isOfStack(i))) imp = i;
+			List<ImagePlus> others = new ArrayList<ImagePlus>();
+			try {
+				again(by, imp, trace, others);
+			}
+			finally {
+				unlocks(others, imp, trace);
+			}
 		}
 
 		private boolean isOfStack(ImagePlus imp) {
@@ -459,8 +507,9 @@ public final class FailedStep {
 		 * a run(...) and a macro's roiManager("Measure") have to end by each, and what ImageJ drops is to be told. So an Error goes out as an
 		 * exception: ImageJ takes an OutOfMemoryError for its own, in run(...) and in commands as Scale, writes "Out of memory" to the Log and lets
 		 * the macro go on, unless that has a thread of ImageJ's own.
+		 * The others that have the processor too are for the caller to unlock.
 		 */
-		private void again(UnreadPlane.Guard by, ImagePlus imp, StackTraceElement[] trace) {
+		private void again(UnreadPlane.Guard by, ImagePlus imp, StackTraceElement[] trace, List<ImagePlus> others) {
 			synchronized (imp != null ? imp : by) {
 				ImageProcessor ip = by.get();
 				if (by.empty != this || ip == null) return;
@@ -485,7 +534,7 @@ public final class FailedStep {
 					// (each that has the processor: which one ImageJ has locked cannot be told)
 					if (imp != null) {
 						unlocks(imp, trace);
-						for (ImagePlus i : images()) if (i != imp && processors(i).contains(ip)) unlocks(i, trace);
+						for (ImagePlus i : images()) if (i != imp && processors(i).contains(ip)) others.add(i);
 					}
 					String is = still == gone ? why : why(file, still);
 					// (ThreadDeath: ImageJ stops the thread)
@@ -677,9 +726,15 @@ public final class FailedStep {
 		for (WeakReference<ImagePlus> r : empties) {
 			ImagePlus imp = r.get();
 			if (imp == null || (position ? to(imp) != imp.getCurrentSlice() : !all && !Thread.holdsLock(imp))) continue;
-			synchronized (imp) {
-				UnreadPlane.Guard by = emptyOf(imp);
-				if (by != null && (by.get() == get(ImagePlus.class, imp, "ip") || ((Lost) by.empty).isAt(imp))) ((Lost) by.empty).again(by, imp, trace);
+			List<ImagePlus> others = new ArrayList<ImagePlus>();
+			try {
+				synchronized (imp) {
+					UnreadPlane.Guard by = emptyOf(imp);
+					if (by != null && (by.get() == get(ImagePlus.class, imp, "ip") || ((Lost) by.empty).isAt(imp))) ((Lost) by.empty).again(by, imp, trace, others);
+				}
+			}
+			finally {
+				unlocks(others, imp, trace);
 			}
 			return;
 		}
