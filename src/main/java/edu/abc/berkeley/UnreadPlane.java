@@ -150,9 +150,15 @@ public final class UnreadPlane {
 
 	/** The pixels are taken from the processor with this guard. */
 	static void taken(Guard g) {
-		if (g == null) return;
-		Lost lost = g.empty;
-		if (lost != null) lost.taken(g);
+		if (g != null && g.empty != null) asks(g);
+	}
+
+	/** Again if another thread has brought the image to the next lost slice meanwhile (it had its lock): that one's empty plane is no data either. */
+	private static void asks(Guard g) {
+		for (Lost was = null, lost = g.empty; lost != null && lost != was; lost = g.empty) {
+			was = lost;
+			lost.taken(g);
+		}
 	}
 
 	/** One of ImageJ's commands is about to change the pixels, or to read them by the final methods: this is what it calls before. */
@@ -170,10 +176,13 @@ public final class UnreadPlane {
 		Guard g = by.guard();
 		if (g == null) return p;
 		asked(g);
-		if (g.empty == null) return p;
-		taken(g);
-		asked(g);
-		return by.raw();
+		for (Lost was = null, lost = g.empty; lost != null && lost != was; lost = g.empty) {
+			was = lost;
+			lost.taken(g);
+			asked(g);
+			p = by.raw();
+		}
+		return p;
 	}
 
 	private static void asked(Guard g) {
@@ -214,7 +223,7 @@ public final class UnreadPlane {
 		@Override public Object getPixels() { return array(this, super.getPixels()); }
 
 		/** With a guard of its own, as it is given other pixels by itself, and marked by the array that it has now: another thread's step may come between. */
-		@Override public Object clone() { Bytes c = (Bytes) super.clone(); if (guard != null) comes(c.guard = new Guard(c), c.raw()); return c; }
+		@Override public Object clone() { Bytes c = (Bytes) super.clone(); if (c.guard != null) comes(c.guard = new Guard(c), c.raw()); return c; }
 
 		@Override public synchronized void setPixels(Object pixels) { Lost is = comes(guard, pixels); super.setPixels(pixels); given(guard, is); }
 
@@ -265,7 +274,7 @@ public final class UnreadPlane {
 		@Override public Object getPixels() { return array(this, super.getPixels()); }
 
 		/** With a guard of its own, as it is given other pixels by itself, and marked by the array that it has now: another thread's step may come between. */
-		@Override public Object clone() { Shorts c = (Shorts) super.clone(); if (guard != null) comes(c.guard = new Guard(c), c.raw()); return c; }
+		@Override public Object clone() { Shorts c = (Shorts) super.clone(); if (c.guard != null) comes(c.guard = new Guard(c), c.raw()); return c; }
 
 		@Override public void setPixels(Object pixels) { Lost is = comes(guard, pixels); super.setPixels(pixels); given(guard, is); }
 
@@ -317,7 +326,7 @@ public final class UnreadPlane {
 		@Override public Object getPixels() { return array(this, super.getPixels()); }
 
 		/** With a guard of its own, as it is given other pixels by itself, and marked by the array that it has now: another thread's step may come between. */
-		@Override public Object clone() { Floats c = (Floats) super.clone(); if (guard != null) comes(c.guard = new Guard(c), c.raw()); return c; }
+		@Override public Object clone() { Floats c = (Floats) super.clone(); if (c.guard != null) comes(c.guard = new Guard(c), c.raw()); return c; }
 
 		@Override public void setPixels(Object pixels) { Lost is = comes(guard, pixels); super.setPixels(pixels); given(guard, is); }
 
@@ -371,7 +380,7 @@ public final class UnreadPlane {
 		@Override public Object getPixels() { return array(this, super.getPixels()); }
 
 		/** With a guard of its own, as it is given other pixels by itself, and marked by the array that it has now: another thread's step may come between. */
-		@Override public Object clone() { Colors c = (Colors) super.clone(); if (guard != null) comes(c.guard = new Guard(c), c.raw()); return c; }
+		@Override public Object clone() { Colors c = (Colors) super.clone(); if (c.guard != null) comes(c.guard = new Guard(c), c.raw()); return c; }
 
 		@Override public void setPixels(Object pixels) { Lost is = comes(guard, pixels); super.setPixels(pixels); given(guard, is); }
 

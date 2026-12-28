@@ -196,13 +196,18 @@ public final class Plugin {
 		return got;
 	}
 
-	/** A plugin's tool that reads the pixels it is handed. */
-	public static final class Tracks extends fiji.tool.AbstractTrackingTool {
+	/** A plugin's tool that reads the pixels it is handed, by the method that no processor can override; the class it is of is told of the slice by SliceObserver. */
+	public static class Tracks extends fiji.tool.AbstractTrackingTool {
+		public final StringBuffer got = new StringBuffer();
+
 		@Override
 		protected void optimizeRoi(ij.process.ImageProcessor ip) {
-			ip.getPixel(1, 1);
+			got.append(ip.get(1)).append(' ');
 		}
+	}
 
+	/** One that has a sliceChanged of its own, as Fiji's have. */
+	public static final class TracksToo extends Tracks {
 		@Override
 		public void sliceChanged(ImagePlus image) {
 			super.sliceChanged(image);

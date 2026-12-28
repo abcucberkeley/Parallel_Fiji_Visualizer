@@ -103,6 +103,7 @@ public final class FastPlanes {
 
 		@Override
 		public ImageProcessor getProcessor(int n) {
+			boolean early = this.early; // (once: another thread ends it)
 			if (!(own || checked || early) || !known || n < 1 || n > getSize()) return super.getProcessor(n);
 			Object pixels = getPixels(n);
 			ImageProcessor ip = own || checked ? FastDrawing.empty(getWidth(), getHeight(), pixels, getColorModel(), own, early) : null;

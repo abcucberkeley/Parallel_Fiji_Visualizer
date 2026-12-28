@@ -1212,6 +1212,63 @@ public class FailedStepTest {
 		assertTrue("brightest " + most, most > 70000);
 	}
 
+	/** An image that a script has made of the opened one's processor goes with it to a lost slice. A filter locks that one, and it is free after the error too. */
+	@Test
+	public void anotherImageWithTheProcessorIsNotLeftLocked() throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("shared");
+		ImagePlus shares = new ImagePlus("shares", imp.getProcessor());
+		drag('z', 21);
+		assertSame(held(imp), held(shares));
+		assertTrue(isEmpty(held(shares)));
+		ImagePlus was = WindowManager.getTempCurrentImage();
+		WindowManager.setTempCurrentImage(shares);
+		try {
+			IJ.runPlugIn("ij.plugin.filter.Filters", "invert");
+			fail("an empty slice was inverted");
+		}
+		catch (IllegalStateException e) {
+			assertTrue("" + e, e.getMessage().contains("f20.tif" + GONE));
+		}
+		finally {
+			WindowManager.setTempCurrentImage(was);
+		}
+		assertFalse("the one that the filter had", shares.isLocked());
+		assertFalse("the opened one", imp.isLocked());
+	}
+
+	/** A script that waits for the image's lock at a lost slice while another thread brings the image to the next lost one gets the error of that, and not its empty plane. */
+	@Test
+	public void whoWaitsWhileTheImageGoesToTheNextLostSliceGetsTheError() throws Exception {
+		ImagePlus imp = withoutTheTwentyFirst("two lost");
+		assertTrue(new File(tmp.getRoot(), "two lost/f21.tif").delete());
+		drag('z', 21);
+		assertTrue(isEmpty(held(imp)));
+		Object[] got = new Object[1];
+		Thread asks = new Thread(() -> {
+			try {
+				got[0] = "it read " + other.Plugin.first(imp);
+			}
+			catch (Throwable e) {
+				got[0] = e.getMessage();
+			}
+		}, "asks");
+		synchronized (imp) {
+			asks.start();
+			assertTrue("it does not wait", until(() -> asks.getState() == Thread.State.BLOCKED));
+			try {
+				imp.setSlice(22);
+				fail("slice 22 is lost too");
+			}
+			catch (IllegalStateException e) {
+				assertTrue("" + e, e.getMessage().contains("f21.tif" + GONE));
+			}
+			assertEquals(22, imp.getCurrentSlice());
+			assertTrue("the next empty plane", isEmpty(held(imp)));
+		}
+		asks.join(20000);
+		assertTrue("" + got[0], String.valueOf(got[0]).contains("f21.tif" + GONE));
+	}
+
 	/** Without memory for a folder's plane the window gets an empty one too, and the message names that and not a damaged file. */
 	@Test
 	public void aFoldersPlaneWithoutMemory() throws Exception {

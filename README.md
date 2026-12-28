@@ -214,11 +214,12 @@ you come to them.
   for each cause, and the Log lists every such file. (The ROI Manager's Measure
   and its buttons that go over slices say so each time, also in the Log, as
   rows, a plot or files are missing then. A plugin's button does so too if its
-  own handler moves the image or measures the slice shown; what else a plugin does on Java's event thread
-  has a line in the Log each time, but one message for each cause. A plugin
-  that works on a thread of its own is told of only once for each cause, and
-  one that reads the stack without moving the image not at all: check for
-  missing rows.) **The empty slice is not data:** a command, macro, script or
+  own handler moves the image or measures the slice shown; what else a plugin
+  does on Java's event thread has a line in the Log each time, but one message
+  for each cause. A plugin that works on a thread of its own is told of only
+  once for each cause, and one that reads the stack without moving the image not
+  at all: check for missing rows.)
+  **The empty slice is not data:** a command, macro, script or
   plugin that takes the pixels of the slice shown (Measure, Crop, saving it as
   PNG, Show Info) has it read again. If it can be read by then, it gets the
   slice, and the window shows it too; else it stops with an error, as does what
@@ -236,7 +237,9 @@ you come to them.
   says so; they are not data either. Damage is noticed only where the data can
   no longer be decompressed. Otherwise a slice shows wrong pixels, often zeros,
   without a message: if one slice of a TIFF or Zarr is reported, check the
-  others before you measure.
+  others before you measure. **A chunk file that is missing from a Zarr is not
+  noticed at all:** Zarr has it stand for its fill value, mostly zeros. After you
+  have copied a Zarr, check that all its files have arrived.
 
   **In these cases the empty slice, or the slice before, is still taken for data
   without an error:**
@@ -251,12 +254,16 @@ you come to them.
   - A script or plugin that measures an image while something else moves it, also
     a plugin that measures at each change, can get parts of the empty slice. Let
     one and the same script move the image and measure.
-  - A plugin that keeps the image's processor from before and reads it with
-    `get` or `getf` gets the zeros. So do ImageJ's live plot and live histogram,
-    the Pixel Inspector, the value under the mouse and the automatic threshold of
-    the Threshold window, for as long as the window is there.
-  - Saving as JPEG and a screenshot take the picture in the window: the empty
-    slice, with the text over it. With ImageJ's Undo switched off
+  - A script or command that has the image's processor as a parameter
+    (`#@ ij.process.ImageProcessor ip`), and a plugin that keeps it from before,
+    get the zeros if they read it with `get` or `getf`, also when the file is
+    back. In a script take `#@ ImagePlus imp` and `imp.getProcessor()` instead.
+  - ImageJ's live plot and live histogram, the Pixel Inspector, the value under
+    the mouse and the automatic threshold of the Threshold window take the zeros,
+    for as long as the window is there.
+  - Saving as JPEG, saving a composite as PNG, a screenshot and a script's
+    `imp.getImage()` take the picture in the window: the empty slice or channel,
+    with the text over it. With ImageJ's Undo switched off
     (`Prefs.disableUndo`) a filter changes that picture without an error.
 
   A plugin that reads the pixels at each turn of the wheel, and is told of it

@@ -2699,7 +2699,7 @@ public class OpeningWindowTest {
 			RoiManager rm = new RoiManager();
 			rm.addRoi(new Roi(1, 1, 5, 5)); // (of no slice: it is measured where the image is)
 			try {
-				for (String reason : new String[] { "read again", "the pause", "a stack around", "the slice deleted", "the stack gone" }) {
+				for (String reason : new String[] { "read again", "the pause", "a stack around", "the slice deleted", "the stack gone", "no memory" }) {
 					File dir = new File(path, "ways" + losts++);
 					ImagePlus opened = forty("a folder", dir);
 					ij.ParallelVirtualStack its = (ij.ParallelVirtualStack) opened.getStack();
@@ -2715,6 +2715,17 @@ public class OpeningWindowTest {
 					Object lost = UnreadPlane.emptyOf(ip).empty;
 					if (reason.equals("the pause")) FailedStepTest.field(lost.getClass(), "until").set(lost, System.nanoTime() + 3_600_000_000_000L);
 					if (reason.equals("the slice deleted")) its.deleteSlice(21);
+					if (reason.equals("no memory")) {
+						Files.copy(new File(dir, "fcb.tif").toPath(), new File(dir, "fca.tif").toPath());
+						HeapFit.allocatedForTests = new ArrayList<java.lang.ref.WeakReference<Object>>() {
+							private static final long serialVersionUID = 1L;
+
+							@Override
+							public boolean add(java.lang.ref.WeakReference<Object> plane) {
+								throw new OutOfMemoryError("Java heap space");
+							}
+						};
+					}
 					ImagePlus imp = steps;
 					if (reason.equals("the stack gone")) {
 						((java.lang.ref.WeakReference<?>) FailedStepTest.field(lost.getClass(), "stack").get(lost)).clear();
@@ -2729,6 +2740,7 @@ public class OpeningWindowTest {
 						check(reason + ", " + ways[k] + ", nothing taken", true, end.contains(", 0 rows, 0 images more, unlocked, empty"));
 						check(reason + ", " + ways[k] + ", went on", false, end.startsWith("went on"));
 					}
+					HeapFit.allocatedForTests = null;
 					closed(imp);
 					if (imp != steps) closed(steps);
 				}
@@ -2738,12 +2750,18 @@ public class OpeningWindowTest {
 				check("a plugin's button", true, first[7].startsWith("pressed, 1 lines, 0 of a macro's end, messages [Slice N: ") && first[7].contains("dropped 1"));
 			}
 			finally {
+				HeapFit.allocatedForTests = null;
 				Thread.setDefaultUncaughtExceptionHandler(before);
 				EventQueue.invokeAndWait(() -> {
 					rm.reset();
 					rm.close();
 				});
 			}
+		}
+
+		/** Without memory it is the same but for the reason named. */
+		private static String asIfGone(String text) {
+			return text.replace("fca.tif: Not enough memory to read the plane: The heap ran short while 1 planes were allocated; they have been dropped", "fca.tif cannot be read any more: since it was opened it was moved, renamed or deleted, or its disk cannot be reached");
 		}
 
 		/** What becomes of it, and of all that it could leave behind. */
@@ -2768,9 +2786,9 @@ public class OpeningWindowTest {
 			}
 			// (what ImageJ drops has its message as that is asked for on the event thread)
 			List<String> messages = new ArrayList<String>();
-			for (String m : answered(its, false)) messages.add(m.replaceAll("(?s).*?Slice \\d+: ", "Slice N: ").replaceAll("\\s+", " "));
+			for (String m : answered(its, false)) messages.add(asIfGone(m).replaceAll("(?s).*?Slice \\d+: ", "Slice N: ").replaceAll("\\s+", " "));
 			linesCame();
-			String log = String.valueOf(IJ.getLog());
+			String log = asIfGone(String.valueOf(IJ.getLog()));
 			for (Frame x : Frame.getFrames()) if (x instanceof TextWindow && x.getTitle().equals("Exception")) EventQueue.invokeAndWait(x::dispose);
 			short[] pixels = (short[]) UnreadPlane.raw((ImageProcessor) FailedStepTest.field(ImagePlus.class, "ip").get(imp));
 			String is = (end instanceof Throwable ? "an exception" : end == null || way.endsWith(";") && !"went on".equals(end) ? "ended" : end) + ", " + (log.split("cannot be read any more", -1).length - 1) + " lines, "
@@ -2808,16 +2826,14 @@ public class OpeningWindowTest {
 			check("at the lost slice", true, FailedStepTest.until(() -> imp.getCurrentSlice() == 21));
 			settle();
 			LOI_Interpolator_Tool loi = new LOI_Interpolator_Tool();
-			String reads = "none";
-			try {
-				loi.sliceChanged(imp);
-				new Plugin.Tracks().sliceChanged(imp);
-			}
-			catch (IllegalStateException e) {
-				reads = "" + e.getMessage();
-			}
+			loi.sliceChanged(imp);
 			check("the LOI Interpolator Tool", "one ", loi.seen.toString());
-			check("a plugin's tool that reads", true, reads.startsWith("fca.tif cannot be read"));
+			for (Plugin.Tracks tool : new Plugin.Tracks[] { new Plugin.Tracks(), new Plugin.TracksToo() }) {
+				follows.tool = tool;
+				check("a plugin's tool that reads", "exception", fails(follows::tell));
+				check("what it got", "", tool.got.toString());
+			}
+			check("one of Fiji's, by itself", "exception", fails(() -> loi.reads(imp)));
 			messages += answered(its, false).size();
 			check("the wheel", "20 21 22 23 22 21 20 ", at.toString());
 			FailedStepTest.until(() -> follows.seen.length() >= 27);

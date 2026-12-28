@@ -17,9 +17,8 @@ import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -156,9 +155,13 @@ public final class FailedStep {
 		return imp.getWindow() instanceof StackWindow && (imp.isDisplayedHyperStack() || imp instanceof CompositeImage) && !((StackWindow) imp.getWindow()).validDimensions();
 	}
 
-	/** The ROI Manager takes the image's lock to measure, and has no way to give it back after an exception: nobody could move the image any more. */
+	/** The ROI Manager takes the image's lock to measure, as a filter does (see isFilters), and has no way to give it back after an exception: nobody could move the image any more. */
 	private static void unlocks(ImagePlus imp, StackTraceElement[] trace) {
 		if (!imp.isLocked() || imp.isLockedByAnotherThread()) return;
+		if (isFilters(trace)) {
+			imp.unlock();
+			return;
+		}
 		// (the public multiMeasure takes none: the script or plugin that calls it may have locked the image itself)
 		String entered = "";
 		for (StackTraceElement f : trace) if (f.getClassName().equals(ROIS)) entered = f.getMethodName();
@@ -283,8 +286,9 @@ public final class FailedStep {
 		return all;
 	}
 
+	/** The images that can be found, those with a window first, in the order that they were shown. */
 	private Set<ImagePlus> images() {
-		Set<ImagePlus> all = Collections.newSetFromMap(new IdentityHashMap<ImagePlus, Boolean>());
+		Set<ImagePlus> all = new LinkedHashSet<ImagePlus>();
 		for (Window w : Window.getWindows()) if (w instanceof ImageWindow && !((ImageWindow) w).isClosed()) all.add(((ImageWindow) w).getImagePlus());
 		for (int id : Interpreter.getBatchModeImageIDs()) all.add(Interpreter.getBatchModeImage(id));
 		all.add(WindowManager.getTempCurrentImage());
@@ -452,7 +456,9 @@ public final class FailedStep {
 		/**
 		 * Has the processor's plane read again, and shown; or the caller gets the exception. As ImageJ's own step has it, from the read to the
 		 * drawing: another thread's step must not come between. Every error goes out by the one catch here, whether something was read or not:
-		 * a run(...) and a macro's roiManager("Measure") have to end by each, and what ImageJ drops is to be told.
+		 * a run(...) and a macro's roiManager("Measure") have to end by each, and what ImageJ drops is to be told. So an Error goes out as an
+		 * exception: ImageJ takes an OutOfMemoryError for its own, in run(...) and in commands as Scale, writes "Out of memory" to the Log and lets
+		 * the macro go on, unless that has a thread of ImageJ's own.
 		 */
 		private void again(UnreadPlane.Guard by, ImagePlus imp, StackTraceElement[] trace) {
 			synchronized (imp != null ? imp : by) {
@@ -476,11 +482,16 @@ public final class FailedStep {
 					long to = System.nanoTime();
 					// (gone: nothing was read)
 					if (still != gone && to - from > 1_000_000_000L) until = to + 3 * (to - from);
-					if (imp != null) unlocks(imp, trace);
-					if (imp != null && isFilters(trace) && !imp.isLockedByAnotherThread()) imp.unlock();
+					// (each that has the processor: which one ImageJ has locked cannot be told)
+					if (imp != null) {
+						unlocks(imp, trace);
+						for (ImagePlus i : images()) if (i != imp && processors(i).contains(ip)) unlocks(i, trace);
+					}
 					String is = still == gone ? why : why(file, still);
-					if (dropped && log(is, true)) logged.set(still);
-					Throwable e = out(file, still);
+					// (ThreadDeath: ImageJ stops the thread)
+					Throwable lost = still instanceof Error && !(still instanceof ThreadDeath) ? new IllegalStateException(is, still) : still;
+					if (dropped && log(is, true)) logged.set(lost);
+					Throwable e = out(file, lost);
 					if (tells) tell(imp, isOfStack(imp) ? n : (Integer) get(ImagePlus.class, imp, "currentSlice"), file, is, anew && open.get() == 0);
 					if (e instanceof Error) throw (Error) e;
 					throw (RuntimeException) e;
@@ -562,7 +573,7 @@ public final class FailedStep {
 		}
 		if (k == trace.length) return outside;
 		String by = trace[k].getClassName();
-		if (handed && LOOKS.contains(by.equals("fiji.tool.AbstractTrackingTool") && k + 1 < trace.length ? trace[k + 1].getClassName() : by)) return false;
+		if (handed && (LOOKS.contains(by) || by.equals(TRACKING) && trace[k].getMethodName().equals("sliceChanged") && k + 1 < trace.length && TRACKS.contains(trace[k + 1].getClassName()))) return false;
 		if (handed && by.startsWith("ij.") && !READS.contains(by) && !(by.equals("ij.macro.Functions") && trace[k].getMethodName().equals("getProcessor") && trace[k + 1].getMethodName().equals("getPixel"))
 			&& !(by.equals("ij.plugin.filter.PlugInFilterRunner") && has(trace, "ij.IJ", "runUserPlugIn"))) return false;
 		for (; k < trace.length; k++) {
@@ -578,10 +589,15 @@ public final class FailedStep {
 	 * Classes of Fiji's that ask for the processor and take no pixels. The first does so before each of ImageJ2's commands and
 	 * scripts, whether that wants an image or not: it is they who take them. The others follow an image, for a tool say, and only
 	 * look whether it is another processor: also at each turn of the wheel before ImageJ's window has it, which would never leave the slice.
-	 * The three tools hand it to a method of their own that makes no use of it, by AbstractTrackingTool, which other plugins' tools can read it by.
 	 */
-	private static final Set<String> LOOKS = new HashSet<String>(Arrays.asList("net.imagej.legacy.plugin.ActiveImagePlusPreprocessor", "fiji.tool.SliceObserver", "fiji.util.CurrentSlice",
-		"sc.fiji.timelapse.LOI_Interpolator_Tool", "sc.fiji.timelapse.Peak_Counter_Tool", "selection.Select_Points"));
+	private static final Set<String> LOOKS = new HashSet<String>(Arrays.asList("net.imagej.legacy.plugin.ActiveImagePlusPreprocessor", "fiji.tool.SliceObserver", "fiji.util.CurrentSlice"));
+
+	/**
+	 * Fiji's tools of this class are handed the processor by its sliceChanged, which these three call from their own, and make no use of it. Another
+	 * plugin's tool can read it, also by the methods that nobody sees: if it has no sliceChanged of its own, that of the class is called by SliceObserver.
+	 */
+	private static final String TRACKING = "fiji.tool.AbstractTrackingTool";
+	private static final Set<String> TRACKS = new HashSet<String>(Arrays.asList("sc.fiji.timelapse.LOI_Interpolator_Tool", "sc.fiji.timelapse.Peak_Counter_Tool", "selection.Select_Points"));
 
 	/** ImageJ's commands that read the processor they are handed by methods that cannot be overridden (get, getf, getInterpolatedValue), or by createMask. */
 	private static final Set<String> READS = new HashSet<String>(Arrays.asList("ij.plugin.Thresholder", "ij.plugin.Straightener", "ij.plugin.Binner", "ij.plugin.PNM_Writer", "ij.gui.ProfilePlot", "ij.gui.Line"));

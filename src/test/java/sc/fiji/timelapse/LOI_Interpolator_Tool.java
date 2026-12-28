@@ -17,4 +17,9 @@ public final class LOI_Interpolator_Tool extends AbstractTrackingTool {
 	public void sliceChanged(ImagePlus image) {
 		super.sliceChanged(image);
 	}
+
+	/** Asks for the processor by itself, which the real one does not. */
+	public int reads(ImagePlus image) {
+		return image.getProcessor().get(1);
+	}
 }

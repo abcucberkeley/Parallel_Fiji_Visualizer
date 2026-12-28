@@ -17,6 +17,8 @@ public final class SliceObserver implements ImageListener, MouseWheelListener, A
 	private int slice;
 	/** The slices it saw the image come to. */
 	public final StringBuffer seen = new StringBuffer();
+	/** The tool that it tells of them, if any. */
+	public AbstractTrackingTool tool;
 
 	public SliceObserver(ImagePlus image, Scrollbar slider) {
 		this.image = image;
@@ -24,6 +26,11 @@ public final class SliceObserver implements ImageListener, MouseWheelListener, A
 		notifyIfChanged();
 		image.getWindow().addMouseWheelListener(this);
 		slider.addAdjustmentListener(this);
+	}
+
+	/** Tells the tool, as at a new slice. */
+	public void tell() {
+		tool.sliceChanged(image);
 	}
 
 	private void notifyIfChanged() {
