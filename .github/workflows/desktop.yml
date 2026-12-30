@@ -12,7 +12,7 @@ permissions:
 
 env:
   # The last release, to compare with: its tag (v...: the jar as published), or a commit, which is built here.
-  LAST: v1.8.2
+  LAST: v1.8.3
 
 jobs:
   build:
