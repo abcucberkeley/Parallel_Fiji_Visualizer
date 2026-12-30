@@ -169,6 +169,7 @@ public final class FailedStep {
 	 * Whoever called may have that (ImageJ's setSlice does): then another thread waits for it.
 	 */
 	private static void unlocks(List<ImagePlus> others, ImagePlus imp, StackTraceElement[] trace) {
+		if (others.isEmpty()) return; // (the usual case, which so makes no object where memory has run out)
 		for (ImagePlus i : others) {
 			try {
 				if (!leavesLocked(i, trace)) continue;
@@ -194,11 +195,16 @@ public final class FailedStep {
 
 	/** What the owner's own unlock() does, which goes back by one lock(): from another thread it would take all, also those of a thread that has locked the image since. */
 	private static void givesBack(ImagePlus imp, Thread owner) {
-		synchronized (imp) {
-			if (!imp.isLocked() || get(ImagePlus.class, imp, "lockingThread") != owner) return;
-			Object count = get(ImagePlus.class, imp, "lockedCount");
-			if (count instanceof Integer && (Integer) count > 1) put(ImagePlus.class, imp, "lockedCount", (Integer) count - 1);
-			else imp.unlock();
+		try {
+			synchronized (imp) {
+				if (!imp.isLocked() || get(ImagePlus.class, imp, "lockingThread") != owner) return;
+				Object count = get(ImagePlus.class, imp, "lockedCount");
+				if (count instanceof Integer && (Integer) count > 1) put(ImagePlus.class, imp, "lockedCount", (Integer) count - 1);
+				else imp.unlock();
+			}
+		}
+		catch (Throwable none) {
+			// (out of memory again, say: the thread goes on to the next image)
 		}
 	}
 
