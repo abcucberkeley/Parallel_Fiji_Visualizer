@@ -206,6 +206,7 @@ JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_parallelWriteZa
 	 jlong jChunkX, jlong jChunkY, jlong jChunkZ, jint, jstring jCname,
 	 jint jUseUuid, jlong jBits)
 {
+	pfv::endTeamWithThread();
 	const uint64_t h = (uint64_t)(jEndX - jStartX), w = (uint64_t)(jEndY - jStartY), d = (uint64_t)(jEndZ - jStartZ);
 	writeZarr(env, fileName, slices, h * w, { h, w, d }, { (uint64_t)jChunkX, (uint64_t)jChunkY, (uint64_t)jChunkZ },
 		{ w, 1, w * h }, jCname, (uint64_t)jBits, jUseUuid != 0);
@@ -216,6 +217,7 @@ JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_parallelWriteZa
 	(JNIEnv* env, jobject, jstring fileName, jobjectArray slices, jlongArray jShape, jlongArray jChunks,
 	 jlongArray jStrides, jstring jCname, jlong jBits)
 {
+	pfv::endTeamWithThread();
 	const std::vector<uint64_t> shape = toVector(env, jShape);
 	writeZarr(env, fileName, slices, shape.size() >= 2 ? shape[0] * shape[1] : 0, shape, toVector(env, jChunks),
 		toVector(env, jStrides), jCname, (uint64_t)jBits, true);
@@ -227,6 +229,7 @@ JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_parallelWriteZa
 JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_writeZarrMetadata
 	(JNIEnv* env, jobject, jstring fileName, jlongArray jShape, jlongArray jChunks, jstring jCname, jint jBits)
 {
+	pfv::endTeamWithThread();
 	const std::vector<uint64_t> shape = toVector(env, jShape), chunks = toVector(env, jChunks);
 	if (!checkArray(env, shape, chunks, shape, (uint64_t)jBits)) return;
 	pfv::NativePath file;
@@ -242,6 +245,7 @@ JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_writeZarrPlanes
 	(JNIEnv* env, jobject, jstring fileName, jlong address, jlong capacity, jlongArray jShape, jlongArray jChunks,
 	 jlongArray jStart, jlongArray jEnd, jlongArray jStrides, jstring jCname, jint jBits, jboolean jUseUuid)
 {
+	pfv::endTeamWithThread();
 	const std::vector<uint64_t> shape = toVector(env, jShape), chunks = toVector(env, jChunks);
 	const std::vector<uint64_t> start = toVector(env, jStart), end = toVector(env, jEnd), strides = toVector(env, jStrides);
 	if (!checkArray(env, shape, chunks, strides, (uint64_t)jBits)) return;
@@ -303,5 +307,6 @@ JNIEXPORT jlong JNICALL Java_edu_abc_berkeley_ParallelWriteNative_keptZarrBuffer
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*)
 {
 	pfv::primeUnwinder();
+	pfv::stayLoaded((const void*)&JNI_OnLoad);
 	return JNI_VERSION_1_6;
 }

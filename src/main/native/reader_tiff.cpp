@@ -708,6 +708,7 @@ jobjectArray readConverted(JNIEnv* env, const Request& r, const ImageJStack& s, 
 
 template <typename T>
 jobjectArray readTiff(JNIEnv* env, jstring fileName, jlongArray jInfo, jlong zStart, jlong zEnd, jobjectArray dest) {
+	pfv::endTeamWithThread();
 	Request r;
 	if (!request(env, fileName, jInfo, zStart, zEnd, sizeof(T), r)) return nullptr;
 	const pfv::ThreadCap cap(threadsFor(r.info, zStart, zEnd));
@@ -722,6 +723,7 @@ template <typename UnsignedT, typename JavaT>
 jobjectArray readTiffShifted(JNIEnv* env, jstring fileName, jlongArray jInfo, jlong zStart, jlong zEnd,
 	UnsignedT mask, jobjectArray dest)
 {
+	pfv::endTeamWithThread();
 	Request r;
 	if (!request(env, fileName, jInfo, zStart, zEnd, sizeof(UnsignedT), r)) return nullptr;
 	const pfv::ThreadCap cap(threadsFor(r.info, zStart, zEnd));
@@ -732,6 +734,7 @@ jobjectArray readTiffShifted(JNIEnv* env, jstring fileName, jlongArray jInfo, jl
 // no other numeric types.
 template <typename NativeT>
 jobjectArray readTiffAsFloat(JNIEnv* env, jstring fileName, jlongArray jInfo, jlong zStart, jlong zEnd, jobjectArray dest) {
+	pfv::endTeamWithThread();
 	Request r;
 	if (!request(env, fileName, jInfo, zStart, zEnd, sizeof(NativeT), r)) return nullptr;
 	const pfv::ThreadCap cap(threadsFor(r.info, zStart, zEnd));
@@ -800,6 +803,7 @@ JNIEXPORT jobjectArray JNICALL Java_edu_abc_berkeley_ParallelReadNative_parallel
 // pixels: one plane per slice.
 JNIEXPORT jobjectArray JNICALL Java_edu_abc_berkeley_ParallelReadNative_parallelReadTiffRGB8 PFV_TIFF_READ_ARGS
 {
+	pfv::endTeamWithThread();
 	Request r;
 	if (!request(env, fileName, info, zStart, zEnd, 1, r)) return nullptr;
 	if (r.info.samples < 3) {
@@ -908,6 +912,7 @@ namespace {
 // hold as the file is now, which takes another open: the links of a file that
 // lead back, or nowhere, never do, and each read by its places would fail.
 jlongArray describe(JNIEnv* env, jstring fileName, bool places, bool checked = false) {
+	pfv::endTeamWithThread();
 	pfv::NativePath path;
 	if (!pfv::nativePath(env, fileName, path)) return nullptr;
 	TiffInfo info;

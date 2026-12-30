@@ -187,11 +187,11 @@ mvn -B -ntp package -Pnative              # the suite, as CI runs it
 python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or newer, seconds
 ```
 
-- A pass is `BUILD SUCCESS`. Before a commit the suite passes with `-Pnative`. No linter or formatter: follow the
+- A pass is `BUILD SUCCESS`. Before a commit the suite passes with `-Pnative`. No linter: follow the
   surrounding code.
 - It needs no display (`OpeningWindowTest` skips; tests of stepping skip with one); unset `DISPLAY` remotely (an
   unreachable X server fails tests).
-- Without `-Pnative` the tests that need the natives skip (on Linux 107 of 212).
+- Without `-Pnative` the tests that need the natives skip (on Linux 108 of 213).
 - CI checks the staged natives, zipped: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (others: `tests.yml`).
 
@@ -207,8 +207,8 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 
 - `.github/workflows/tests.yml`: every push except those that change only `.md` files, and by hand. Builds the
   natives and runs the suite on ubuntu-24.04, windows-2025 and macos-15, checks the natives (build paths, zstd,
-  OpenMP symbol versions, Mach-O load commands), then tests macOS 15's on macos-26. Runs take 9 to 13 minutes
-  (dependencies cached). It publishes nothing.
+  OpenMP symbol versions, Mach-O load commands), then tests macOS 15's on macos-26. Runs take 9 to 13 minutes.
+  It publishes nothing.
 - `.github/workflows/agents-md.yml`: every push, Markdown-only ones included, and by hand: this file's check.
 - `.github/workflows/desktop.yml`: by hand, before each release: tries the jar in Fiji on Windows (Java 21 and 8),
   macOS 15 and 26 and Linux, beside the last release (`LAST` in it); read its summary.
@@ -216,9 +216,10 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 ### Conventions
 
 - What the plugin reads and saves (pixels, dimensions, calibration, metadata, files) stays the same unless a
-  change is meant to alter it; the code builds with all three systems' compilers above.
-- Each JNI source sees only its own library's headers: both have a `helperfunctions.h` with the same include guard.
-- The natives name no folder of the machine that built them.
+  change is meant to alter it; the code builds with all the compilers above.
+- Each JNI source sees only its own library's headers: both have a `helperfunctions.h` with one include guard.
+- The natives name no folder of the build machine.
+- JNI calls that start OpenMP threads begin with `pfv::endTeamWithThread()` (`jni_marshal.h`).
 - Bumping cpp-tiff or cpp-zarr: `CPP_TIFF_VERSION`, `CPP_ZARR_VERSION` and their `SHA256` pins in
   `src/main/native/CMakeLists.txt`, with the zstd version `check_natives_zstd.py` expects (`ZSTD_VERSION`).
 - Commit messages: one past-tense sentence, what and why. Comments say why.

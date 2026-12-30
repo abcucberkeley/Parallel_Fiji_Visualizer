@@ -10,6 +10,10 @@
 
 #include <omp.h>
 
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
+
 #ifdef _WIN32
 // For the short forms of paths (see nativePath), without windows.h's min and
 // max macros or its rarely used headers
@@ -361,6 +365,49 @@ public:
 	ThreadCap(const ThreadCap&) = delete;
 	ThreadCap& operator=(const ThreadCap&) = delete;
 };
+
+// Has the OpenMP threads of the calling thread ended before it ends itself;
+// every JNI call that can start some says so first. On macOS only: elsewhere
+// it does nothing.
+//
+// Each thread that runs a parallel region gets OpenMP threads of its own, which
+// wait for its next one. When it ends, GCC's libgomp ends them and frees what
+// they share, without waiting until they are gone. On macOS the last of them can
+// still be in the call that woke the ending thread: libgomp's gomp_sem_post
+// (GCC's libgomp/config/posix/sem.c) unlocks first and then signals a condition
+// variable that lies in the freed memory, and macOS's pthread_cond_signal
+// writes to it. That can change a value in whatever has the memory by then: wrong
+// data without a word, or a crash later, in any code. Linux's libgomp (futexes)
+// and Windows' (winpthreads' semaphores) do not use that file.
+//
+// omp_pause_resource_all ends the calling thread's OpenMP threads too, but
+// joins them before it frees anything. It touches no other thread's, and does
+// nothing where there are none. Called after every read it would start all
+// threads anew for the next one, so a thread_local's destructor calls it, once,
+// as the thread ends. macOS runs those before the pthread keys' destructors,
+// one of which is libgomp's.
+#ifdef __APPLE__
+struct TeamEnd {
+	bool needed = false;
+	~TeamEnd() { if (needed) omp_pause_resource_all(omp_pause_hard); }
+};
+
+inline void endTeamWithThread() {
+	static thread_local TeamEnd end;
+	end.needed = true;
+}
+
+// From JNI_OnLoad of each JNI library, with a function of its own: Java may
+// unload it (with the class loader of the plugins) while threads live that will
+// run the destructor above, so it stays loaded.
+inline void stayLoaded(const void* function) {
+	Dl_info self;
+	if (dladdr(function, &self) != 0) dlopen(self.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+}
+#else
+inline void endTeamWithThread() {}
+inline void stayLoaded(const void*) {}
+#endif
 
 // Copy n equally sized planes with all cores in ONE parallel region. Forking
 // a region costs a thread wake-up (milliseconds once the OpenMP threads have

@@ -398,6 +398,7 @@ template <typename S, typename D, typename Conv>
 jobjectArray readToJava(JNIEnv* env, jstring fileName, jlongArray jStart, jlongArray jEnd, jintArray jAxes,
                         jobjectArray dest, Conv conv)
 {
+	pfv::endTeamWithThread();
 	if (jAxes == nullptr || env->GetArrayLength(jAxes) != 5) {
 		pfv::throwRuntime(env, "The axes of a Zarr read must be {x, y, z, c, t}");
 		return nullptr;
@@ -487,6 +488,7 @@ jobjectArray readToJava(JNIEnv* env, jstring fileName, jlongArray jStart, jlongA
 // exception; fn may itself throw std::string codes.
 template <typename Fn>
 void withZarr(JNIEnv* env, jstring fileName, Fn fn) {
+	pfv::endTeamWithThread();
 	pfv::NativePath path;
 	if (!pfv::nativePath(env, fileName, path)) return;
 	try {
@@ -690,5 +692,6 @@ JNIEXPORT jstring JNICALL Java_edu_abc_berkeley_ParallelReadNative_describeZarrR
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*)
 {
 	pfv::primeUnwinder();
+	pfv::stayLoaded((const void*)&JNI_OnLoad);
 	return JNI_VERSION_1_6;
 }

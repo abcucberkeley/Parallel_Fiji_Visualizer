@@ -51,6 +51,7 @@ JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_parallelWriteTi
 	(JNIEnv* env, jobject, jstring fileName, jobjectArray slices, jint x, jint y,
 	 jint z, jint bits)
 {
+	pfv::endTeamWithThread();
 	if (bits != 8 && bits != 16 && bits != 32) {
 		pfv::throwRuntime(env, "Unsupported bit depth for TIFF writing (expected 8, 16 or 32)");
 		return;
@@ -102,6 +103,7 @@ JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_putPlanes
 	(JNIEnv* env, jobject, jlong address, jlong capacity, jobjectArray slices, jint count, jlong planeElems,
 	 jint bits, jlong first, jlong stride)
 {
+	pfv::endTeamWithThread();
 	if ((bits != 8 && bits != 16 && bits != 32) || count < 0 || capacity < 0 || planeElems <= 0 || first < 0 || stride < 0) {
 		pfv::throwRuntime(env, "Bad arguments for copying planes to write");
 		return;
@@ -118,6 +120,7 @@ JNIEXPORT void JNICALL Java_edu_abc_berkeley_ParallelWriteNative_writeTiffPlanes
 	(JNIEnv* env, jobject, jstring fileName, jlong address, jlong capacity, jint x, jint y, jint slices,
 	 jint bits, jboolean append, jint totalSlices)
 {
+	pfv::endTeamWithThread();
 	if (bits != 8 && bits != 16 && bits != 32) {
 		pfv::throwRuntime(env, "Unsupported bit depth for TIFF writing (expected 8, 16 or 32)");
 		return;
