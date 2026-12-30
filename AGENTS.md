@@ -14,7 +14,8 @@ libraries (JNI) built on `cpp-tiff` and `cpp-zarr`, bundled in its jar.
 - Ships: the plugin jar `Parallel_Fiji_Visualizer-<version>.jar`.
 - Runs on: Fiji (its Java 8 or newer); Windows 10 or later x64, Linux x64 (Ubuntu 22.04 and most current
   distributions), macOS 13 or later on Apple silicon only.
-- Status: maintained. License: BSD-3-Clause (`LICENSE`). Docs: `README.md`.
+- Status: maintained. License: BSD-3-Clause (`LICENSE`); the bundled code's:
+  `THIRD_PARTY_NOTICES.md`, `licenses/` (all in the jar's `META-INF`). Docs: `README.md`.
 
 ## Use it
 
@@ -43,10 +44,9 @@ f.delete()
 
 Without network: copy the GitHub release's jar into Fiji's `plugins` folder; it then never updates.
 From a clone: `mvn -B -ntp package -Pnative` (see "Build"), then copy `target/Parallel_Fiji_Visualizer-<version>.jar`
-(not the `-sources` or `-tests` jar); it holds this system's natives only. List them:
-`jar tf "$(ls target/Parallel_Fiji_Visualizer-*.jar | grep -v -e -sources -e -tests)" | grep natives/`.
-The updater does not replace a jar copied into `plugins` by hand: delete it first. On a Mac, Fiji must run an
-Apple-silicon Java (the classic Fiji runs an Intel Java; the plugin then says so).
+(not the `-sources` or `-tests` jar); it holds this system's natives only (`jar tf <jar> | grep natives/`).
+The updater does not replace a jar copied into `plugins` by hand: delete it first. On a Mac, Fiji needs an
+Apple-silicon Java (the classic Fiji's is Intel; the plugin then says so).
 
 ### Run it
 
@@ -56,11 +56,11 @@ run("Parallel Fiji Visualizer");  # the same from a macro
 ```
 
 - Close the window, or quit Fiji, to stop it. Only the window needs a display: under `--headless`, `run(...)`
-  above fails with a `HeadlessException` (Fiji still exits 0); scripts that call the readers work.
+  above fails with a `HeadlessException` (Fiji still exits 0); scripts calling the readers work.
 - Messages (an image opened as a virtual stack and why, files skipped or ending early) go to ImageJ's Log
   window; errors of the window's opens and saves, and why a virtual stack's plane cannot be shown, in dialogs.
-  Settings and learned speeds (`pfv.rate2.*`) are in ImageJ's preferences.
-- From a clone, `ParallelFijiVisualizer`'s `main()` starts ImageJ with the plugin (from an IDE: `README.md`).
+  Settings and learned speeds (`pfv.rate2.*`): ImageJ's preferences.
+- In a clone, `ParallelFijiVisualizer`'s `main()` starts ImageJ with the plugin (IDEs: `README.md`).
 
 ### Main entry points
 
@@ -117,13 +117,13 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
   a folder of TIFFs or Zarrs of one type (`FolderPlanes`), always with the virtual box. Other folders are cut short,
   with a Log line, and with the box are ImageJ's `VirtualStack`. After a first TIFF of one plane the box describes
   TIFFs too short for several only when shown, and those of another size or type are read through that class.
-- A virtual stack reads blocks along the axis its planes are asked for in (z, time, or channels shown together) and
+- A virtual stack reads blocks along the axis its planes are asked for in (z, time, channels shown together),
   keeps the last few: 16 planes each, fewer for large ones or in short memory, at first in folders; whole chunks of
   a folder's Zarrs, up to an eighth of the heap; up to 8 channels together.
-- Where a TIFF's directories lie is looked up once, until its file changes.
-- To make room for an image the plugin may run a Java collection. With G1 it keeps the heap at its size meanwhile
-  (`MaxHeapFreeRatio` 100), so closed images' memory serves the next.
-- A save holds a run of planes, not a copy of the image: about 1 GB (TIFF) to 5 GB (Zarr) beside Fiji's memory,
+- A TIFF's directories are located once, until its file changes.
+- To make room for an image the plugin may run a Java collection. With G1 the heap keeps its size meanwhile
+  (`MaxHeapFreeRatio` 100): closed images' memory serves the next.
+- A save holds a run of planes, not the whole image: about 1 GB (TIFF) to 5 GB (Zarr) beside Fiji's memory,
   for Zarr at least 256 planes (17 GB of 8192 × 4096 16-bit ones). Saving a virtual stack as TIFF reads the next
   run while one is written: 2 GB, or half of it if that is not free.
 - Once the window is open, a thread unpacks the natives to a temporary folder (else the first use does), reads
@@ -139,10 +139,10 @@ Java properties in Fiji: `./ImageJ-linux64 -Dpfv.forceVirtual=true -- <options>`
 - Saves write under a temporary name beside the chosen one and rename it when complete, but ImageJ's format
   (above), and Save as Zarr into a folder that is not empty, write in place: a failed save leaves it partly
   overwritten. Both refuse a virtual stack's own sources.
-- A native library that cannot be loaded raises `UnsatisfiedLinkError` with what was looked for and where.
-- An ImageJ stack whose file is shorter than its slices (`images=` in its description) opens those it holds whole,
+- A native library that does not load raises `UnsatisfiedLinkError`: what was looked for and where.
+- An ImageJ stack whose file is shorter than its slices (`images=` in its description) opens the whole ones,
   as ImageJ does, with a Log line; with none it does not open.
-- An ImageJ TIFF whose size, type or layout changes while open as a virtual stack must be opened again.
+- An ImageJ TIFF whose size, type or layout changes while open as a virtual stack: open it again.
 
 ## Work on it
 
@@ -158,13 +158,13 @@ src/test/desktop/        the check in a real Fiji (not in the Maven build)
 ```
 
 Generated, never edited: `target/generated-jni-headers` (`javac -h`), the natives in
-`target/classes/natives/<platform>` (packaged) and `target/natives/<platform>` (for IDE runs).
+`target/classes/natives/<platform>` (packaged) and `target/natives/<platform>` (IDE runs).
 <!-- check-agents-md: ignore target/generated-jni-headers target/native-build target/classes/natives target/natives.zip natives/ zarr.json ./ImageJ-linux64 .claude/CLAUDE.md CLAUDE.local.md helperfunctions.h .md -->
 
 ### Build
 
 Needs JDK 16 or newer (CI uses 21), Maven, CMake 3.18 or newer, a C++ compiler with OpenMP, and network on
-the first native build (it downloads the pinned cpp-tiff, cpp-zarr and their dependencies).
+the first native build (for the pinned cpp-tiff, cpp-zarr and their dependencies).
 Compilers as CI uses them: GCC on Linux; MinGW-w64 GCC 12.2 on Windows (`CMAKE_GENERATOR`:
 `MinGW Makefiles`); Homebrew `gcc@13` on macOS (`CC=gcc-13 CXX=g++-13`; Apple clang has no OpenMP).
 
@@ -174,24 +174,23 @@ mvn -B -ntp clean package        # Java only: a jar without natives; tests that 
 mvn process-classes -Pnative     # natives only, for IDE runs (after mvn clean, run it again)
 ```
 
-- Costs on 24 cores: the first `-Pnative` build 224 s, a repeat 166 to 181 s (nearly all tests), Java-only 47 s;
+- Costs on 24 cores: first `-Pnative` build 224 s, a repeat 166 to 181 s (nearly all tests), Java-only 47 s;
   largest process 1.6 GB; `target` 200 MB, the Maven repository 70 MB.
 - `mvn clean` also deletes the native build tree (`target/native-build`): the next `-Pnative` build fetches and
-  builds all again, with every core. Without `clean`, a Java-only `package` reuses staged natives.
+  builds all again, on every core. Without `clean`, a Java-only `package` reuses staged natives.
 
 ### Test
 
 ```sh
-mvn -B -ntp test -Dtest=PackagingTest     # quick (seconds, no natives): Java 8 class files, the menu entry
+mvn -B -ntp test -Dtest=PackagingTest     # quick (seconds, no natives): Java 8 class files, menu entry, licenses
 mvn -B -ntp package -Pnative              # the suite, as CI runs it
 python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or newer, seconds
 ```
 
-- A pass is `BUILD SUCCESS`. Before a commit the suite passes with `-Pnative`. No linter: follow the
-  surrounding code.
-- It needs no display (`OpeningWindowTest` skips; tests of stepping skip with one); unset `DISPLAY` remotely (an
-  unreachable X server fails tests).
-- Without `-Pnative` the tests that need the natives skip (on Linux 108 of 213).
+- A pass is `BUILD SUCCESS`; needed with `-Pnative` before a commit. No linter: follow the surrounding code.
+- It needs no display (`OpeningWindowTest` skips; tests of stepping skip with one); unset `DISPLAY` remotely
+  (an unreachable X server fails tests).
+- Without `-Pnative` the tests that need the natives skip (on Linux 108 of 214).
 - CI checks the staged natives, zipped: `python3 -m zipfile -c target/natives.zip target/classes/natives`,
   then `python3 .github/scripts/check_natives_zstd.py target/natives.zip` (others: `tests.yml`).
 
@@ -207,22 +206,23 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 
 - `.github/workflows/tests.yml`: every push except those that change only `.md` files, and by hand. Builds the
   natives and runs the suite on ubuntu-24.04, windows-2025 and macos-15, checks the natives (build paths, zstd,
-  OpenMP symbol versions, Mach-O load commands), then tests macOS 15's on macos-26. Runs take 9 to 13 minutes.
+  OpenMP symbol versions, Mach-O load commands), then tests macOS 15's on macos-26: about 47 minutes.
   It publishes nothing.
 - `.github/workflows/agents-md.yml`: every push, Markdown-only ones included, and by hand: this file's check.
 - `.github/workflows/desktop.yml`: by hand, before each release: tries the jar in Fiji on Windows (Java 21 and 8),
-  macOS 15 and 26 and Linux, beside the last release (`LAST` in it); read its summary.
+  macOS 15 and 26, Linux, beside the last release (`LAST` in it); read its summary.
 
 ### Conventions
 
 - What the plugin reads and saves (pixels, dimensions, calibration, metadata, files) stays the same unless a
-  change is meant to alter it; the code builds with all the compilers above.
+  change means to alter it; the code builds with all compilers above.
 - Each JNI source sees only its own library's headers: both have a `helperfunctions.h` with one include guard.
 - The natives name no folder of the build machine.
 - JNI calls that start OpenMP threads begin with `pfv::endTeamWithThread()` (`jni_marshal.h`).
 - Bumping cpp-tiff or cpp-zarr: `CPP_TIFF_VERSION`, `CPP_ZARR_VERSION` and their `SHA256` pins in
-  `src/main/native/CMakeLists.txt`, with the zstd version `check_natives_zstd.py` expects (`ZSTD_VERSION`).
-- Commit messages: one past-tense sentence, what and why. Comments say why.
+  `src/main/native/CMakeLists.txt`, the zstd version `check_natives_zstd.py` expects (`ZSTD_VERSION`), and
+  `licenses/` and `THIRD_PARTY_NOTICES.md`, from both upstreams' at the new tags (without pybind11's).
+- Commit messages: one past-tense sentence, what and why. Comments: why.
 
 ### Releases
 

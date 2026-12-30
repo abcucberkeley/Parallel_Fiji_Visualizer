@@ -8,6 +8,8 @@ The heavy lifting is done by the native
 [cpp-zarr](https://github.com/abcucberkeley/cpp-zarr) libraries, which are
 bundled inside the plugin jar and loaded automatically.
 
+License: BSD 3-Clause (`LICENSE`); the licenses of the other code in the jar are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Limitations
 1. RGB images are saved as ImageJ's own tiff files rather than by the parallel writer, and cannot be saved as zarr
 2. Complex-valued zarr arrays cannot be opened. Data types ImageJ lacks are converted: float16, bfloat16, 32- and 64-bit integers and doubles open as 32-bit float images, and bool arrays as images of 0 and 1

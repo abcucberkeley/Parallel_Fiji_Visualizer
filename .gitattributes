@@ -1,0 +1,5 @@
+# The license files stay byte for byte as their authors ship them on every checkout: a Windows one with
+# core.autocrlf would otherwise put CRLF line endings into the jar
+/LICENSE -text
+/THIRD_PARTY_NOTICES.md -text
+/licenses/** -text
