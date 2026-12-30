@@ -10,7 +10,10 @@
 
 #include <omp.h>
 
-#ifdef __APPLE__
+// GCC's OpenMP on macOS (see endTeamWithThread); another compiler's is not
+// meant: LLVM's may end every thread's team where GCC's ends only the caller's
+#if defined(__APPLE__) && !defined(__clang__)
+#define PFV_TEAMS_END_FIRST
 #include <dlfcn.h>
 #endif
 
@@ -378,15 +381,19 @@ public:
 // variable that lies in the freed memory, and macOS's pthread_cond_signal
 // writes to it. That can change a value in whatever has the memory by then: wrong
 // data without a word, or a crash later, in any code. Linux's libgomp (futexes)
-// and Windows' (winpthreads' semaphores) do not use that file.
+// and Windows' (winpthreads' semaphores) do not have that function.
 //
 // omp_pause_resource_all ends the calling thread's OpenMP threads too, but
-// joins them before it frees anything. It touches no other thread's, and does
-// nothing where there are none. Called after every read it would start all
+// joins them before it frees anything, except the few whose handle libgomp read
+// before macOS's pthread_create had stored it (about 1 in 100 when several
+// threads read at once, far fewer otherwise): those are not waited for, and
+// each leaves about 16 KB behind. So this makes the fault far rarer, not
+// impossible. It touches no other thread's, and does nothing where there are
+// none. Called after every read it would start all
 // threads anew for the next one, so a thread_local's destructor calls it, once,
 // as the thread ends. macOS runs those before the pthread keys' destructors,
 // one of which is libgomp's.
-#ifdef __APPLE__
+#ifdef PFV_TEAMS_END_FIRST
 struct TeamEnd {
 	bool needed = false;
 	~TeamEnd() { if (needed) omp_pause_resource_all(omp_pause_hard); }
@@ -399,10 +406,10 @@ inline void endTeamWithThread() {
 
 // From JNI_OnLoad of each JNI library, with a function of its own: Java may
 // unload it (with the class loader of the plugins) while threads live that will
-// run the destructor above, so it stays loaded.
+// run the destructor above, so it stays loaded: by this handle, never closed.
 inline void stayLoaded(const void* function) {
 	Dl_info self;
-	if (dladdr(function, &self) != 0) dlopen(self.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+	if (dladdr(function, &self) != 0) dlopen(self.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
 }
 #else
 inline void endTeamWithThread() {}
