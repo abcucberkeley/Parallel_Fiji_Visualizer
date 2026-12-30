@@ -5,8 +5,12 @@ name: Tests
 
 on:
   push:
-    paths-ignore:
-      - '**.md'
+    # (all but Markdown; PackagingTest checks the notices and the licenses)
+    paths:
+      - '**'
+      - '!**.md'
+      - 'THIRD_PARTY_NOTICES.md'
+      - 'licenses/**'
   workflow_dispatch:
 
 permissions:

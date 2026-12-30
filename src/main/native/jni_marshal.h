@@ -386,13 +386,17 @@ public:
 // omp_pause_resource_all ends the calling thread's OpenMP threads too, but
 // joins them before it frees anything, except the few whose handle libgomp read
 // before macOS's pthread_create had stored it (about 1 in 100 when several
-// threads read at once, far fewer otherwise): those are not waited for, and
-// each leaves about 16 KB behind. So this makes the fault far rarer, not
+// threads read at once, so in one read of seven with eight of them; far fewer
+// otherwise): those are not waited for, and each leaves about 16 KB behind. So this makes the fault far rarer, not
 // impossible. It touches no other thread's, and does nothing where there are
-// none. Called after every read it would start all
-// threads anew for the next one, so a thread_local's destructor calls it, once,
-// as the thread ends. macOS runs those before the pthread keys' destructors,
-// one of which is libgomp's.
+// none.
+//
+// Called after every read it would start all threads anew for the next one, so
+// a thread_local's destructor calls it, once, as the thread ends. macOS runs
+// those before the pthread keys' destructors, one of which is libgomp's. That
+// costs a thread that lasts nothing; of threads that end after one read, eight
+// at once, 3 to 4 % fewer 8 MB TIFFs are read a second, and about 20 % fewer
+// tiny Zarr planes.
 #ifdef PFV_TEAMS_END_FIRST
 struct TeamEnd {
 	bool needed = false;

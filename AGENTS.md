@@ -204,9 +204,9 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 
 ### CI
 
-- `.github/workflows/tests.yml`: every push except those that change only `.md` files, and by hand. Builds the
-  natives and runs the suite on ubuntu-24.04, windows-2025 and macos-15, checks the natives (build paths, zstd,
-  OpenMP symbol versions, Mach-O load commands), then tests macOS 15's on macos-26: about 47 minutes.
+- `.github/workflows/tests.yml`: every push but those of only `.md` files (notices, licenses: run), and by hand. Builds
+  the natives, runs the suite on ubuntu-24.04, windows-2025 and macos-15, checks the natives (build paths, zstd,
+  OpenMP symbol versions, Mach-O load commands), then tests macOS 15's on macos-26: 45 to 70 minutes.
   It publishes nothing.
 - `.github/workflows/agents-md.yml`: every push, Markdown-only ones included, and by hand: this file's check.
 - `.github/workflows/desktop.yml`: by hand, before each release: tries the jar in Fiji on Windows (Java 21 and 8),
@@ -216,7 +216,7 @@ python3 .github/scripts/check_agents_md.py   # this file's check: Python 3.8 or 
 
 - What the plugin reads and saves (pixels, dimensions, calibration, metadata, files) stays the same unless a
   change means to alter it; the code builds with all compilers above.
-- Each JNI source sees only its own library's headers: both have a `helperfunctions.h` with one include guard.
+- Each JNI source sees only its own library's headers: both have a `helperfunctions.h` with the same include guard.
 - The natives name no folder of the build machine.
 - JNI calls that start OpenMP threads begin with `pfv::endTeamWithThread()` (`jni_marshal.h`).
 - Bumping cpp-tiff or cpp-zarr: `CPP_TIFF_VERSION`, `CPP_ZARR_VERSION` and their `SHA256` pins in

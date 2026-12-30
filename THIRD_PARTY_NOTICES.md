@@ -53,6 +53,9 @@ The folders `licenses/c-blosc-1.21.6/LICENSES/` and `licenses/c-blosc2-2.23.1/LI
 keeps them: they also hold texts for code that is not in the library (Snappy, `STDINT.txt`, c-blosc's own LZ4 and
 zlib copies).
 
+In the plugin's own Java code, `ij.plugin.ParallelFolderOpener` and `ij.ParallelVirtualStack` began as ImageJ's
+FolderOpener and VirtualStack (https://imagej.net/ij/, public domain).
+
 ## Sources
 
 - cpp-tiff: https://github.com/abcucberkeley/cpp-tiff/archive/refs/tags/v1.9.0.tar.gz
@@ -75,16 +78,17 @@ Exception, version 3.1, which allows programs compiled with GCC and linked with 
 under licenses of their own. GCC's sources are at https://gcc.gnu.org and https://ftp.gnu.org/gnu/gcc/.
 
 - **Linux** (`linux_64`): cppTiff, cppZarr, ParallelReadC and ParallelWriteC link libstdc++ statically, from GCC
-  13.2.0 (https://ftp.gnu.org/gnu/gcc/gcc-13.2.0/), and use the system's `libgcc_s.so.1`. `libgomp.so.1` is the file
-  cpp-tiff's and cpp-zarr's Linux wheels carry: AlmaLinux 8's, from its GCC 8.5.0 package (its sources are AlmaLinux's
-  `gcc` source package).
+  13.2.0 (https://ftp.gnu.org/gnu/gcc/gcc-13.2.0/), and use the system's `libgcc_s.so.1`. `libgomp.so.1` is AlmaLinux
+  8's, unchanged, from its package libgomp-8.5.0-28.el8_10.alma.1 (sources:
+  https://repo.almalinux.org/vault/8/BaseOS/Source/Packages/gcc-8.5.0-28.el8_10.alma.1.src.rpm).
 - **macOS** (`osx_arm64`): the four libraries link libstdc++ and libgcc statically, from Homebrew's gcc@13, GCC 13.3.0
-  (https://formulae.brew.sh/formula/gcc@13, built from https://ftp.gnu.org/gnu/gcc/gcc-13.3.0/); `libgomp.1.dylib` is
-  from the same.
+  (built from https://ftp.gnu.org/gnu/gcc/gcc-13.3.0/ with Homebrew's patch, named in its formula of then:
+  https://github.com/Homebrew/homebrew-core/blob/6a22b23a09/Formula/g/gcc@13.rb); `libgomp.1.dylib` is from the same.
 - **Windows** (`windows_64`): the four libraries link parts of libstdc++ and libgcc statically, from MinGW-builds GCC
   12.2.0 (x86_64, posix threads, seh, ucrt, release 12.2.0-rt_v10-rev2,
   https://github.com/niXman/mingw-builds-binaries; GCC's own sources are at
-  https://ftp.gnu.org/gnu/gcc/gcc-12.2.0/); `libgomp-1.dll` and `libgcc_s_seh-1.dll` are from the same.
+  https://ftp.gnu.org/gnu/gcc/gcc-12.2.0/, MinGW-builds' patches for them at https://github.com/niXman/mingw-builds);
+  `libgomp-1.dll` and `libgcc_s_seh-1.dll` are from the same.
 
 ## mingw-w64
 

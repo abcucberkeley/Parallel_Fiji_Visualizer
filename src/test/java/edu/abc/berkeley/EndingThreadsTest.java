@@ -27,9 +27,11 @@ import org.junit.rules.TemporaryFolder;
  * for a virtual stack and those of macros do. On a Mac, GCC's OpenMP runtime
  * writes into memory it has given back when such a thread ends, which can change
  * a value of whatever has that memory by then, or crash Fiji later, in any
- * code (endTeamWithThread in jni_marshal.h, which prevents it, tells how). The
- * child process runs under Apple's guard malloc, where touching memory given
- * back ends it at once: without that, within a few seconds.
+ * code (endTeamWithThread in jni_marshal.h, which makes it far rarer, tells how).
+ * The child process runs under Apple's guard malloc, where touching memory given
+ * back ends it at once: without that function, within a few seconds on a Mac of
+ * 10 cores. On GitHub's Macs, of 3, one run in three passes without it (4 of 12,
+ * macOS 15 and 26), and with it none of 12 failed: one pass there proves little.
  */
 public class EndingThreadsTest {
 
@@ -148,7 +150,7 @@ public class EndingThreadsTest {
 			}
 			System.out.println(reads + " reads by threads that ended");
 			if (failed.get() != null) failed.get().printStackTrace(System.out);
-			// (thousands on a Mac of 10 cores; a few would show nothing)
+			// (thousands on a Mac of 10 cores; a few would show nothing, and on slow cores also many can pass without the function)
 			assertTrue("only " + reads + " reads", reads >= 100);
 			System.exit(failed.get() == null ? 0 : 1);
 		}
